@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?> <!-- XML 声明：必须在第一行，声明版本 1.0 与 UTF-8 编码 -->
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd"> <!-- 根元素：命名空间与 schema 必须在同一个标签内写完，标签中间不能插注释 -->
+    <modelVersion>4.0.0</modelVersion> <!-- POM 模型版本：Maven 2/3 固定为 4.0.0 -->
+    <parent> <!-- 父 POM 开始：继承 Spring Boot 官方依赖版本与插件配置 -->
+        <groupId>org.springframework.boot</groupId> <!-- 父 POM 组 ID -->
+        <artifactId>spring-boot-starter-parent</artifactId> <!-- 父 POM 工件 ID -->
+        <version>3.5.6</version> <!-- Spring Boot 版本：3.5.6，要求 JDK 17 及以上 -->
+        <relativePath/> <!-- 置空：只从远程仓库解析父 POM，避免误读上级目录 -->
+    </parent> <!-- 父 POM 结束 -->
+    <groupId>com.aice</groupId> <!-- 本项目组 ID：与 Java 包名 com.aice 对应 -->
+    <artifactId>gateway</artifactId> <!-- 本项目工件 ID：网关模块 -->
+    <version>0.0.1-SNAPSHOT</version> <!-- 项目版本：开发中的快照版 -->
+    <name>aice-gateway</name> <!-- 项目显示名：出现在构建日志中 -->
+    <description>Aice 本地优先记忆库的 Java 网关</description> <!-- 项目一句话描述 -->
+    <properties> <!-- 属性区开始：集中管理可复用配置 -->
+        <java.version>21</java.version> <!-- 编译目标：释放 21 版本字节码，用更高 JDK 编译也能兼容 -->
+    </properties> <!-- 属性区结束 -->
+    <dependencies> <!-- 依赖区开始 -->
+        <dependency> <!-- Web starter 开始：内嵌 Tomcat + Spring MVC + Jackson -->
+            <groupId>org.springframework.boot</groupId> <!-- Spring Boot 官方依赖组 -->
+            <artifactId>spring-boot-starter-web</artifactId> <!-- 引入 Web 能力，版本由父 POM 统一决定 -->
+        </dependency> <!-- Web 依赖结束 -->
+    </dependencies> <!-- 依赖区结束 -->
+    <build> <!-- 构建配置区开始 -->
+        <plugins> <!-- 插件区开始 -->
+            <plugin> <!-- Spring Boot 插件开始 -->
+                <groupId>org.springframework.boot</groupId> <!-- 插件组 ID -->
+                <artifactId>spring-boot-maven-plugin</artifactId> <!-- 支持 mvn spring-boot:run 与可执行 jar 打包 -->
+            </plugin> <!-- 插件结束 -->
+        </plugins> <!-- 插件区结束 -->
+    </build> <!-- 构建配置区结束 -->
+</project> <!-- 根元素结束 -->
