@@ -20,6 +20,41 @@
             <groupId>org.springframework.boot</groupId> <!-- Spring Boot 官方依赖组 -->
             <artifactId>spring-boot-starter-web</artifactId> <!-- 引入 Web 能力，版本由父 POM 统一决定 -->
         </dependency> <!-- Web 依赖结束 -->
+        <dependency> <!-- JDBC 事务与数据库访问 -->
+            <groupId>org.springframework.boot</groupId> <!-- 使用 Spring 官方数据访问组件 -->
+            <artifactId>spring-boot-starter-jdbc</artifactId> <!-- 引入 JdbcTemplate、连接池和事务管理 -->
+        </dependency> <!-- JDBC 依赖结束 -->
+        <dependency> <!-- SQLite 单文件业务库驱动 -->
+            <groupId>org.xerial</groupId> <!-- SQLite JDBC 驱动发布方 -->
+            <artifactId>sqlite-jdbc</artifactId> <!-- 包含各平台 SQLite 本地实现 -->
+            <version>3.50.3.0</version> <!-- 固定驱动版本保证可复现 -->
+        </dependency> <!-- SQLite 依赖结束 -->
+        <dependency> <!-- BCrypt 密码哈希组件 -->
+            <groupId>org.springframework.security</groupId> <!-- Spring Security 加密模块 -->
+            <artifactId>spring-security-crypto</artifactId> <!-- 仅使用密码算法，不引入默认登录页 -->
+        </dependency> <!-- 密码加密依赖结束 -->
+        <dependency> <!-- JWT 编解码公开接口 -->
+            <groupId>io.jsonwebtoken</groupId> <!-- JJWT 发布方 -->
+            <artifactId>jjwt-api</artifactId> <!-- 编译时依赖 JWT 接口 -->
+            <version>0.12.6</version> <!-- 三个 JJWT 模块使用一致版本 -->
+        </dependency> <!-- JWT 接口依赖结束 -->
+        <dependency> <!-- JWT 签名与验证实现 -->
+            <groupId>io.jsonwebtoken</groupId> <!-- JJWT 发布方 -->
+            <artifactId>jjwt-impl</artifactId> <!-- 运行时加载实现 -->
+            <version>0.12.6</version> <!-- 与 API 版本一致 -->
+            <scope>runtime</scope> <!-- 避免业务代码依赖内部实现 -->
+        </dependency> <!-- JWT 实现依赖结束 -->
+        <dependency> <!-- JWT 的 JSON 序列化支持 -->
+            <groupId>io.jsonwebtoken</groupId> <!-- JJWT 发布方 -->
+            <artifactId>jjwt-jackson</artifactId> <!-- 使用项目现有 Jackson 实现 -->
+            <version>0.12.6</version> <!-- 与 API 版本一致 -->
+            <scope>runtime</scope> <!-- 由运行时自动发现 -->
+        </dependency> <!-- JWT JSON 依赖结束 -->
+        <dependency> <!-- 第 2 周接口与事务回归测试 -->
+            <groupId>org.springframework.boot</groupId> <!-- Spring Boot 官方测试组件 -->
+            <artifactId>spring-boot-starter-test</artifactId> <!-- 包含 JUnit、MockMvc 和 AssertJ -->
+            <scope>test</scope> <!-- 测试工具不进入生产依赖 -->
+        </dependency> <!-- 测试依赖结束 -->
     </dependencies> <!-- 依赖区结束 -->
     <build> <!-- 构建配置区开始 -->
         <plugins> <!-- 插件区开始 -->

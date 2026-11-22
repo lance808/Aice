@@ -21,20 +21,43 @@ d:\Aice\
 - Day 5：统一响应 `ApiResponse`、业务异常 `BizException`、全局异常处理。 <!-- 统一契约 -->
 - Day 6：`docs/weekly/w1.md` 周复盘。 <!-- 收尾 -->
 
+## 第 2 周已交付 <!-- 对照计划 Day 7–12 -->
+
+- Day 7：SQLite 单文件业务库，六张基础表与两个版本审计表，全部带创建和更新时间。 <!-- 业务持久化 -->
+- Day 8–9：首次启动预置用户、BCrypt 密码哈希、JWT 登录和当前用户查询；健康检查与登录免认证。 <!-- 会话与鉴权 -->
+- Day 10–11：人设增删改查、乐观锁版本号、旧版本快照和同事务审计；软删除后仍可追溯历史。 <!-- 人设与一致性 -->
+- Day 12：[可复现请求集](docs/api/gateway.http)、[第 2 周验收记录](docs/weekly/w2.md)和真实 SQLite 集成测试。 <!-- 本周验收入口 -->
+
 ## 本地启动网关 <!-- 换台机器照着做即可 -->
 
 ```powershell
 cd d:\Aice\gateway                   # 进入网关模块目录
-mvn spring-boot:run                  # 启动内嵌 Tomcat，默认端口 8080
+$env:AICE_ADMIN_USERNAME = 'admin'   # 首次创建用户的账号名，默认 admin
+$env:AICE_ADMIN_PASSWORD = 'WeekTwo-local-demo-password' # 本地请求集示例密码，实际使用请替换
+$env:AICE_JWT_SECRET = python -c "import secrets; print(secrets.token_urlsafe(48))" # 生成至少 32 字节的签名密钥，并在后续启动复用同一个值
+mvn spring-boot:run                  # 启动网关，首次自动建表并将预置密码哈希入库
 ```
 
 ```powershell
 curl.exe http://localhost:8080/v1/health           # 期望输出 {"status":"ok"}
-curl.exe http://localhost:8080/v1/demo/biz-error   # 期望 HTTP 400 + code=40001
-curl.exe http://localhost:8080/v1/demo/system-error # 期望 HTTP 500 + code=50000
+$login = Invoke-RestMethod -Method Post -Uri http://localhost:8080/v1/auth/login -ContentType 'application/json' -Body (@{username=$env:AICE_ADMIN_USERNAME;password=$env:AICE_ADMIN_PASSWORD} | ConvertTo-Json) # 登录取得 JWT
+$headers = @{Authorization="Bearer $($login.data.token)"} # 后续接口通过认证头携带会话
+Invoke-RestMethod http://localhost:8080/v1/auth/me -Headers $headers # 读取当前用户，不包含密码哈希
+curl.exe -H "Authorization: Bearer $($login.data.token)" http://localhost:8080/v1/demo/biz-error # 期望 HTTP 400 + code=40001
+curl.exe -H "Authorization: Bearer $($login.data.token)" http://localhost:8080/v1/demo/system-error # 期望 HTTP 500 + code=50000
 ```
 
-## 两条硬约束 <!-- 后面所有周都靠这两条保持可维护 -->
+默认在网关工作目录生成 SQLite 业务数据库，可用 `AICE_DB_PATH` 指定绝对路径；JWT 默认有效一小时，可用 `AICE_JWT_TTL_SECONDS` 调整。首次创建用户后，后续启动可以省略初始密码；环境变量改密码不会重置已有用户。签名密钥需要妥善保存并持续复用，替换它会使已签发会话失效。 <!-- 运行约定 -->
 
-- 派生索引（SQLite / Chroma）删掉可以从 `.md` 重建，绝不当作真相源。 <!-- 可重建 -->
+在 VS Code 安装 REST Client，打开[请求集](docs/api/gateway.http)，将密码变量设成首次启动时使用的值，从上到下运行即可验证全部接口。JSON 语法不允许行尾注释，请求体的解释写在请求块前的注释中。 <!-- 手工验收 -->
+
+```powershell
+mvn test                            # 在 gateway 目录执行；测试独占 target 下的新数据库，不改动个人业务库
+mvn package                         # 执行验收并生成可执行 jar
+java -jar target/gateway-0.0.1-SNAPSHOT.jar # 复用以上环境变量启动打包产物
+```
+
+## 数据约束 <!-- 区分可重建索引与需要备份的业务记录 -->
+
+- 检索派生索引（后续 FTS / Chroma）可以从 Markdown 重建；第 2 周 SQLite 业务库中的用户、人设与审计不能从正文重建，需要单独备份，禁止当作可删缓存。 <!-- 持久化边界 -->
 - 外部 AI 工具不许直接改记忆树正文，必须先写 `pending/` 由人工确认。 <!-- 写入口收口 -->

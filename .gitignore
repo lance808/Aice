@@ -6,6 +6,8 @@ memory-vault/
 
 # Java 网关的 Maven 构建产物，可重新生成，不入库
 gateway/target/
+# 本地业务数据库及其日志文件包含用户信息，禁止提交
+gateway/app.db*
 
 # 操作系统生成的文件
 Thumbs.db
