@@ -18,3 +18,14 @@ git rm --cached <file>
 ## 查看规则来源
 不确定某个文件为什么被忽略时，可以查看具体规则：
 git check-ignore -v path/to/file
+
+#取消已跟踪文件
+git rm --cached <file>
+#重新添加文件
+git add <file>
+
+#提交说明
+git commit -m “XXX” 
+
+#提交
+git push

@@ -1,0 +1,12 @@
+server: # 服务器配置根节点
+  port: 8080 # 网关监听端口：与计划验收命令 curl localhost:8080/v1/health 对应
+
+spring: # Spring 框架配置根节点
+  application: # 应用元信息
+    name: aice-gateway # 应用名：日志、监控里用它区分进程
+  jackson: # JSON 序列化相关配置
+    default-property-inclusion: always # 字段值为 null 也输出，保证 ApiResponse 的 data 字段始终存在
+
+logging: # 日志配置根节点
+  level: # 日志级别配置
+    root: info # 根日志级别：日常 info，排查问题时临时调成 debug
