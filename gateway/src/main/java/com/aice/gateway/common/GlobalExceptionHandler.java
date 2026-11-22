@@ -17,6 +17,18 @@ public class GlobalExceptionHandler { // 异常处理类
 
     private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class); // 日志句柄：记录异常摘要与堆栈
 
+    @ExceptionHandler(HttpException.class) // 映射鉴权、资源不存在和版本冲突等预期状态
+    public ResponseEntity<ApiResponse<Void>> handleHttp(HttpException e) { // 保留业务指定的 HTTP 状态
+        return ResponseEntity.status(e.getStatus()).body(ApiResponse.fail(e.getCode(), e.getMessage())); // 使用统一错误外壳
+    } // 结束 HTTP 业务异常处理
+    @ExceptionHandler({org.springframework.http.converter.HttpMessageNotReadableException.class, org.springframework.web.method.annotation.MethodArgumentTypeMismatchException.class, org.springframework.web.bind.MissingServletRequestParameterException.class}) // 非法 JSON、路径编号和缺少参数都属于请求错误
+    public ResponseEntity<ApiResponse<Void>> handleMalformedRequest(Exception e) { // 不向客户端暴露解析器内部细节
+        return ResponseEntity.badRequest().body(ApiResponse.fail(40000, "请求格式或参数不合法")); // 统一返回 HTTP 400
+    } // 结束格式错误处理
+    @ExceptionHandler(org.springframework.dao.DataIntegrityViolationException.class) // 约束冲突不是服务器内部故障
+    public ResponseEntity<ApiResponse<Void>> handleConflict(Exception e) { // 避免将 SQL 或敏感字段写入响应
+        return ResponseEntity.status(409).body(ApiResponse.fail(40900, "数据冲突，请刷新后重试")); // 使用可恢复的冲突状态
+    } // 结束数据冲突处理
     @ExceptionHandler(BizException.class) // 绑定业务异常类型
     public ResponseEntity<ApiResponse<Void>> handleBiz(BizException e) { // 返回 ResponseEntity 以便自定义 HTTP 状态码
         log.warn("业务异常: code={}, message={}", e.getCode(), e.getMessage()); // 业务异常记 warn：属于预期内的失败

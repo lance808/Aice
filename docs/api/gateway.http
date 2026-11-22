@@ -1,0 +1,109 @@
+# 第 2 周请求集：使用 VS Code REST Client，按顺序运行；字段解释位于请求块前，以保持 HTTP 与 JSON 标准语法可执行。
+# 启动前设置 AICE_ADMIN_PASSWORD 与 AICE_JWT_SECRET，详见 README 的第 2 周启动说明。
+# 基础地址，改为实际运行的网关地址。
+@baseUrl = http://localhost:8080
+# 用户名，应与 AICE_ADMIN_USERNAME 一致。
+@username = admin
+# 演示密码，仅用于本地验收，启动前将 AICE_ADMIN_PASSWORD 设为相同值。
+@password = WeekTwo-local-demo-password
+# 登录成功后从命名请求取得真实令牌，不需要手动复制。
+@token = {{login.response.body.$.data.token}}
+# 创建人设后自动取得真实编号，允许重复执行整套请求。
+@personaId = {{createPersona.response.body.$.data.id}}
+### Day 7：健康检查免认证，期望 200 与 status=ok。
+GET {{baseUrl}}/v1/health
+### Day 8：登录，期望 200，返回 data.token 与 expiresIn。
+# @name login
+# 用户名与密码来自以上变量；数据库只存 BCrypt 哈希。
+POST {{baseUrl}}/v1/auth/login
+Content-Type: application/json
+
+{"username":"{{username}}","password":"{{password}}"}
+### Day 8：错误密码，期望 401、code=40101。
+# 错误密码不应签发令牌，未知用户也返回相同认证错误。
+POST {{baseUrl}}/v1/auth/login
+Content-Type: application/json
+
+{"username":"{{username}}","password":"intentionally-wrong-password"}
+### Day 9：当前用户，期望 200，响应不含 passwordHash。
+GET {{baseUrl}}/v1/auth/me
+Authorization: Bearer {{token}}
+### Day 9：缺少令牌，期望统一 401。
+GET {{baseUrl}}/v1/auth/me
+### Day 9：损坏令牌，期望统一 401。
+GET {{baseUrl}}/v1/auth/me
+Authorization: Bearer invalid-token
+### Day 10：创建，期望 201 且 version=1。
+# @name createPersona
+# name 为名称，tone 为自由语气文本，citationPolicy 可选 REQUIRED/OPTIONAL，refusalPolicy 可选 STRICT/EXPLAIN。
+POST {{baseUrl}}/v1/personas
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{"name":"学习助手","tone":"温和简洁","citationPolicy":"REQUIRED","refusalPolicy":"STRICT"}
+### Day 10：人设列表，期望仅返回当前用户尚未删除的人设。
+GET {{baseUrl}}/v1/personas
+Authorization: Bearer {{token}}
+### Day 10：单条详情，期望 200 与当前版本。
+GET {{baseUrl}}/v1/personas/{{personaId}}
+Authorization: Bearer {{token}}
+### Day 10–11：第一次修改，期望 version=2，并保存版本 1 快照。
+# PUT 是全量更新，version 必须为客户端刚读到的版本。
+PUT {{baseUrl}}/v1/personas/{{personaId}}
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{"name":"学习助手 v2","tone":"耐心解释","citationPolicy":"REQUIRED","refusalPolicy":"EXPLAIN","version":1}
+### Day 11：第二次修改，期望 version=3，并保存版本 2 快照。
+# 将上一响应的版本 2 作为乐观锁条件。
+PUT {{baseUrl}}/v1/personas/{{personaId}}
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{"name":"学习助手 v3","tone":"先给结论再解释","citationPolicy":"REQUIRED","refusalPolicy":"STRICT","version":2}
+### Day 11：第三次修改，期望 version=4，并保存版本 3 快照。
+# 第三次成功后应有三条旧快照和四条审计（含创建）。
+PUT {{baseUrl}}/v1/personas/{{personaId}}
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{"name":"学习助手 v4","tone":"简洁并给出例子","citationPolicy":"OPTIONAL","refusalPolicy":"EXPLAIN","version":3}
+### Day 11：历史查询，期望版本 3、2、1 共三条旧快照。
+GET {{baseUrl}}/v1/personas/{{personaId}}/history
+Authorization: Bearer {{token}}
+### Day 11：审计查询，期望 CREATE 加三条 UPDATE，fromVersion/toVersion 连续对应。
+GET {{baseUrl}}/v1/personas/{{personaId}}/actions
+Authorization: Bearer {{token}}
+### Day 10：旧版本重试，期望 409，且不会增加快照或审计。
+# 故意提交陈旧版本 1，防止覆盖当前版本 4。
+PUT {{baseUrl}}/v1/personas/{{personaId}}
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{"name":"不应保存","tone":"旧客户端","citationPolicy":"REQUIRED","refusalPolicy":"STRICT","version":1}
+### Day 10：非法策略，期望 400，不创建任何人设。
+# 未定义的策略值应被业务校验拒绝。
+POST {{baseUrl}}/v1/personas
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{"name":"无效请求","tone":"温和","citationPolicy":"INVALID","refusalPolicy":"STRICT"}
+### 第 1 周回归：业务异常现在需要有效令牌，期望 400 与 code=40001。
+GET {{baseUrl}}/v1/demo/biz-error
+Authorization: Bearer {{token}}
+### 第 1 周回归：系统异常现在需要有效令牌，期望 500 与 code=50000。
+GET {{baseUrl}}/v1/demo/system-error
+Authorization: Bearer {{token}}
+### Day 10–11：软删除，期望 200；增加版本 4 快照和 DELETE 审计。
+DELETE {{baseUrl}}/v1/personas/{{personaId}}
+Authorization: Bearer {{token}}
+### 删除后详情不再可见，期望 404。
+GET {{baseUrl}}/v1/personas/{{personaId}}
+Authorization: Bearer {{token}}
+### 删除后所有者仍能查历史，期望四条快照。
+GET {{baseUrl}}/v1/personas/{{personaId}}/history
+Authorization: Bearer {{token}}
+### 删除后所有者仍能查审计，期望五条记录。
+# 过期令牌、签名伪造、跨用户隔离和故障回滚由 WeekTwoIntegrationTest 自动验证，无需人工构造 JWT。
+GET {{baseUrl}}/v1/personas/{{personaId}}/actions
+Authorization: Bearer {{token}}

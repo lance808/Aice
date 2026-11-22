@@ -4,9 +4,22 @@ server: # 服务器配置根节点
 spring: # Spring 框架配置根节点
   application: # 应用元信息
     name: aice-gateway # 应用名：日志、监控里用它区分进程
+  sql: # 启动时初始化业务库结构
+    init: # 使用类路径中的 schema.sql
+      mode: always # SQLite 不属于内嵌测试库，也要执行幂等建表
+      encoding: UTF-8 # SQL 与中文注释都按 UTF-8 读取
   jackson: # JSON 序列化相关配置
     default-property-inclusion: always # 字段值为 null 也输出，保证 ApiResponse 的 data 字段始终存在
 
+aice: # 项目专属运行配置
+  db: # 业务数据库位置
+    path: ${AICE_DB_PATH:./app.db} # 相对于网关启动目录，支持独立数据目录
+  jwt: # 登录会话签名配置
+    secret: ${AICE_JWT_SECRET:} # 必须提供至少 32 字节的签名密钥，禁止提交到 Git
+    ttl-seconds: ${AICE_JWT_TTL_SECONDS:3600} # 默认一小时后强制重新登录
+  bootstrap: # 首次运行时预置用户
+    username: ${AICE_ADMIN_USERNAME:admin} # 默认管理员用户名
+    password: ${AICE_ADMIN_PASSWORD:} # 首次建用户必须提供密码，已存在时不重置
 logging: # 日志配置根节点
   level: # 日志级别配置
     root: info # 根日志级别：日常 info，排查问题时临时调成 debug
