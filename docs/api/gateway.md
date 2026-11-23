@@ -222,6 +222,20 @@ HTTP `500`：`50000` 表示未预期的服务器错误，响应不包含内部�
 
 服务间配置 AICE_INTERNAL_TOKEN 必须一致；Python 的 /retrieve 与 /sync 仅接受内部令牌。先执行 /reindex 建立 FTS，再执行 /sync 同步真实向量；只需要关键词时明确传 mode=fts，无需模型。 <!-- 调用顺序 -->
 
+## 第 6 周：POST /v1/chat 与会话 <!-- 流式问答契约 -->
+
+鉴权：JWT 或 API Key 读权限；参数 query、space、topK、mode 与检索相同，另有 model（模型目录中的别名，默认 aice-chat）、personaId（所属人设编号，可省略）、conversationId（省略则创建，继续必须匹配用户、空间及 Key）。不能通过正文传入任意人设或历史。 <!-- 服务器管理身份与上下文 -->
+
+```json
+{"query":"怎样改善睡眠","space":"personal","mode":"rrf","model":"aice-chat"}
+```
+
+成功响应为 text/event-stream：meta 给出 conversationId，token 为暂态增量，citations 给出实际引用定位，done 包含 answer 和 refused。只有无 error 且 refused=false 的合法 done 才保存完整回合。若 error 或拒答，客户端必须用 done.answer 覆盖之前的半截输出。 <!-- 事件顺序与最终状态 -->
+
+前置鉴权与参数错误仍为统一 JSON；开始流后错误使用 error 事件的 code/message，随后拒答 done。断流没有 done 会由代理补失败终态；取消和超时会关闭上游。无命中时不请求模型；有命中但未配置生成服务时明确返回能力不可用事件。 <!-- 流式错误行为 -->
+
+GET /v1/conversations 及 GET /v1/conversations/{id} 仅 JWT，返回当前用户会话列表或消息详情。默认最近六轮原文，旧轮次有界确定性摘录；会话竞争返回 409，不跨网络持有数据库事务。查询审计额外含 citations_json，保存本次实际引用编号与文档定位。 <!-- 历史与审计 -->
+
 ## 契约测试与运行提示 <!-- 说明自动化测试执行范围 -->
 在网关模块执行 `mvn -Dtest=WeekThreeIntegrationTest test`，测试使用真实 SpringBootTest、MockMvc、UUID SQLite 文件、独立测试 vault 和异步 future 完成信号。是否通过以本次实际测试报告为准，本文不作验收结论。<!-- 说明执行命令和验证声明边界 -->
 测试容器使用大于 32 字节的 JWT 测试密钥，以及 `admin` / `testpassword` 测试账号；这些值仅用于独立测试环境。<!-- 说明测试固定凭证的限定用途 -->

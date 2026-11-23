@@ -2,14 +2,14 @@ from functools import lru_cache  # 同一部署复用模型和连接组件，避
 import hashlib  # 为文档与切片构造稳定标识
 import tempfile  # 使用临时源文件复用同一 Markdown 解析逻辑
 from pathlib import Path  # 处理临时文件路径
-from fastapi import Depends, FastAPI, HTTPException  # 创建内部 HTTP 服务和认证依赖
+from fastapi import Depends, FastAPI, HTTPException, Request  # 创建内部 HTTP 服务和认证依赖
 from .chunker import chunk_sections  # 把标题段落切为带定位信息的窗口
 from .config import Settings  # 读取白名单和索引路径
 from .fts_index import FTSIndex  # 访问可重建中文关键词索引
 from .internal_auth import require_internal  # 所有能力调用必须通过服务间认证
 from .parser import load_doc, split_by_heading  # 复用 frontmatter 和标题解析器
 from .reindex import rebuild  # 调用原子全量重建逻辑
-from .schemas import ParseRequest, QueryRequest, ReindexRequest, RetrieveRequest  # 严格校验服务输入
+from .schemas import ParseRequest, QueryRequest, ReindexRequest, RetrieveRequest, ChatRequest  # 严格校验服务输入
 app = FastAPI(title="Aice internal capability", docs_url=None, redoc_url=None)  # 内部能力服务默认不开放交互文档
 @app.exception_handler(PermissionError)  # 白名单拒绝统一为权限错误
 async def forbidden(request, error):  # 不将本地目录暴露给调用方
@@ -56,6 +56,13 @@ def retrieve(body: RetrieveRequest):  # 模型和索引 I/O 在线程池执行
         return get_retriever(settings).retrieve(body.query, body.space, body.top_k, body.mode)  # 向量与融合使用真实嵌入后端
     except (ImportError, RuntimeError, OSError) as error:  # 不把模型路径、网络凭证与堆栈泄露出去
         raise HTTPException(status_code=503, detail="检索能力暂不可用，请检查模型与索引配置") from None  # 禁止静默降级并误标为语义检索
+@app.post("/chat", dependencies=[Depends(require_internal)])  # 内部流式问答由网关统一授权
+async def chat(body: ChatRequest, request: Request):  # 请求对象用于及时发现网关断连
+    from fastapi.responses import StreamingResponse  # 原生 ASGI 流式响应支持取消传播
+    from .chat import stream_chat  # 生成逻辑与路由解耦，便于契约测试
+    settings = Settings()  # 在流开始前校验空间授权
+    settings.space_path(body.space)  # 未授权空间返回明确 HTTP 403 而不启动模型
+    return StreamingResponse(stream_chat(body.model_dump(), request=request, retriever=get_retriever(settings)), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})  # 按真实上游增量透传并显式结束
 @app.post("/sync", dependencies=[Depends(require_internal)])  # 关键词重建后显式同步向量派生索引
 def sync(body: ReindexRequest):  # 只对变更的文档重新嵌入
     from .retrieve import Retriever  # 延迟导入嵌入与 Chroma 组件

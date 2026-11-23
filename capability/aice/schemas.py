@@ -19,6 +19,13 @@ class QueryRequest(BaseModel):  # FTS 调试检索契约，后续混合检索扩
     top_k: int = Field(default=5, ge=1, le=50)  # 限制召回数量
 class RetrieveRequest(QueryRequest):  # 对外混合检索在关键词契约上增加模式选择
     mode: Literal["fts", "vector", "rrf"] = "rrf"  # 不允许隐式替换失败的检索方法
+class HistoryMessage(BaseModel):  # 服务间只接受真实用户和助手历史
+    role: Literal["user", "assistant"]  # 禁止外部历史伪造系统指令
+    content: str = Field(max_length=20000)  # 限制单条历史消息预算
+class ChatRequest(RetrieveRequest):  # 流式问答复用检索参数
+    model: str = Field(default="aice-chat", min_length=1, max_length=200)  # 外部模型别名由网关目录校验
+    persona: dict = Field(default_factory=dict)  # 网关只发送所属人设配置
+    history: list[HistoryMessage] = Field(default_factory=list, max_length=100)  # 历史只从服务器会话读取
 class ReindexRequest(BaseModel):  # 显式触发全量重建
     model_config = ConfigDict(extra="forbid")  # 首期请求体仅允许可选空间
     space: str | None = None  # 省略时重建所有配置空间
