@@ -41,6 +41,12 @@ d:\Aice\
 - Markdown frontmatter、h1/h2 标题路径、源行号、重叠窗口与完整代码块，SQLite FTS5 trigram 支持中文检索。 <!-- 解析与中文检索 -->
 - 启动与重建命令见[第 4 周记录](docs/weekly/w4.md)，合成语料效果见[FTS 基线](docs/evaluation/fts-baseline.md)。 <!-- 本周入口 -->
 
+## 第 5 周已交付 <!-- 对照计划 Day 25–30 -->
+
+- 真实 FastEmbed 多语言 ONNX 嵌入、384 维归一化向量、按模型和文本指纹缓存；持久 Chroma 保存带源定位的空间隔离向量。 <!-- 向量能力 -->
+- FTS、Vector、RRF 三种检索模式，Java 统一鉴权审计和透传，错误与超时保持明确状态。 <!-- 外部检索 -->
+- 模型配置、增量同步和验收方式见[第 5 周记录](docs/weekly/w5.md)，三路实际指标见[比较报告](docs/evaluation/retrieval-comparison.md)。 <!-- 本周入口 -->
+
 ## 本地启动网关 <!-- 换台机器照着做即可 -->
 
 ```powershell

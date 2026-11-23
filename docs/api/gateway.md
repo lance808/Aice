@@ -208,6 +208,20 @@ HTTP `500`：`50000` 表示未预期的服务器错误，响应不包含内部�
 {"code":0,"message":"ok","data":[{"id":1,"key_id":10,"space":"personal","operation":"ingest","status":201,"duration_ms":18,"hit_count":2,"created_at":"2026-01-02T12:00:00Z"}]}
 ```
 
+## 第 5 周：POST /v1/retrieve <!-- 外部检索入口 -->
+
+鉴权：JWT 或 X-API-Key 的 read/write；JSON 参数 query 必填且最多 2000 字，space 必须在白名单且符合 Key 绑定，topK 默认 5、范围 1–50，mode 为 fts/vector/rrf，默认 rrf。先校验空间与权限再调用 Python。 <!-- 输入与授权 -->
+
+```json
+{"query":"怎样改善睡眠","space":"personal","topK":5,"mode":"rrf"}
+```
+
+成功 HTTP 200，data 为 Python 原始对象，含 mode 与 chunks 数组；每个切片包含 chunk_id、doc_id、space、text、heading_path、line_start、line_end、hash 和 score，向量还可带 distance。Java 不改写检索排名和引用定位。 <!-- 检索输出 -->
+
+错误：401 凭证失败，403 空间或权限不足，400 参数错误，429 Key 限流，502 内部响应协议或网络失败，503 内部令牌未配置或模型不可用，504 请求超时。成功与失败均异步记录耗时和命中数量。 <!-- 失败与审计 -->
+
+服务间配置 AICE_INTERNAL_TOKEN 必须一致；Python 的 /retrieve 与 /sync 仅接受内部令牌。先执行 /reindex 建立 FTS，再执行 /sync 同步真实向量；只需要关键词时明确传 mode=fts，无需模型。 <!-- 调用顺序 -->
+
 ## 契约测试与运行提示 <!-- 说明自动化测试执行范围 -->
 在网关模块执行 `mvn -Dtest=WeekThreeIntegrationTest test`，测试使用真实 SpringBootTest、MockMvc、UUID SQLite 文件、独立测试 vault 和异步 future 完成信号。是否通过以本次实际测试报告为准，本文不作验收结论。<!-- 说明执行命令和验证声明边界 -->
 测试容器使用大于 32 字节的 JWT 测试密钥，以及 `admin` / `testpassword` 测试账号；这些值仅用于独立测试环境。<!-- 说明测试固定凭证的限定用途 -->

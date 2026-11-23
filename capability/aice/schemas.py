@@ -1,3 +1,4 @@
+from typing import Literal  # 约束检索模式为显式可支持值
 from pydantic import BaseModel, ConfigDict, Field, model_validator  # 定义严格且可校验的服务间契约
 class ParseRequest(BaseModel):  # 接收已由网关授权的文档内容
     model_config = ConfigDict(extra="forbid")  # 拒绝无声明字段，降低契约漂移
@@ -16,6 +17,8 @@ class QueryRequest(BaseModel):  # FTS 调试检索契约，后续混合检索扩
     query: str = Field(min_length=1, max_length=2000)  # 防止空问题及无限长表达式
     space: str = Field(default="personal", min_length=1, max_length=100)  # 搜索必须限定单空间
     top_k: int = Field(default=5, ge=1, le=50)  # 限制召回数量
+class RetrieveRequest(QueryRequest):  # 对外混合检索在关键词契约上增加模式选择
+    mode: Literal["fts", "vector", "rrf"] = "rrf"  # 不允许隐式替换失败的检索方法
 class ReindexRequest(BaseModel):  # 显式触发全量重建
     model_config = ConfigDict(extra="forbid")  # 首期请求体仅允许可选空间
     space: str | None = None  # 省略时重建所有配置空间
