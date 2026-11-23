@@ -16,6 +16,9 @@ aice: # 项目专属运行配置
     path: ${AICE_VAULT_PATH:../memory-vault} # 默认使用独立记忆树仓库
   spaces: # 对外空间编号到记忆树相对目录的白名单
     personal: 个人 # 个人记忆空间，未知编号一律拒绝
+  chat: # 流式问答的总时限与历史预算
+    timeout-seconds: ${AICE_CHAT_TIMEOUT:120} # SSE 整轮最长两分钟，结束或断连释放上游
+    history-rounds: ${AICE_HISTORY_ROUNDS:6} # 默认保留最近六轮，旧轮次使用确定性摘录
   capability: # Python 内部能力层连接配置
     base-url: ${AICE_CAPABILITY_URL:http://127.0.0.1:8000} # Java 唯一对外，Python 默认只监听本机
     token: ${AICE_INTERNAL_TOKEN:} # 两个服务必须使用相同的内部令牌

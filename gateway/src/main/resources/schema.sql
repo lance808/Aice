@@ -90,6 +90,7 @@ CREATE TABLE IF NOT EXISTS query_log ( -- 第 3 周：检索和问答审计，�
     status INTEGER NOT NULL, -- HTTP 结果状态
     duration_ms INTEGER NOT NULL, -- 主链路耗时毫秒数
     hit_count INTEGER NOT NULL, -- 召回条数
+    citations_json TEXT NOT NULL DEFAULT '[]', -- 第 6 周：本次问答实际使用的引用映射
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), -- UTC 事件时间
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')) -- 审计更新时间
 ); -- 结束查询日志表
@@ -105,6 +106,26 @@ CREATE TABLE IF NOT EXISTS ingest_log ( -- 第 3 周：暂存写入审计
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), -- UTC 事件时间
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')) -- 审计更新时间
 ); -- 结束写入日志表
+CREATE TABLE IF NOT EXISTS conversation ( -- 第 6 周：绑定用户、空间和调用 Key 的会话
+    id TEXT PRIMARY KEY, -- 不可预测会话编号
+    user_id INTEGER NOT NULL REFERENCES user(id), -- 所有者用户
+    space TEXT NOT NULL, -- 会话只允许在创建空间继续
+    key_id INTEGER REFERENCES api_key(id), -- JWT 会话为空，外部会话绑定具体工具 Key
+    summary TEXT NOT NULL DEFAULT '', -- 超窗历史的有界确定性摘录
+    version INTEGER NOT NULL DEFAULT 0, -- 追加回合时进行 CAS 防并发覆盖
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), -- 创建时间
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')) -- 最新成功回合时间
+); -- 结束会话表
+CREATE TABLE IF NOT EXISTS conversation_message ( -- 成功完整回合的原始用户与助手消息
+    id INTEGER PRIMARY KEY AUTOINCREMENT, -- 稳定消息顺序编号
+    conversation_id TEXT NOT NULL REFERENCES conversation(id), -- 归属会话
+    role TEXT NOT NULL CHECK (role IN ('user','assistant')), -- 不允许客户端提升为系统消息
+    content TEXT NOT NULL, -- 最终通过引用校验的正文
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), -- 消息创建时间
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')) -- 消息记录更新时间
+); -- 结束会话消息表
+CREATE INDEX IF NOT EXISTS idx_conversation_owner ON conversation(user_id,space,updated_at); -- 加速管理用户会话列表
+CREATE INDEX IF NOT EXISTS idx_message_conversation ON conversation_message(conversation_id,id); -- 加速最近消息读取
 CREATE INDEX IF NOT EXISTS idx_query_time ON query_log(user_id, created_at, id); -- 加速归属与时间过滤
 CREATE INDEX IF NOT EXISTS idx_ingest_time ON ingest_log(user_id, created_at, id); -- 加速写入审计过滤
 CREATE INDEX IF NOT EXISTS idx_persona_owner ON persona(user_id, deleted, id); -- 加速用户人设列表

@@ -24,6 +24,22 @@ public class AuditService { // 独立线程串行落库，避免主链路等待 
     public CompletableFuture<Void> recordQuery(long userId, Long keyId, String space, String operation, int status, long durationMs, int hitCount) { // 记录检索或问答调用
         return record("query_log", userId, keyId, space, operation, status, durationMs, hitCount); // 统一异步写入实现
     } // 结束查询日志入口
+    public CompletableFuture<Void> recordChat(long userId, Long keyId, String space, int status, long durationMs, List<?> citations) { // 问答结束后把实际引用映射与统计同一行落库
+        List<?> safe = citations == null ? List.of() : List.copyOf(citations); // 固定异步提交时引用快照
+        return CompletableFuture.runAsync(() -> { // 不阻塞 SSE 最终事件发送
+            try { // 引用序列化失败也进入可观察审计错误
+                String encoded = new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(safe); // 引用仅包含公开定位字段
+                jdbc.update("INSERT INTO query_log(user_id,key_id,space,operation,status,duration_ms,hit_count,citations_json) VALUES (?,?,?,'chat',?,?,?,?)", userId, keyId, space, status, Math.max(0, durationMs), safe.size(), encoded); // 审计与引用使用一次原子 SQL
+            } catch (com.fasterxml.jackson.core.JsonProcessingException error) { // 不泄露引用正文或配置
+                throw new IllegalStateException("引用审计序列化失败"); // future 保持失败语义
+            } // 结束序列化错误处理
+        }, executor).whenComplete((result, error) -> { // 与其他审计保持同样可观测性
+            if (error != null) { // 任何落库错误都需要运维信号
+                failures.incrementAndGet(); // 累加失败次数
+                LOG.error("引用审计写入失败，累计失败次数={}", failures.get()); // 不输出认证头或 SQL 参数
+            } // 结束失败统计
+        }); // 返回可等待完成的异步结果
+    } // 结束问答审计入口
     public CompletableFuture<Void> recordIngest(long userId, Long keyId, String space, String operation, int status, long durationMs, int hitCount) { // 记录暂存、审批和索引调用
         return record("ingest_log", userId, keyId, space, operation, status, durationMs, hitCount); // 统一异步写入实现
     } // 结束写入日志入口
@@ -44,7 +60,7 @@ public class AuditService { // 独立线程串行落库，避免主链路等待 
             throw new IllegalArgumentException("from不能晚于to"); // 由统一处理器返回参数错误
         } // 结束范围验证
         String table = ingest ? "ingest_log" : "query_log"; // 表名来自内部布尔枚举选择
-        return jdbc.queryForList("SELECT id,key_id,space,operation,status,duration_ms,hit_count,created_at FROM " + table + " WHERE user_id=? AND julianday(created_at)>=julianday(?) AND julianday(created_at)<=julianday(?) ORDER BY id DESC LIMIT 500", userId, start, end); // 用日期函数避免小数秒字符串排序的歧义
+        return jdbc.queryForList("SELECT id,key_id,space,operation,status,duration_ms,hit_count,created_at" + (ingest ? "" : ",citations_json") + " FROM " + table + " WHERE user_id=? AND julianday(created_at)>=julianday(?) AND julianday(created_at)<=julianday(?) ORDER BY id DESC LIMIT 500", userId, start, end); // 用日期函数避免小数秒字符串排序的歧义
     } // 结束审计查询
     private String parseTime(String value) { // 将时间解析异常转换成统一参数错误
         try { // 仅接受带时区的 ISO 时间
