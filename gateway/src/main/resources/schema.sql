@@ -81,6 +81,32 @@ CREATE TABLE IF NOT EXISTS action_log ( -- Day 11：与人设业务变更同一�
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), -- 日志记录更新时间
     UNIQUE(persona_id, to_version) -- 每个人设版本恰好对应一次成功操作
 ); -- 结束操作日志表
+CREATE TABLE IF NOT EXISTS query_log ( -- 第 3 周：检索和问答审计，异步落库
+    id INTEGER PRIMARY KEY AUTOINCREMENT, -- 审计编号
+    user_id INTEGER NOT NULL REFERENCES user(id), -- 发起请求的用户
+    key_id INTEGER REFERENCES api_key(id), -- JWT 请求为空，外部请求记录 Key 编号
+    space TEXT NOT NULL, -- 被访问的知识空间
+    operation TEXT NOT NULL, -- 操作名，不记录原始凭证
+    status INTEGER NOT NULL, -- HTTP 结果状态
+    duration_ms INTEGER NOT NULL, -- 主链路耗时毫秒数
+    hit_count INTEGER NOT NULL, -- 召回条数
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), -- UTC 事件时间
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')) -- 审计更新时间
+); -- 结束查询日志表
+CREATE TABLE IF NOT EXISTS ingest_log ( -- 第 3 周：暂存写入审计
+    id INTEGER PRIMARY KEY AUTOINCREMENT, -- 审计编号
+    user_id INTEGER NOT NULL REFERENCES user(id), -- 操作用户
+    key_id INTEGER REFERENCES api_key(id), -- 外部 Key 编号
+    space TEXT NOT NULL, -- 目标空间
+    operation TEXT NOT NULL, -- 写入阶段名称
+    status INTEGER NOT NULL, -- HTTP 状态
+    duration_ms INTEGER NOT NULL, -- 耗时毫秒数
+    hit_count INTEGER NOT NULL, -- 本次处理文档数量
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), -- UTC 事件时间
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')) -- 审计更新时间
+); -- 结束写入日志表
+CREATE INDEX IF NOT EXISTS idx_query_time ON query_log(user_id, created_at, id); -- 加速归属与时间过滤
+CREATE INDEX IF NOT EXISTS idx_ingest_time ON ingest_log(user_id, created_at, id); -- 加速写入审计过滤
 CREATE INDEX IF NOT EXISTS idx_persona_owner ON persona(user_id, deleted, id); -- 加速用户人设列表
 CREATE INDEX IF NOT EXISTS idx_history_owner ON persona_history(user_id, persona_id, version); -- 加速用户历史查询
 CREATE INDEX IF NOT EXISTS idx_action_owner ON action_log(user_id, persona_id, to_version); -- 加速用户审计查询

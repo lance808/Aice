@@ -1,0 +1,213 @@
+# Gateway API：第 2 周与第 3 周 <!-- 说明本文覆盖范围 -->
+
+本文描述网关 HTTP 契约；示例基础地址为 `http://localhost:8080`，编号和凭证均为占位值。接口文档和契约测试不代表已经完成运行验收。<!-- 说明示例环境和验证边界 -->
+所有 JSON 请求发送 `Content-Type: application/json`；除健康检查外，响应统一包含 `code`、`message`、`data`，成功业务码为 `0`，错误时 `data` 为 `null`。<!-- 说明通用请求与响应格式 -->
+下例是无业务数据的成功响应，适用于删除和吊销等操作。<!-- 独立解释合法JSON示例 -->
+```json
+{"code":0,"message":"ok","data":null}
+```
+
+## 鉴权与权限边界 <!-- 说明两种凭证的职责 -->
+JWT 使用 `Authorization: Bearer <token>`，供用户登录后的管理操作；API Key 使用 `X-API-Key: <key>`，供限定空间的外部访问。同一请求同时提交两种凭证返回 HTTP `400`、业务码 `40001`。<!-- 说明认证头与混用错误 -->
+匿名只允许 `GET /v1/health` 与 `POST /v1/auth/login`；其他接口缺少凭证、凭证无效、JWT 过期或 Key 已吊销时返回 HTTP `401`、业务码 `40101`。<!-- 说明公开白名单与认证失败 -->
+JWT 专用接口包括 `/v1/auth/me`、全部 `/v1/personas`、全部 `/v1/api-keys` 和全部 `/v1/audit`；有效 API Key 请求这些管理接口返回 HTTP `403`、业务码 `40301`。<!-- 说明管理接口禁止外部凭证访问 -->
+`GET /v1/models` 与 `/v1/spaces/{space}/access` 接受 JWT 或 API Key；Key 必须绑定目标空间，`write` 包含读取能力，`read` 不能执行写操作。<!-- 说明外部可用接口与权限包含关系 -->
+空间访问先检查 permission，再检查或使用空间目录；访问其他空间与访问不存在的未授权空间均返回相同 HTTP `403`、业务码 `40301` 和错误内容，避免泄露空间存在性。不能通过响应差异枚举空间。<!-- 明确空间权限检查顺序与不泄露存在性要求 -->
+用户隔离取自可信认证上下文，客户端不能通过传入 `userId` 读取他人数据；人设与 Key 的归属失败使用 HTTP `404` 隐藏资源是否存在。<!-- 说明不同资源的归属隔离语义 -->
+下例是未授权空间访问的错误外壳；调用方按业务码处理，提示文本以运行实现为准。<!-- 独立解释权限错误示例 -->
+```json
+{"code":40301,"message":"无权访问此资源","data":null}
+```
+
+## 通用错误码 <!-- 列出调用方需要处理的错误分类 -->
+HTTP `400`：`40000` 表示 JSON、路径或时间格式不合法，`40001` 表示业务字段不合法或认证方式混用。<!-- 说明参数错误的两类业务码 -->
+HTTP `401`：`40101` 表示用户名或密码错误，或请求身份凭证无效。<!-- 说明认证失败业务码 -->
+HTTP `403`：`40301` 表示凭证有效但接口、空间或 scope 权限不足。<!-- 说明授权失败业务码 -->
+HTTP `404`：`40401` 表示资源不存在或不属于当前用户，不能据此区分资源存在性。<!-- 说明资源隐藏错误 -->
+HTTP `409`：`40901` 表示人设版本冲突，`40900` 表示数据库约束冲突；读取最新状态后再决定是否重试。<!-- 说明并发和约束冲突 -->
+HTTP `429`：`42901` 表示该 Key 的令牌桶耗尽，响应包含正整数秒的 `Retry-After`；调用方应退避重试。<!-- 说明限流错误与重试头 -->
+HTTP `500`：`50000` 表示未预期的服务器错误，响应不包含内部堆栈或 SQL。<!-- 说明系统错误的公开信息边界 -->
+下例是非法 JSON 的错误响应；各接口列出的错误均使用相同外壳。<!-- 独立解释参数错误示例 -->
+```json
+{"code":40000,"message":"请求格式或参数不合法","data":null}
+```
+
+## 第 2 周：健康与认证 <!-- 介绍已有认证接口 -->
+
+### GET /v1/health <!-- 定义健康检查接口 -->
+鉴权：匿名；入参：无；成功 HTTP `200`，直接返回 `status`，不套统一外壳；该接口用于探活。<!-- 说明健康检查鉴权参数和响应 -->
+```json
+{"status":"ok"}
+```
+
+### POST /v1/auth/login <!-- 定义账号登录接口 -->
+鉴权：匿名；JSON 入参为 `username`、`password`，均必填且非空；密码按 BCrypt 输入约束不得超过 72 字节。正确凭证返回 HTTP `200`；空字段或非法 JSON 返回 `400`，未知账号与错误密码均返回 `40101`，不暴露账号是否存在。<!-- 说明登录参数校验和错误 -->
+请求示例中的账号须已经存在；首次启动由部署环境提供 bootstrap 配置创建账号。<!-- 独立解释登录请求示例 -->
+```json
+{"username":"admin","password":"testpassword"}
+```
+成功响应包含 `token`、`tokenType`、`expiresIn`，有效期单位为秒；后续请求使用返回的令牌，不使用示例文本。<!-- 独立解释登录响应示例 -->
+```json
+{"code":0,"message":"ok","data":{"token":"<signed-jwt>","tokenType":"Bearer","expiresIn":3600}}
+```
+登录失败响应示例，账号不存在时保持相同结果。<!-- 独立解释登录失败示例 -->
+```json
+{"code":40101,"message":"用户名或密码错误","data":null}
+```
+
+### GET /v1/auth/me <!-- 定义当前用户接口 -->
+鉴权：仅 JWT；入参：无；成功 HTTP `200`，返回 `id`、`username`、`createdAt`、`updatedAt`，不返回密码或哈希；未认证返回 `40101`，使用 Key 返回 `40301`。<!-- 说明用户查询参数和鉴权错误 -->
+```json
+{"code":0,"message":"ok","data":{"id":1,"username":"admin","createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}}
+```
+
+## 第 2 周：人设、版本与操作记录 <!-- 介绍人设管理接口 -->
+全部人设接口仅接受 JWT，缺少或无效 JWT 返回 `40101`，有效 Key 返回 `40301`；所有读写按当前用户隔离。<!-- 说明人设接口共用认证边界 -->
+业务字段为 `name`（必填、非空、最多 100 字符）、`tone`（必填、非空、最多 2000 字符）、`citationPolicy`（`REQUIRED` 或 `OPTIONAL`）、`refusalPolicy`（`STRICT` 或 `EXPLAIN`）；不合法返回 HTTP `400`、业务码 `40001`。<!-- 说明创建更新共用字段规则 -->
+
+### POST /v1/personas <!-- 定义创建人设接口 -->
+鉴权：仅 JWT；入参：以上四个业务字段；成功 HTTP `201`，返回完整人设，初始 `version=1`；字段校验失败返回 `40001`，非法 JSON 返回 `40000`。<!-- 说明创建参数状态与错误 -->
+```json
+{"name":"学习助手","tone":"温和简洁","citationPolicy":"REQUIRED","refusalPolicy":"STRICT"}
+```
+创建和详情使用相同资源结构，`id` 与时间由服务端生成。<!-- 独立解释人设资源响应示例 -->
+```json
+{"code":0,"message":"ok","data":{"id":1,"name":"学习助手","tone":"温和简洁","citationPolicy":"REQUIRED","refusalPolicy":"STRICT","version":1,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}}
+```
+
+### GET /v1/personas <!-- 定义人设列表接口 -->
+鉴权：仅 JWT；入参：无；成功 HTTP `200`，`data` 为当前用户未删除人设数组，每项使用上述资源结构，空列表返回 `[]`；认证错误遵循本节通用约定。<!-- 说明列表参数返回与鉴权错误 -->
+```json
+{"code":0,"message":"ok","data":[]}
+```
+
+### GET /v1/personas/{id} <!-- 定义单个人设详情接口 -->
+鉴权：仅 JWT；路径入参 `id` 为人设编号；成功 HTTP `200`，返回上述完整资源；非数字编号返回 `40000`，不存在、他人或已删除人设统一返回 HTTP `404`、业务码 `40401`。<!-- 说明详情参数与资源隐藏错误 -->
+```json
+{"code":40401,"message":"人设不存在","data":null}
+```
+
+### PUT /v1/personas/{id} <!-- 定义人设全量更新接口 -->
+鉴权：仅 JWT；路径 `id` 为人设编号；JSON 必须包含四个业务字段和客户端刚读取的正整数 `version`，采用全量更新；成功 HTTP `200`，资源版本加一，同时保存修改前快照与 `UPDATE` 操作记录。<!-- 说明更新输入和成功变更行为 -->
+字段或版本缺失返回 `40001`，非法 JSON 或编号返回 `40000`，非所属或不存在返回 `40401`，陈旧版本返回 HTTP `409`、业务码 `40901`；失败不增加版本、快照或操作记录。<!-- 说明更新错误与事务边界 -->
+```json
+{"name":"学习助手 v2","tone":"耐心解释","citationPolicy":"REQUIRED","refusalPolicy":"EXPLAIN","version":1}
+```
+版本冲突示例，客户端应重新读取详情后决定如何合并。<!-- 独立解释版本冲突响应 -->
+```json
+{"code":40901,"message":"人设版本冲突，请重新获取后重试","data":null}
+```
+
+### DELETE /v1/personas/{id} <!-- 定义人设软删除接口 -->
+鉴权：仅 JWT；路径入参 `id`；成功 HTTP `200`、`data=null`，执行软删除、版本递增、保存删除前快照和 `DELETE` 记录；非法编号返回 `40000`，他人、不存在或已删除资源返回 `40401`，并发版本冲突返回 `40901`。<!-- 说明删除参数响应与错误 -->
+删除后普通详情和列表不可见，但所有者仍可查询下面的历史与操作记录。<!-- 说明软删除后的查询行为 -->
+```json
+{"code":0,"message":"ok","data":null}
+```
+
+### GET /v1/personas/{id}/history <!-- 定义历史快照查询接口 -->
+鉴权：仅 JWT；路径入参 `id`；成功 HTTP `200`，`data` 为按版本倒序排列的变更前快照数组，包含 `id`、`personaId`、`version`、四个业务字段和时间；创建动作不产生旧快照。<!-- 说明历史输入和返回内容 -->
+非法编号返回 `40000`，不存在或他人人设返回 `40401`；所有者可查看自己已删除人设的历史。<!-- 说明历史错误与软删除权限 -->
+```json
+{"code":0,"message":"ok","data":[{"id":1,"personaId":1,"version":1,"name":"学习助手","tone":"温和简洁","citationPolicy":"REQUIRED","refusalPolicy":"STRICT","createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}]}
+```
+
+### GET /v1/personas/{id}/actions <!-- 定义人设操作记录查询接口 -->
+鉴权：仅 JWT；路径入参 `id`；成功 HTTP `200`，`data` 为操作数组，包含 `id`、`personaId`、`action`、`fromVersion`、`toVersion` 和双时间戳；`action` 为 `CREATE`、`UPDATE` 或 `DELETE`，创建时 `fromVersion=null`。<!-- 说明操作记录输入与返回字段 -->
+非法编号返回 `40000`，不存在或他人人设返回 `40401`；软删除后所有者仍可读取，成功变更与其记录同事务提交。<!-- 说明操作记录错误与一致性 -->
+```json
+{"code":0,"message":"ok","data":[{"id":1,"personaId":1,"action":"CREATE","fromVersion":null,"toVersion":1,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}]}
+```
+
+### GET /v1/demo/biz-error 与 GET /v1/demo/system-error <!-- 定义保留的异常演示接口 -->
+鉴权：仅 JWT；入参：无；业务演示固定 HTTP `400`、`40001`，系统演示固定 HTTP `500`、`50000`；缺少凭证返回 `40101`，Key 请求返回 `40301`。这两个接口仅用于验证统一错误处理。<!-- 说明演示接口的鉴权和固定结果 -->
+下面依次为业务异常和系统异常示例。<!-- 独立解释两个合法JSON错误样例 -->
+```json
+{"code":40001,"message":"演示业务异常","data":null}
+```
+```json
+{"code":50000,"message":"服务器内部错误","data":null}
+```
+
+## 第 3 周：API Key 管理 <!-- 介绍外部凭证生命周期接口 -->
+管理操作只接受 JWT；Key 的明文仅在创建成功时返回一次，服务端保存摘要，列表只提供元数据，调用方应在创建时自行保存明文。日志和文档示例不得写入真实凭证。<!-- 说明凭证保密与展示边界 -->
+
+### POST /v1/api-keys <!-- 定义创建外部凭证接口 -->
+鉴权：仅 JWT；JSON 入参 `scope` 必须为 `read` 或 `write`，`space` 为配置的空间标识，例如 `personal`；成功 HTTP `201`，`data` 至少包含 `id`、`key`、`prefix`、`scope`、`space`。<!-- 说明创建凭证参数和返回契约 -->
+缺字段、无效 scope 或非法 JSON 返回 `400`；空间权限检查失败返回 `40301`，不存在的未授权空间使用相同禁止响应；未认证返回 `40101`，Key 访问返回 `40301`。<!-- 说明凭证创建错误与空间隐藏规则 -->
+```json
+{"scope":"read","space":"personal"}
+```
+下例中的 `key` 是示意值；实际应使用创建响应的完整明文，不能使用 `prefix` 认证。<!-- 独立解释凭证创建响应 -->
+```json
+{"code":0,"message":"ok","data":{"id":10,"key":"<one-time-api-key>","prefix":"aice_example","scope":"read","space":"personal"}}
+```
+
+### GET /v1/api-keys <!-- 定义凭证元数据列表接口 -->
+鉴权：仅 JWT；入参：无；成功 HTTP `200`，`data` 是当前用户 Key 元数据数组，可以含吊销状态和时间，不含 `key`、`hash`、`keyHash` 或 `key_hash`；未认证返回 `40101`，Key 访问返回 `40301`。<!-- 说明列表输出和鉴权错误 -->
+```json
+{"code":0,"message":"ok","data":[{"id":10,"prefix":"aice_example","scope":"read","space":"personal","revoked":false,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}]}
+```
+
+### DELETE /v1/api-keys/{id} <!-- 定义凭证吊销接口 -->
+鉴权：仅 JWT；路径入参 `id` 为 Key 编号；成功 HTTP `200`、`data=null`，持久化吊销状态，此 Key 后续认证返回 `40101`；非数字编号返回 `40000`，不存在或他人 Key 返回 `40401`，未认证返回 `40101`，Key 访问返回 `40301`。<!-- 说明吊销输入与即时失效语义 -->
+```json
+{"code":0,"message":"ok","data":null}
+```
+
+## 第 3 周：空间访问与模型发现 <!-- 介绍外部允许访问的能力 -->
+空间标识来自配置，例如 `aice.spaces.personal=个人`、`aice.spaces.other=其他`；标识与记忆树目录名分开，API 传 `personal`，不传中文目录路径。<!-- 说明空间标识和目录映射 -->
+`aice.vault.path` 指定记忆树根目录；测试使用构建目录内独占路径，避免访问真实记忆树；部署时仅配置必要的空间。<!-- 说明记忆树路径配置与测试隔离 -->
+
+### GET /v1/spaces/{space}/access <!-- 定义空间读取授权探针 -->
+鉴权：JWT 或 API Key；路径 `space` 是目标空间标识，无请求体；Key 至少需要 `read`，成功 HTTP `200`，`data` 包含 `space`；有效 JWT 使用用户管理身份执行空间检查。<!-- 说明读取探针输入与权限 -->
+缺少、无效或吊销凭证返回 `40101`；跨空间和不存在的未授权空间统一返回 `40301`；Key 令牌耗尽返回 `42901` 并带 `Retry-After`。<!-- 说明读取探针鉴权授权与限流错误 -->
+```json
+{"code":0,"message":"ok","data":{"space":"personal","scope":"read"}}
+```
+
+### POST /v1/spaces/{space}/access <!-- 定义空间写入授权探针 -->
+鉴权：JWT 或 API Key；路径 `space` 是目标空间标识，无业务请求体；Key 必须为 `write`，成功 HTTP `200`，`data` 包含 `space`；该接口检查写权限，不代表已经实现文档写入业务。<!-- 说明写入探针范围与成功返回 -->
+只读 Key、跨空间或不存在的未授权空间返回相同类别 `40301`；无效凭证返回 `40101`；限流返回 `42901` 和 `Retry-After`。写 Key 可同时调用 GET 读取探针。<!-- 说明写入授权错误与权限包含关系 -->
+```json
+{"code":0,"message":"ok","data":{"space":"personal","scope":"write"}}
+```
+
+### GET /v1/models <!-- 定义模型发现接口 -->
+鉴权：JWT 或 API Key；可选查询参数 `space` 受相同空间权限检查，Key 未传时使用其绑定空间；成功 HTTP `200`，`data` 为两项模型数组，每项有 `id` 和 `capability`，能力包含布尔 `stream`、布尔 `tools` 和正整数 `context`。<!-- 说明模型查询输入与数据结构 -->
+缺少或无效凭证返回 `40101`，Key 指定未授权或不存在空间返回 `40301`，Key 限流返回 `42901`；模型标识与具体能力值以服务返回为准。<!-- 说明模型接口错误和示例值性质 -->
+下例只展示响应结构，模型标识和上下文容量为示例值。<!-- 独立解释模型能力JSON示例 -->
+```json
+{"code":0,"message":"ok","data":[{"id":"example-chat","capability":{"stream":true,"tools":true,"context":32768}},{"id":"example-reasoning","capability":{"stream":true,"tools":false,"context":65536}}]}
+```
+
+### API Key 限流 <!-- 说明外部凭证调用速率 -->
+每个 Key 使用独立令牌桶，配置为 `aice.api-key.rate-limit.capacity` 和 `aice.api-key.rate-limit.refill-per-second`；容量表示可突发额度，补充速率单位为每秒。测试使用容量 `10`、每秒补充 `5`。<!-- 说明限流配置键与单位 -->
+余额不足返回 HTTP `429`、业务码 `42901`，并带 `Retry-After: 1` 等正整数秒提示；一个 Key 的额度耗尽不阻塞另一个 Key，冷却补充后可继续访问。<!-- 说明限流隔离和恢复 -->
+```json
+{"code":42901,"message":"请求过于频繁，请稍后重试","data":null}
+```
+
+## 第 3 周：查询与写入审计 <!-- 介绍两类审计查询端点 -->
+审计查询仅接受 JWT，返回当前用户日志，不支持通过 `userId` 切换用户；有效 API Key 访问返回 `40301`，缺少或无效 JWT 返回 `40101`。<!-- 说明审计的管理边界和用户隔离 -->
+两端点都支持可选 `from`、`to`，类型是 ISO-8601 `Instant`，例如 `2026-01-02T00:00:00Z`；可以只传一端，也可以不传，范围包含起止时间，非法时间或 `from` 晚于 `to` 返回 HTTP `400`。结果按编号倒序，最多返回 500 条。URL 中的偏移符号和其他保留字符应正确编码，优先使用 `Z` 表示 UTC。<!-- 说明时间参数格式和查询范围 -->
+示例查询路径为 `/v1/audit/query-logs?from=2026-01-02T00:00:00Z&to=2026-01-03T00:00:00Z`；写入日志使用相同参数替换路径即可。<!-- 说明时间过滤调用样例 -->
+日志异步写入，接口返回前可能尚未对查询可见；内部测试调用 `AuditService.recordQuery(...)` 或 `recordIngest(...)` 返回的 `CompletableFuture<Void>` 并执行 `join()`，以确定写入完成后再断言。该内部服务不是 HTTP 接口。<!-- 说明异步可见性和可确定测试方式 -->
+
+### GET /v1/audit/query-logs <!-- 定义查询日志接口 -->
+鉴权：仅 JWT；查询参数：可选 `from`、`to`；成功 HTTP `200`，`data` 是当前用户在指定时间范围内的查询日志数组，无匹配时为 `[]`；错误包括认证 `40101`、Key 越权 `40301` 和时间格式 `400`。<!-- 说明查询日志输入输出与错误 -->
+日志字段包括 `id`、可空 `key_id`、`space`、`operation`、`status`、`duration_ms`、`hit_count`、`created_at`；审计查询保留数据库的 snake_case 字段命名，`key_id=null` 表示非 Key 来源，不返回原始Key或摘要。<!-- 说明审计字段命名与凭证保密 -->
+```json
+{"code":0,"message":"ok","data":[{"id":1,"key_id":null,"space":"personal","operation":"query","status":200,"duration_ms":12,"hit_count":3,"created_at":"2026-01-02T12:00:00Z"}]}
+```
+
+### GET /v1/audit/ingest-logs <!-- 定义写入日志接口 -->
+鉴权：仅 JWT；查询参数：可选 `from`、`to`，语义与查询日志相同；成功 HTTP `200`，`data` 是当前用户写入日志数组；错误包括认证 `40101`、Key 越权 `40301` 和时间格式 `400`。<!-- 说明写入日志输入输出与错误 -->
+字段结构与查询日志相同，`hit_count` 在写入审计中表示处理数量；两个用户在相同时间窗口内的日志仍各自隔离。<!-- 说明写入数量字段与隔离 -->
+```json
+{"code":0,"message":"ok","data":[{"id":1,"key_id":10,"space":"personal","operation":"ingest","status":201,"duration_ms":18,"hit_count":2,"created_at":"2026-01-02T12:00:00Z"}]}
+```
+
+## 契约测试与运行提示 <!-- 说明自动化测试执行范围 -->
+在网关模块执行 `mvn -Dtest=WeekThreeIntegrationTest test`，测试使用真实 SpringBootTest、MockMvc、UUID SQLite 文件、独立测试 vault 和异步 future 完成信号。是否通过以本次实际测试报告为准，本文不作验收结论。<!-- 说明执行命令和验证声明边界 -->
+测试容器使用大于 32 字节的 JWT 测试密钥，以及 `admin` / `testpassword` 测试账号；这些值仅用于独立测试环境。<!-- 说明测试固定凭证的限定用途 -->
