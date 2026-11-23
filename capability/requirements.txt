@@ -1,0 +1,6 @@
+# -*- coding: utf-8 -*- # 声明中文依赖注释编码，兼容 Windows 安装器
+fastapi==0.124.0 # 内部能力 HTTP 接口框架
+uvicorn==0.38.0 # 标准 ASGI 运行器
+pydantic==2.12.4 # 请求与响应字段校验
+PyYAML==6.0.3 # 安全解析 Markdown frontmatter
+httpx==0.28.1 # 内部接口测试与后续上游流式请求

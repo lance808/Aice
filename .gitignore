@@ -9,6 +9,15 @@ gateway/target/
 # 本地业务数据库及其日志文件包含用户信息，禁止提交
 gateway/app.db*
 
+# Python 环境、派生索引与测试缓存
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.index/
+# 本地运行环境包含凭证，禁止提交
+.env
+.env.local
 # 操作系统生成的文件
 Thumbs.db
 ehthumbs.db
