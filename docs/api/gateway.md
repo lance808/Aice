@@ -250,6 +250,18 @@ GET /v1/pending 与 GET /v1/pending/{id} 仅 JWT 所有者；详情包含 before
 
 同一实际目标的已提交同内容可返回 DEDUPLICATED 与已有 docId；路径穿越、隐藏目录、链接与不合法导航元数据被拒绝。提交后索引先持久排队，运行状态为 running/done/error，错误可通过运维重新发起，不回滚已经成功的 Markdown 提交。 <!-- 去重与索引 -->
 
+## 第 8 周：知识浏览与维护 <!-- 桌面使用的管理接口 -->
+
+所有接口仅 JWT，API Key 即使有 write 权限也不能浏览管理正文或创建维护任务。GET /v1/spaces 返回 [{id,name}] 白名单；GET /v1/vault/tree?space=personal 返回相对路径、name、type 与 children 数组，排除隐藏、Git、pending、conflicts 和非 Markdown。单次遍历最多 5000 项、20 层。 <!-- 浏览目录契约 -->
+
+GET /v1/vault/document?space=personal&path=事件/example.md 返回 {path,content,hash}，hash 为实际读取字节的 SHA256；路径穿越、绝对路径、隐藏内部目录或链接返回 403，合法缺失文档 404，超过二 MiB 返回 413，不返回绝对磁盘路径。 <!-- 原文读取边界 -->
+
+POST /v1/ops/reindex 接受 {space,full?}，省略 full 默认完整 FTS 重建和向量同步，false 仅增量；先校验空间写权限，持久接受后返回 202 {id,status:"running"}。GET /v1/ops/tasks/{id} 和 GET /v1/ops/tasks 只查询本人任务，输出 status、elapsedMs、result、error 和时间，其他用户编号 404。 <!-- 运维任务契约 -->
+
+默认 CORS 只允许 http://tauri.localhost、tauri://localhost、http://127.0.0.1:1430、http://localhost:1430；合法 OPTIONS 无需 JWT，未知来源不返回允许源。可用 aice.cors.allowed-origins 配置精确来源，禁止通配，允许 Authorization/Content-Type/X-API-Key 并公开 Retry-After，不使用跨站 Cookie。 <!-- 桌面跨域边界 -->
+
+Java 与 Uvicorn 间固定 HTTP/1.1，避免 h2c 升级丢失正文；聊天仍保留真实增量 SSE，不重写切片或回答来源。完整运行和备份说明见部署指南。 <!-- 真实联调修复 -->
+
 ## 契约测试与运行提示 <!-- 说明自动化测试执行范围 -->
 在网关模块执行 `mvn -Dtest=WeekThreeIntegrationTest test`，测试使用真实 SpringBootTest、MockMvc、UUID SQLite 文件、独立测试 vault 和异步 future 完成信号。是否通过以本次实际测试报告为准，本文不作验收结论。<!-- 说明执行命令和验证声明边界 -->
 测试容器使用大于 32 字节的 JWT 测试密钥，以及 `admin` / `testpassword` 测试账号；这些值仅用于独立测试环境。<!-- 说明测试固定凭证的限定用途 -->

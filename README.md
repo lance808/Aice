@@ -59,7 +59,36 @@ d:\Aice\
 - 按源文件摘要只重切变化文档，提交成功后持久排队同步 FTS 和向量，失败任务保留可查询状态。 <!-- 增量索引 -->
 - 详细恢复边界与隔离压测步骤见[第 7 周记录](docs/weekly/w7.md)。 <!-- 本周入口 -->
 
-## 本地启动网关 <!-- 换台机器照着做即可 -->
+## 第 8 周已交付 <!-- 对照计划 Day 43–48 -->
+
+- 原生 HTML/CSS/JavaScript 的 Tauri 工作台：登录、知识目录与原文、流式问答、逐行差异审阅和索引运维三页。 <!-- 桌面薄壳 -->
+- JWT 管理接口提供白名单内正文和目录、持久任务进度；精确桌面来源 CORS、路径与大小限制、界面内容纯文本展示。 <!-- 管理边界 -->
+- Windows 一键启动和核验停止、Compose 健康依赖与独立数据挂载、两个镜像定义；详细配置见[部署指南](docs/deployment.md)。 <!-- 可运行交付 -->
+- 演示链路、三条事实项目描述与限制见[演示说明](docs/demo.md)，实际验收记录见[第 8 周记录](docs/weekly/w8.md)。 <!-- 最终交付入口 -->
+
+## 一键运行完整应用 <!-- 首次下载所需时间取决于工具与网络 -->
+
+准备 JDK 21 或更高、Maven 3.9、Python 3.11 和 Git；桌面构建另需 Node、Rust MSVC、Windows SDK、WebView2。先保留已有独立记忆树 Git 仓库，确保工作树干净且忽略 pending/、conflicts/ 和 .index/；脚本不会替你初始化或提交记忆树。 <!-- 工具与正文前提 -->
+
+```powershell
+Copy-Item .env.example .env # 仅首次复制；已有配置不要覆盖，然后填写三个独立随机凭证
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start.ps1 # 单次进程运行本地脚本，不修改系统执行策略
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start.ps1 -Stop # 核实进程身份后停止两服务，保留全部数据
+```
+
+启动成功后，桌面地址为 `http://127.0.0.1:8080`，使用首次预置账户登录。完整本地模型可通过 AICE_EMBED_MODEL_PATH 指定，未提供时首次向量功能尝试联网下载；实际生成问答还需要 AICE_LLM_BASE_URL 与真实模型配置，未配置时明确提示不可用。 <!-- 首次功能条件 -->
+
+```powershell
+cd desktop # 进入桌面构建目录
+npm ci # 使用依赖锁安装Tauri命令行工具
+npm test # 验证流解析、引用、差异和协议边界
+npm run dev # 打开开发窗口并连接已启动的本机网关
+npm run build # 构建发布程序与Windows安装包
+```
+
+Docker 机器可在根仓库执行 `docker compose up --build -d`，网关仅发布回环 8080，Python 仅内部可见；当前本机无 Docker Engine，配置检查通过不等于容器实跑。依赖、模型和构建工具预先准备后可按上述步骤启动，干净机器的首次网络安装时间不作固定承诺。 <!-- 容器与时间边界 -->
+
+## 单独启动网关 <!-- 保留早期学习与接口调试方式 -->
 
 ```powershell
 cd d:\Aice\gateway                   # 进入网关模块目录

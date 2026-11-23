@@ -1,0 +1,12 @@
+[package] # 声明最小桌面壳的包信息。
+name = "aice-desktop" # 使用独立的桌面二进制名称。
+version = "0.1.0" # 与前端包和窗口配置保持版本一致。
+description = "艾斯知识工作台桌面壳" # 描述仅承担窗口承载的应用。
+edition = "2021" # 使用稳定的Rust语言版本。
+build = "build.rs" # 由构建脚本生成桌面配置资源。
+[build-dependencies] # 声明只在编译阶段使用的依赖。
+tauri-build = { version = "2", features = [] } # 使用Tauri2官方构建支持。
+[dependencies] # 声明运行时最小依赖。
+tauri = { version = "2", features = [] } # 不启用文件系统、命令行或HTTP插件。
+[features] # 提供Tauri发布构建要求的资源协议开关。
+custom-protocol = ["tauri/custom-protocol"] # 发布时通过内置协议读取静态前端。

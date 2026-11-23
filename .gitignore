@@ -18,6 +18,13 @@ __pycache__/
 # 本地运行环境包含凭证，禁止提交
 .env
 .env.local
+# 本地运行数据库、日志、模型权重与桌面构建产物
+runtime/
+models/
+desktop/node_modules/
+desktop/src-tauri/target/
+# Tauri 构建自动生成的能力模式，可由源码和依赖锁重建
+desktop/src-tauri/gen/
 # 操作系统生成的文件
 Thumbs.db
 ehthumbs.db

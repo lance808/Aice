@@ -1,0 +1,170 @@
+package com.aice.gateway.ops; // 声明第八周只读记忆库管理接口
+
+import com.aice.gateway.auth.UserContext; // 只信任既有认证链路建立的身份
+import com.aice.gateway.common.ApiResponse; // 沿用统一接口响应外壳
+import com.aice.gateway.common.HttpException; // 返回不含磁盘路径的业务错误
+import com.aice.gateway.ingest.IngestPaths; // 复用Markdown路径边界与摘要规则
+import com.aice.gateway.key.ScopeChecker; // 复用逻辑空间访问校验
+import com.aice.gateway.key.SpaceResolver; // 目录与展示名称只来自空间白名单
+import jakarta.servlet.http.HttpServletRequest; // 读取当前认证上下文
+import java.io.IOException; // 处理受限目录和正文读取失败
+import java.nio.ByteBuffer; // 在不跟随叶子链接的通道内有界读取正文
+import java.nio.channels.SeekableByteChannel; // 显式控制文件读取选项与最大读取量
+import java.nio.charset.StandardCharsets; // 正文固定按UTF八解码
+import java.nio.file.DirectoryStream; // 流式遍历以避免提前加载任意大小目录
+import java.nio.file.Files; // 查询文件类型与隐藏属性
+import java.nio.file.LinkOption; // 所有文件类型与打开操作禁止跟随链接
+import java.nio.file.NoSuchFileException; // 将缺失文件转换成资源不存在
+import java.nio.file.Path; // 使用经过校验的文件系统路径
+import java.nio.file.StandardOpenOption; // 文件通道仅允许只读打开
+import java.util.ArrayList; // 收集有限的目录树节点
+import java.util.Comparator; // 使目录树的展示顺序保持确定
+import java.util.List; // 表达空间列表与树节点列表
+import java.util.Map; // 返回明确白名单字段
+import java.util.Set; // 指定安全打开选项
+import org.springframework.web.bind.annotation.GetMapping; // 开放只读管理路由
+import org.springframework.web.bind.annotation.RequestParam; // 显式接收逻辑空间和相对路径
+import org.springframework.web.bind.annotation.RestController; // 注册统一JSON控制器
+
+@RestController // 管理端点同时受既有JWT拦截器保护
+public class VaultController { // 只向登录用户展示授权空间内的Markdown
+    private static final int MAX_DEPTH = 20; // 限制树的最大相对路径层级
+    private static final int MAX_ENTRIES = 5000; // 限制一次遍历可检查的总目录项
+    private static final int MAX_BYTES = 2 * 1024 * 1024; // 单次文档读取最多二MiB
+    private final SpaceResolver resolver; // 保存唯一空间配置来源
+    private final ScopeChecker scopes; // 保存既有空间权限入口
+    private final IngestPaths paths; // 保存既有路径安全规则
+
+    public VaultController(SpaceResolver resolver, ScopeChecker scopes, IngestPaths paths) { // 只注入现有共享组件
+        this.resolver = resolver; // 不复制或扩大空间白名单
+        this.scopes = scopes; // 保持其他业务一致的授权语义
+        this.paths = paths; // 共享所有路径片段的链接检查
+    } // 结束控制器初始化
+
+    @GetMapping("/v1/spaces") // 列表只允许JWT管理身份
+    public ApiResponse<List<Map<String, String>>> spaces(HttpServletRequest request) { // 返回逻辑编号和配置展示名
+        jwtOnly(request); // 控制器内再次明确拒绝Key管理访问
+        return ApiResponse.ok(resolver.spaces().entrySet().stream().map(entry -> Map.of("id", entry.getKey(), "name", entry.getValue())).toList()); // 不返回记忆库绝对目录
+    } // 结束空间列表读取
+
+    @GetMapping("/v1/vault/tree") // 读取单个逻辑空间的有限目录树
+    public ApiResponse<List<Map<String, Object>>> tree(HttpServletRequest request, @RequestParam(defaultValue = "personal") String space) { // 未提供空间时只选择个人空间
+        jwtOnly(request); // Key不得浏览管理目录
+        scopes.require(request, space, "read"); // 验证空间白名单与现存目录边界
+        Path root = resolver.resolve(space).toAbsolutePath().normalize(); // 所有响应路径相对于此授权目录
+        try { // 不将文件系统异常回传客户端
+            checked(root, root); // 即使目录本身被替换为链接也拒绝
+            if (!Files.exists(root, LinkOption.NOFOLLOW_LINKS)) { // 尚未建立的合法空间展示空树
+                return ApiResponse.ok(List.of()); // 不因读取而创建空间
+            } // 结束空间存在性检查
+            if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) { // 空间根必须是普通目录
+                throw forbidden(); // 设备或普通文件不可代替空间
+            } // 结束空间类型检查
+            return ApiResponse.ok(children(root, root, 0, new int[]{0})); // 全递归共享一个扫描计数器
+        } catch (IOException | SecurityException error) { // 无法验证的文件系统状态失败关闭
+            throw forbidden(); // 不泄露绝对目录和内部异常正文
+        } // 结束树读取异常处理
+    } // 结束空间目录树端点
+
+    @GetMapping("/v1/vault/document") // 读取单个空间内Markdown原文
+    public ApiResponse<Map<String, Object>> document(HttpServletRequest request, @RequestParam(defaultValue = "personal") String space, @RequestParam String path) { // 客户端只能提交空间内相对路径
+        jwtOnly(request); // 防御性拒绝Key管理身份
+        scopes.require(request, space, "read"); // 正文读取同样检查空间授权
+        Path root = resolver.resolve(space).toAbsolutePath().normalize(); // 取得固定授权空间边界
+        Path target; // 保存既有校验器认可的Markdown路径
+        try { // 现有写入规则的参数拒绝在只读入口统一映射权限拒绝
+            target = paths.target(space, path); // 拒绝上跳、绝对路径、非Markdown及隐藏内部目录
+            checked(root, target); // 再次校验空间根与全部现存片段
+            Path cursor = root; // 保留原始空间边界并单独遍历隐藏属性
+            for (Path part : root.relativize(target)) { // 同时阻止Windows隐藏属性文件绕过名称规则
+                cursor = cursor.resolve(part); // 逐层取得已经检查过的目录项
+                if (Files.exists(cursor, LinkOption.NOFOLLOW_LINKS) && Files.isHidden(cursor)) { // 隐藏文件或隐藏父目录都不公开
+                    throw forbidden(); // 统一路径拒绝响应
+                } // 结束隐藏属性检查
+            } // 结束正文路径隐藏属性检查
+            if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) { // 合法但缺失的Markdown具有资源不存在语义
+                throw new HttpException(404, 40482, "文档不存在"); // 不回显用户输入和真实路径
+            } // 结束正文存在性检查
+            byte[] content = read(target); // 实际通道读取同样执行二MiB上限
+            return ApiResponse.ok(Map.of("path", path, "content", new String(content, StandardCharsets.UTF_8), "hash", IngestPaths.hash(content))); // 摘要严格对应读取到的原始字节
+        } catch (HttpException error) { // 不改变资源缺失和正文超限的明确状态
+            if (error.getStatus() == 400) { // IngestPaths原有写入接口继续保持四百语义
+                throw forbidden(); // 只读接口非法路径固定返回四百零三
+            } // 结束路径异常状态转换
+            throw error; // 已明确分类的业务异常原样保留
+        } catch (NoSuchFileException error) { // 校验后文件被删除仍按资源不存在响应
+            throw new HttpException(404, 40482, "文档不存在"); // 不暴露底层文件路径
+        } catch (IOException | SecurityException error) { // 无法安全读取时不返回部分正文
+            throw forbidden(); // 所有文件系统细节都留在服务端
+        } // 结束正文读取异常处理
+    } // 结束文档读取端点
+
+    private List<Map<String, Object>> children(Path root, Path directory, int depth, int[] visited) throws IOException { // 深度与数量上限覆盖所有可见和不可见目录项
+        List<Map<String, Object>> nodes = new ArrayList<>(); // 当前目录只收集有限节点
+        checked(root, directory); // 在打开目录之前复查真实边界
+        try (DirectoryStream<Path> entries = Files.newDirectoryStream(directory)) { // 流式扫描不跟随目录链接
+            for (Path entry : entries) { // 每项只在授权空间内处理
+                if (++visited[0] > MAX_ENTRIES) { // 非Markdown与隐藏项目也计入工作量上限
+                    throw new HttpException(413, 41382, "目录项目超过读取上限"); // 不返回不完整且误导的树
+                } // 结束遍历数量检查
+                String name = entry.getFileName().toString(); // 仅使用叶子名称决定展示资格
+                if (name.startsWith(".") || name.equalsIgnoreCase("pending") || name.equalsIgnoreCase("conflicts")) { // 明确隐藏Git元数据和内部审批正文
+                    continue; // 不进入排除目录
+                } // 结束名称排除检查
+                checked(root, entry); // 任何可见符号链接和联接均直接拒绝
+                if (Files.isHidden(entry)) { // 同时排除平台隐藏属性
+                    continue; // 不公开隐藏元数据
+                } // 结束隐藏属性检查
+                boolean directoryEntry = Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS); // 只有普通目录可递归
+                if (!directoryEntry && (!Files.isRegularFile(entry, LinkOption.NOFOLLOW_LINKS) || !name.endsWith(".md"))) { // 不公开其他扩展名或特殊文件
+                    continue; // 非Markdown不会出现在响应内
+                } // 结束节点类型过滤
+                String relative = root.relativize(entry).toString().replace('\\', '/'); // 响应永远使用空间内相对路径
+                List<Map<String, Object>> nested = directoryEntry && depth + 1 < MAX_DEPTH ? children(root, entry, depth + 1, visited) : List.of(); // 二十层节点可见但不继续深入
+                nodes.add(Map.of("path", relative, "name", name, "type", directoryEntry ? "directory" : "file", "children", nested)); // 两种节点都具有稳定children数组
+            } // 结束当前目录扫描
+        } // 关闭目录句柄
+        nodes.sort(Comparator.comparing((Map<String, Object> node) -> !"directory".equals(node.get("type"))).thenComparing(node -> (String) node.get("name"))); // 先目录后文件并按名称稳定排序
+        return nodes; // 返回不含磁盘位置的有限树
+    } // 结束递归目录映射
+
+    private void checked(Path root, Path target) throws IOException { // 在既有路径校验之外拒绝空间根本身的重定向
+        try { // 将写入校验器的路径错误转换成只读权限错误
+            paths.checked(root, target); // 复查从vault到目标的每个现存路径片段
+        } catch (HttpException error) { // 既有校验器不改变全局语义
+            throw forbidden(); // 此入口统一返回权限拒绝
+        } // 结束共享校验器异常处理
+        if (!target.toAbsolutePath().normalize().startsWith(root) || Files.isSymbolicLink(root) || Files.exists(root, LinkOption.NOFOLLOW_LINKS) && !root.toRealPath().equals(root)) { // 根目录真实位置必须与规范位置相等
+            throw forbidden(); // 联接到库内其他空间也不能放行
+        } // 结束空间真实边界检查
+        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS) && (Files.isSymbolicLink(target) || !target.toRealPath().equals(target.toAbsolutePath().normalize()) || !target.toRealPath().startsWith(root))) { // 目标必须真实位于当前空间且完全无重定向
+            throw forbidden(); // 符号链接与Windows联接全部拒绝
+        } // 结束目标真实路径检查
+    } // 结束安全只读路径校验
+
+    private static byte[] read(Path target) throws IOException { // 限制实际读取量并拒绝叶子符号链接
+        try (SeekableByteChannel channel = Files.newByteChannel(target, Set.of(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS))) { // 不以普通文件流跟随最后一个链接
+            if (channel.size() > MAX_BYTES) { // 先拒绝明显超大文件以减少分配
+                throw new HttpException(413, 41383, "文档超过2MiB读取上限"); // 错误响应不包含正文
+            } // 结束初始大小检查
+            ByteBuffer buffer = ByteBuffer.allocate(MAX_BYTES + 1); // 额外一字节检测读取期间增长的文件
+            while (buffer.hasRemaining() && channel.read(buffer) != -1) { // 实际读取也永远不会超出有限缓冲区
+                if (buffer.position() > MAX_BYTES) { // 不接受读取期间变大的文件
+                    throw new HttpException(413, 41383, "文档超过2MiB读取上限"); // 不返回截断正文
+                } // 结束运行时大小检查
+            } // 结束有界读取
+            return java.util.Arrays.copyOf(buffer.array(), buffer.position()); // 只复制实际读取的正文部分
+        } // 关闭文件通道
+    } // 结束有界正文读取
+
+    private static void jwtOnly(HttpServletRequest request) { // 管理入口自身也要求已认证JWT身份
+        UserContext.currentId(request); // 未认证请求不能借用空Key属性
+        if (UserContext.keyId(request) != null) { // Key具有写权限也不能浏览管理资源
+            throw new HttpException(403, 40301, "该认证方式无权访问此接口"); // 沿用拦截器的管理拒绝信息
+        } // 结束Key身份检查
+    } // 结束JWT管理身份校验
+
+    private static HttpException forbidden() { // 统一所有路径与链接拒绝响应
+        return new HttpException(403, 40382, "无权读取该文档或目录"); // 不回显磁盘路径与内部目录细节
+    } // 结束权限异常构造
+} // 结束只读记忆库控制器

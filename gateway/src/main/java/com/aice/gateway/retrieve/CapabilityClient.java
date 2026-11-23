@@ -28,7 +28,7 @@ public class CapabilityClient { // 不承担检索算法、模型运行或外部
     private static final Set<String> PATHS = Set.of("/retrieve", "/reindex", "/sync", "/parse", "/incremental"); // 禁止调用方传入任意URL或非内部端点
     private static final TypeReference<Map<String, Object>> OBJECT = new TypeReference<>() {}; // JSON根节点必须为对象并保留原始公共字段
     private final ObjectMapper json; // 保存应用共用的JSON配置
-    private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).followRedirects(HttpClient.Redirect.NEVER).build(); // 固定连接超时且禁止重定向携带内部凭证
+    private final HttpClient http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(Duration.ofSeconds(2)).followRedirects(HttpClient.Redirect.NEVER).build(); // Uvicorn 使用 HTTP/1.1，禁用 h2c 升级以免首个请求丢失正文
     private final URI base; // 私有保存经过验证的HTTP服务根地址
     private final String token; // 私有保存服务间凭证且不提供日志与公开访问器
     private final long timeoutSeconds; // 保存整个内部调用允许的最大秒数
