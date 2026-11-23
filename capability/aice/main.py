@@ -6,10 +6,11 @@ from fastapi import Depends, FastAPI, HTTPException, Request  # 创建内部 HTT
 from .chunker import chunk_sections  # 把标题段落切为带定位信息的窗口
 from .config import Settings  # 读取白名单和索引路径
 from .fts_index import FTSIndex  # 访问可重建中文关键词索引
+from .incremental import INDEX_LOCK, sync_changed  # 重建、同步与增量共享一致性锁
 from .internal_auth import require_internal  # 所有能力调用必须通过服务间认证
 from .parser import load_doc, split_by_heading  # 复用 frontmatter 和标题解析器
 from .reindex import rebuild  # 调用原子全量重建逻辑
-from .schemas import ParseRequest, QueryRequest, ReindexRequest, RetrieveRequest, ChatRequest  # 严格校验服务输入
+from .schemas import ParseRequest, QueryRequest, ReindexRequest, RetrieveRequest, ChatRequest, IncrementalRequest  # 严格校验服务输入
 app = FastAPI(title="Aice internal capability", docs_url=None, redoc_url=None)  # 内部能力服务默认不开放交互文档
 @app.exception_handler(PermissionError)  # 白名单拒绝统一为权限错误
 async def forbidden(request, error):  # 不将本地目录暴露给调用方
@@ -70,7 +71,8 @@ def sync(body: ReindexRequest):  # 只对变更的文档重新嵌入
     if body.space is not None:  # 指定空间时先验证白名单
         settings.space_path(body.space)  # 拒绝空间编号伪装路径
     try:  # 将缺少模型或存储依赖归一为运行状态
-        return get_retriever(settings).sync(body.space)  # 显式返回实际同步统计
+        with INDEX_LOCK:  # 与增量和全量源清单更新互斥
+            return get_retriever(settings).sync(body.space)  # 显式返回实际同步统计
     except (ImportError, RuntimeError, OSError):  # 模型未安装或目录不可写均明确报告
         raise HTTPException(status_code=503, detail="向量同步不可用，请检查模型与索引配置") from None  # 保留旧关键词索引可用性
 @app.post("/reindex", dependencies=[Depends(require_internal)])  # 重建只能由受信任的网关发起
@@ -79,4 +81,14 @@ def reindex(body: ReindexRequest):  # 全量解析和写入在工作线程中完
     selected = settings.spaces if body.space is None else {body.space: settings.spaces.get(body.space)}  # 可按单空间触发
     for space in selected:  # 所有将被重建的空间都必须通过授权路径检查
         settings.space_path(space)  # 禁止未知空间与链接越界
-    return rebuild(settings.vault, FTSIndex(settings.index), selected)  # 原子替换派生内容，不修改 Markdown
+    with INDEX_LOCK:  # 全量重建与并发增量和向量同步不能交错写清单
+        return rebuild(settings.vault, FTSIndex(settings.index), selected)  # 原子替换派生内容，不修改 Markdown
+@app.post("/incremental", dependencies=[Depends(require_internal)])  # Git 提交后只重新处理发生变化的文档
+def incremental(body: IncrementalRequest):  # 在工作线程完成扫描与数据库事务
+    settings = Settings()  # 固定本次白名单和索引路径
+    if body.space is not None:  # 指定空间必须先通过路径授权
+        settings.space_path(body.space)  # 不能借增量接口遍历任意目录
+    try:  # 模型不可用时任务明确失败，可由运维重新发起
+        return sync_changed(settings, body.space, body.vector, get_retriever(settings) if body.vector else None)  # 复用模型和文档指纹实现真正增量
+    except (ImportError, RuntimeError, OSError):  # 不输出内部路径和凭证
+        raise HTTPException(status_code=503, detail="增量索引不可用，请检查文档与模型配置") from None  # 不把失败伪造成完成

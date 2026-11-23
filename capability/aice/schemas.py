@@ -26,6 +26,10 @@ class ChatRequest(RetrieveRequest):  # 流式问答复用检索参数
     model: str = Field(default="aice-chat", min_length=1, max_length=200)  # 外部模型别名由网关目录校验
     persona: dict = Field(default_factory=dict)  # 网关只发送所属人设配置
     history: list[HistoryMessage] = Field(default_factory=list, max_length=100)  # 历史只从服务器会话读取
+class IncrementalRequest(BaseModel):  # 提交后增量任务支持仅关键词或同时同步向量
+    model_config = ConfigDict(extra="forbid")  # 禁止扩展到任意磁盘路径
+    space: str | None = None  # 省略时只处理白名单中的全部空间
+    vector: bool = True  # 默认更新两种派生索引
 class ReindexRequest(BaseModel):  # 显式触发全量重建
     model_config = ConfigDict(extra="forbid")  # 首期请求体仅允许可选空间
     space: str | None = None  # 省略时重建所有配置空间
