@@ -39,7 +39,7 @@ public class ChatProxy { // 代理只转发受控事件并在合法完成时提�
     private final URI base; // 只允许配置提供的HTTP服务根地址
     private final String token; // 内部令牌绝不来自外部请求字段
     private final long timeoutSeconds; // 整个网络及流处理的总秒数限制
-    private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).followRedirects(HttpClient.Redirect.NEVER).build(); // 禁止重定向泄露内部凭证
+    private final HttpClient http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(Duration.ofSeconds(2)).followRedirects(HttpClient.Redirect.NEVER).build(); // 与 Uvicorn 固定 HTTP/1.1，避免 h2c 升级丢正文且禁止重定向
 
     public ChatProxy(ObjectMapper json, ConversationService conversations, AuditService audit, @Value("${aice.capability.base-url:http://127.0.0.1:8000}") String baseUrl, @Value("${aice.capability.token:}") String token, @Value("${aice.chat.timeout-seconds:120}") long timeoutSeconds) { // 默认总超时为一百二十秒
         this.json = json; // 沿用应用公共JSON契约

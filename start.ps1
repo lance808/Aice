@@ -1,0 +1,214 @@
+﻿[CmdletBinding()] # 启用标准脚本错误处理与帮助约定。
+param([switch]$UseDocker, [switch]$Stop, [switch]$InstallDependencies, [string]$EnvFile = '.env', [string]$VaultPath = '', [string]$RuntimePath = '') # 默认本地启动；可明确选择独立配置、正文和运行目录。
+Set-StrictMode -Version Latest # 提前暴露缺失字段与未初始化变量。
+$ErrorActionPreference = 'Stop' # 任何关键步骤失败立即停止启动流程。
+$projectRoot = $PSScriptRoot # 始终以脚本所在仓库根目录定位文件。
+function Resolve-ProjectPath([string]$Value) { # 相对路径统一相对于项目根目录，避免调用位置改变含义。
+    if (-not [IO.Path]::IsPathRooted($Value)) { $Value = Join-Path $projectRoot $Value } # 不依赖当前终端目录。
+    return [IO.Path]::GetFullPath($Value).TrimEnd([IO.Path]::DirectorySeparatorChar) # 使用规范绝对路径核验状态与挂载。
+} # 结束项目路径解析。
+$envPath = Resolve-ProjectPath $EnvFile # 配置路径仅用于启动，本地停止不读取配置。
+$vaultRoot = Resolve-ProjectPath $(if ($VaultPath) { $VaultPath } elseif ($env:AICE_VAULT_PATH) { $env:AICE_VAULT_PATH } else { 'memory-vault' }) # 参数优先于调用者环境，配置文件值稍后解析。
+$runtimeRoot = Resolve-ProjectPath $(if ($RuntimePath) { $RuntimePath } else { 'runtime' }) # 运行目录可独立隔离，停止时复用相同参数。
+$statePath = Join-Path $runtimeRoot 'run.json' # 记录本脚本创建的实际进程及启动器。
+$pythonExecutables = @() # 允许的解释器路径在本地启动或停止时从虚拟环境配置读取。
+$jarPath = Join-Path $projectRoot 'gateway/target/gateway-0.0.1-SNAPSHOT.jar' # 固定可执行网关产物路径。
+$venvPython = Join-Path $projectRoot '.venv/Scripts/python.exe' # Windows 项目虚拟环境解释器。
+$savedEnvironment = @{} # 保存被脚本修改的调用者环境以便恢复。
+$started = [System.Collections.Generic.List[object]]::new() # 失败时只回收本次创建的进程对象。
+function Set-ChildEnvironment([string]$Name, [string]$Value) { # 所有环境写入统一经过可恢复入口。
+    if (-not $savedEnvironment.ContainsKey($Name)) { $savedEnvironment[$Name] = [Environment]::GetEnvironmentVariable($Name, 'Process') } # 第一次修改时保留原值。
+    [Environment]::SetEnvironmentVariable($Name, $Value, 'Process') # 仅当前脚本和随后启动的子进程可见。
+} # 结束环境写入函数。
+function Import-LocalEnvironment { # 只解析受限键值语法，绝不执行环境文件内容。
+    if (-not (Test-Path -LiteralPath $envPath -PathType Leaf)) { throw '缺少 .env；请复制 .env.example 为 .env，替换三个凭证占位值后重试。' } # 不自动生成或打印密钥。
+    $seen = @{} # 重复键拒绝处理，避免与 Compose 的覆盖顺序发生分歧。
+    foreach ($line in [IO.File]::ReadAllLines($envPath, [Text.Encoding]::UTF8)) { # 按明确编码逐行处理。
+        if ([string]::IsNullOrWhiteSpace($line) -or $line.TrimStart().StartsWith('#')) { continue } # 忽略空行及整行注释。
+        if ($line -notmatch '^\s*(AICE_[A-Z0-9_]+|FASTEMBED_CACHE_PATH|HF_HOME)\s*=\s*(.*)$') { throw '环境文件存在不支持的键值语法；请按模板填写。' } # 拒绝任意脚本、导出语法和多行值。
+        $name = $Matches[1]; $raw = $Matches[2].Trim() # 只提取变量名与待验证的字面值。
+        if ($seen.ContainsKey($name)) { throw "环境文件存在重复键 $name。" } # 只输出键名，不回显敏感值。
+        $seen[$name] = $true # 环境优先规则不影响文件内部重复检查。
+        if ($raw.StartsWith('#')) { $value = '' } elseif ($raw.StartsWith("'")) { # 等号后直接注释表示空值，单引号内部原样保留 JSON 与特殊字符。
+            if ($raw -notmatch "^'([^']*)'\s*(?:#.*)?$") { throw '环境文件单引号值不完整。' } # 不允许引号后出现可执行内容。
+            $value = $Matches[1] # 不做变量替换或反斜杠展开。
+        } elseif ($raw.StartsWith('"')) { # 双引号同样按字面值解析，不执行插值。
+            if ($raw -notmatch '^"([^"]*)"\s*(?:#.*)?$') { throw '环境文件双引号值不完整。' } # 简化语法避免与 Compose 产生转义歧义。
+            $value = $Matches[1] # 保留引号内实际字符。
+            if ($value.Contains('\')) { throw '含反斜杠的值请使用单引号，避免 Compose 双引号转义差异。' } # Windows 路径和转义文本使用单引号保持一致。
+        } else { $value = ($raw -replace '\s+#.*$', '').Trim() } # 无引号值仅移除空格开头的行尾注释。
+        if ($value.Contains('$')) { throw '环境值请勿使用美元符号或变量插值；随机密钥建议使用十六进制。' } # 与 Compose 的插值规则保持可预期。
+        if ($null -eq [Environment]::GetEnvironmentVariable($name, 'Process')) { Set-ChildEnvironment $name $value } # 调用者已有环境优先。
+    } # 结束环境文件逐行读取。
+    foreach ($name in @('AICE_JWT_SECRET', 'AICE_INTERNAL_TOKEN', 'AICE_ADMIN_PASSWORD')) { # 三项生产凭证都不提供默认值。
+        $value = [Environment]::GetEnvironmentVariable($name, 'Process') # 读取最终有效值但不写入日志。
+        if ([string]::IsNullOrWhiteSpace($value) -or $value.StartsWith('REPLACE_')) { throw "请设置 $name 并替换模板占位值。" } # 只提示缺失变量名。
+    } # 结束必填凭证检查。
+    if ([Text.Encoding]::UTF8.GetByteCount($env:AICE_JWT_SECRET) -lt 32) { throw '签名密钥至少需要三十二字节。' } # 与网关签名安全要求保持一致。
+    if ($env:AICE_ADMIN_PASSWORD.Length -lt 12) { throw '初始管理员密码至少使用十二个字符。' } # 避免首次启动误用短密码。
+    if ([string]::IsNullOrWhiteSpace($env:AICE_SPACES)) { throw '请按模板设置 AICE_SPACES JSON 白名单。' } # 不让两端采用不同的空白配置。
+    $spaces = $env:AICE_SPACES | ConvertFrom-Json # 使用 JSON 解析器验证，不运行内容。
+    if ($null -eq $spaces -or @($spaces.PSObject.Properties).Count -ne 1 -or @($spaces.PSObject.Properties.Name)[0] -ne 'personal' -or $spaces.personal -ne '个人') { throw '当前 Java 默认只配置 personal 到个人；修改空间需要先同步 Java 应用配置，本脚本仅接受该默认映射。' } # 明确默认空间的一致性约束，并拒绝错误字段而不执行内容。
+} # 结束受限环境加载。
+function Get-PythonExecutables { # Windows 虚拟环境启动器可能由基础解释器执行实际服务。
+    $paths = @($venvPython) # 虚拟环境入口始终属于允许列表。
+    $config = Join-Path $projectRoot '.venv/pyvenv.cfg' # 不执行配置内容，仅提取明确的解释器路径。
+    if (Test-Path -LiteralPath $config -PathType Leaf) { # 已有虚拟环境配置提供基础解释器身份。
+        foreach ($line in [IO.File]::ReadAllLines($config)) { if ($line -match '^executable\s*=\s*(.+)$') { $paths += Resolve-ProjectPath $Matches[1] } } # 仅识别标准路径字段。
+    } # 结束虚拟环境配置读取。
+    return $paths # 实际路径仍须与系统命令、启动时间及父子关系同时匹配。
+} # 结束解释器路径列表读取。
+function Get-ProcessRecord([string]$Kind, $Process) { # 写入系统报告的实际身份，不假定启动路径等于可执行路径。
+    $info = Get-CimInstance Win32_Process -Filter "ProcessId = $($Process.Id)" # 查询由本次启动句柄标识的进程。
+    if ($null -eq $info -or [string]::IsNullOrWhiteSpace($info.CommandLine) -or [string]::IsNullOrWhiteSpace($info.ExecutablePath)) { throw '无法读取新建进程身份，启动中止。' } # 身份不完整时不写入不可靠状态。
+    return [ordered]@{ kind = $Kind; pid = $Process.Id; startedUtc = $Process.StartTime.ToUniversalTime().ToString('o'); executable = [string]$info.ExecutablePath; marker = $(if ($Kind -eq 'gateway') { $jarPath } else { $venvPython }); commandLine = [string]$info.CommandLine } # 只记录启动命令，无环境及凭证。
+} # 结束新建进程身份记录。
+function Resolve-OwnedProcess($Record) { # 停止前同时检查固定路径、进程标识与创建时间。
+    foreach ($field in @('kind', 'pid', 'startedUtc', 'executable', 'marker', 'commandLine')) { if ($null -eq $Record.PSObject.Properties[$field]) { throw '进程记录缺少身份字段，拒绝停止；请人工核实旧记录。' } } # 旧记录不猜测升级。
+    if ($Record.kind -notin @('gateway', 'capability')) { throw '进程记录类型不合法，拒绝停止。' } # 不允许记录扩展为任意命令。
+    if ($null -ne $Record.PSObject.Properties['children']) { foreach ($child in @($Record.children)) { Resolve-OwnedProcess ([pscustomobject]$child) } } # 启动器已退出时也核验并回收被记录的实际解释器。
+    $expected = if ($Record.kind -eq 'gateway') { $jarPath } else { $venvPython } # 固定项目路径由脚本重新计算。
+    if (-not [string]::Equals([string]$Record.marker, $expected, [StringComparison]::OrdinalIgnoreCase)) { throw '进程记录不属于当前项目，拒绝停止。' } # 防止复制其他项目的状态文件。
+    $candidate = Get-Process -Id ([int]$Record.pid) -ErrorAction SilentlyContinue # 已退出的旧进程无需处理。
+    if ($null -eq $candidate) { return $null } # 不因无进程而报错。
+    if ($candidate.StartTime.ToUniversalTime().ToString('o') -ne [string]$Record.startedUtc) { throw '进程编号已经复用，拒绝停止并保留记录。' } # 绝不只凭 PID 终止进程。
+    $info = Get-CimInstance Win32_Process -Filter "ProcessId = $($candidate.Id)" # 获取操作系统提供的实际命令与可执行路径。
+    if ($null -eq $info -or [string]::IsNullOrWhiteSpace($info.CommandLine) -or [string]::IsNullOrWhiteSpace($info.ExecutablePath)) { throw '无法核实进程命令，拒绝停止。' } # 缺少证据时不猜测身份。
+    if (-not [string]::Equals([string]$info.ExecutablePath, [string]$Record.executable, [StringComparison]::OrdinalIgnoreCase)) { throw '进程可执行路径不匹配，拒绝停止。' } # 记录路径必须与实际进程一致。
+    if ($Record.kind -eq 'gateway') { # Java 命令必须指向当前项目的固定产物。
+        if ([IO.Path]::GetFileName($info.ExecutablePath) -ne 'java.exe' -or $info.CommandLine -notmatch ('(?i)-jar\s+"?' + [regex]::Escape($jarPath) + '"?(?:\s|$)')) { throw '网关命令不匹配，拒绝停止。' } # 限定可执行文件名与精确产物路径。
+    } elseif ($info.ExecutablePath -notin $pythonExecutables -or $info.CommandLine -notmatch '(?i)-m\s+uvicorn\s+aice\.main:app\s+--host\s+127\.0\.0\.1\s+--port\s+8000(?:\s|$)') { throw '能力服务命令不匹配，拒绝停止。' } # 允许虚拟环境入口或其已配置基础解释器，固定模块和监听参数。
+    if (-not [string]::Equals([string]$info.CommandLine, [string]$Record.commandLine, [StringComparison]::Ordinal)) { throw '进程完整命令已变化，拒绝停止。' } # 命令必须与启动时的实际记录完全一致。
+    return $candidate # 只返回已通过全部身份核验的进程。
+} # 结束归属验证。
+function Stop-ManagedProcess($Process) { # 回收已持有或已核验进程及其子进程，兼容 Windows 虚拟环境启动器。
+    $Process.Refresh(); if ($Process.HasExited) { return } # 已自然退出时无需再次操作。
+    foreach ($info in @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($Process.Id)")) { # 失败回收同样覆盖虚拟环境启动器创建的真实解释器。
+        if ($info.Name -ne 'python.exe') { continue } # 系统控制台宿主等其他子项不作为服务身份，也不对其执行终止。
+        if ($info.ExecutablePath -notin $pythonExecutables -or $info.CommandLine -notmatch '(?i)-m\s+uvicorn\s+aice\.main:app\s+--host\s+127\.0\.0\.1\s+--port\s+8000(?:\s|$)') { throw '发现未能核验的后代进程，拒绝整树终止。' } # 不使用不加区分的进程树强杀。
+        $child = Get-Process -Id $info.ProcessId -ErrorAction Stop # 获取该直接子进程的系统句柄。
+        if ($child.StartTime.ToUniversalTime() -lt $Process.StartTime.ToUniversalTime()) { throw '后代创建时间异常，拒绝停止。' } # 防止父编号被复用后错误关联。
+        Stop-ManagedProcess $child # 仅递归停止已经核验的解释器后代。
+    } # 结束后代身份检查。
+    $Process.Refresh(); if ($Process.HasExited) { return } # 子解释器退出后启动器可能已自然退出。
+    Stop-Process -InputObject $Process -Force -ErrorAction Stop # 使用已持有的系统进程对象停止，避免重新按编号查找以及误杀未核验子进程。
+    if (-not $Process.WaitForExit(5000)) { throw '已核验进程停止超时，请人工确认。' } # 释放端口后再允许后续启动。
+} # 结束受管理进程树回收。
+function Stop-LocalServices { # 仅管理本脚本创建并记录的本地服务。
+    if (-not (Test-Path -LiteralPath $statePath)) { Write-Host '没有本地进程记录。'; return } # 不扫描并终止其他进程。
+    $records = @((Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json) | ForEach-Object { $_ }) # 状态文件只按 JSON 数据解析。
+    if ($records.Count -gt 2) { throw '进程记录数量异常，拒绝停止。' } # 限制状态文件允许的进程数量。
+    $verified = @($records | ForEach-Object { Resolve-OwnedProcess $_ }) # 先验证整组身份，再执行任何停止操作。
+    foreach ($process in $verified) { if ($null -ne $process) { Stop-ManagedProcess $process } } # 使用已核验进程作为树根停止，避免虚拟环境启动器留下子进程。
+    $resolvedState = [IO.Path]::GetFullPath($statePath) # 删除前解析实际绝对路径。
+    if ($resolvedState -ne (Join-Path $runtimeRoot 'run.json')) { throw '状态路径异常，拒绝删除。' } # 仅允许删除固定运行记录。
+    Remove-Item -LiteralPath $resolvedState -Force # 保留日志、业务库、正文及全部缓存。
+    Write-Host '已停止本脚本记录的本地服务，数据与日志保留。' # 不输出任何凭证。
+} # 结束本地停止流程。
+function Assert-FreePort([int]$Port) { # 在构建前确认不会启动到其他服务占用的端口。
+    $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $Port) # 检测与实际服务相同的回环地址。
+    try { $listener.Start() } catch { throw "本机端口 $Port 已占用；请先确认原服务并停止，脚本不会接管它。" } finally { $listener.Stop() } # 立即释放检查用套接字。
+} # 结束端口预检。
+function Wait-LocalHealth([string]$Uri, $Process) { # 对单个服务最多等待六十秒。
+    $deadline = [DateTime]::UtcNow.AddSeconds(60) # 健康检查不包含依赖安装和编译耗时。
+    while ([DateTime]::UtcNow -lt $deadline) { # 仅在限定窗口内重试。
+        $Process.Refresh(); if ($Process.HasExited) { throw '新服务已退出，请查看 runtime/logs 中对应日志。' } # 进程提前退出立即报告。
+        try { $reply = Invoke-RestMethod -Uri $Uri -TimeoutSec 2; if ($reply.status -eq 'ok') { return } } catch { } # 仅接受实际健康响应。
+        Start-Sleep -Seconds 1 # 每秒重试，不忙循环。
+    } # 结束限时探活。
+    throw '服务六十秒内未就绪，请查看 runtime/logs；本次新建进程将被回收。' # 不把 HTTP 响应内容或密钥写入异常。
+} # 结束健康轮询。
+try { # 无论成功失败，都恢复调用者环境。
+    $pythonExecutables = @(Get-PythonExecutables) # 停止也能独立读取允许的真实解释器路径。
+    if ($Stop -and -not $UseDocker) { Stop-LocalServices; return } # 本地停止不要求读取凭证或检测构建工具。
+    if ($UseDocker -and ($VaultPath -or $RuntimePath)) { throw 'VaultPath 与 RuntimePath 仅用于本地模式；容器挂载以 Compose 配置为准。' } # 不静默忽略隔离参数。
+    if (-not ($Stop -and $UseDocker)) { Import-LocalEnvironment } # 容器停止使用占位配置即可，不要求仍持有生产密钥。
+    if (-not $VaultPath -and $env:AICE_VAULT_PATH) { $vaultRoot = Resolve-ProjectPath $env:AICE_VAULT_PATH } # 配置文件提供的本地正文路径也可生效。
+    if ($UseDocker) { # 容器模式不检测本机 Java、Python 或 Maven。
+        $docker = (Get-Command docker -ErrorAction Stop).Source # 明确要求 Docker 命令存在。
+        Push-Location $projectRoot # Compose 相对路径始终以根目录解释。
+        try { # 即使容器命令失败也恢复原目录。
+            & $docker compose version # 提前检查 Compose 插件可用性。
+            if ($LASTEXITCODE -ne 0) { throw 'Docker Compose 插件不可用。' } # 不继续执行未知工具版本。
+            if ($Stop) { & $docker compose --env-file (Join-Path $projectRoot '.env.example') stop } else { & $docker compose --env-file $envPath up --build -d } # 自定义配置路径明确传给 Compose；停止无需实际密钥。
+            if ($LASTEXITCODE -ne 0) { throw 'Docker Compose 操作失败，请查看终端错误。' } # 不把失败当作成功。
+            if (-not $Stop) { Write-Host '容器已提交启动；请运行 docker compose ps 核实健康状态，桌面连接 http://127.0.0.1:8080。' } # 不声称健康检查已经通过。
+        } finally { Pop-Location } # 恢复调用者所在目录。
+        return # 容器模式不进入本地启动分支。
+    } # 结束容器分支。
+    if (Test-Path -LiteralPath $statePath) { throw '已存在 runtime/run.json；请先执行 .\start.ps1 -Stop，核实并清理上一轮进程记录。' } # 不重复启动或自动接管旧进程。
+    Assert-FreePort 8000; Assert-FreePort 8080 # 确认两个固定本机端口均空闲。
+    if (-not (Test-Path -LiteralPath (Join-Path $vaultRoot '.git'))) { throw '正文目录缺少独立 Git 仓库标记；请先准备原仓库，本脚本不自动初始化或提交。' } # 同时支持普通仓库目录与工作树标记文件。
+    if ($runtimeRoot -eq $vaultRoot -or $runtimeRoot.StartsWith($vaultRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw '运行目录不得位于正文目录内部。' } # 不向正文树写入日志和派生数据。
+    $null = Get-Command git -ErrorAction Stop # 网关审批需要系统已安装的 Git。
+    if ($env:JAVA_HOME) { # 优先使用用户明确选择的 JDK。
+        $javaExe = Join-Path $env:JAVA_HOME 'bin/java.exe'; $javacExe = Join-Path $env:JAVA_HOME 'bin/javac.exe' # Java 与编译器必须来自同一个 JDK。
+        if (-not (Test-Path -LiteralPath $javaExe) -or -not (Test-Path -LiteralPath $javacExe)) { throw 'JAVA_HOME 必须指向包含 java 和 javac 的 JDK。' } # 不悄悄忽略错误的 JAVA_HOME。
+    } else { # 未设置时从当前路径找到编译器并推导 JDK。
+        $javacExe = (Get-Command javac -ErrorAction Stop).Source; $jdkRoot = Split-Path (Split-Path $javacExe -Parent) -Parent # 避免 Maven 使用另一套运行时。
+        $javaExe = Join-Path $jdkRoot 'bin/java.exe'; Set-ChildEnvironment 'JAVA_HOME' $jdkRoot # 仅为本次构建和子进程设置 JDK。
+    } # 结束 JDK 选择。
+    $javaVersion = (& $javacExe -version | Out-String) # 通过编译器标准输出检查 JDK，避免旧版 PowerShell 把 Java 标准错误版本信息当异常。
+    if ($LASTEXITCODE -ne 0 -or $javaVersion -notmatch 'javac\s+(\d+)(?:\.|\s|$)' -or [int]$Matches[1] -lt 21) { throw '本地启动需要 JDK 21 或更新版本，请调整 JAVA_HOME。' } # Maven 以二十一为编译目标，较新完整 JDK 同样可用。
+    $maven = (Get-Command mvn -ErrorAction Stop).Source # 不自动下载或全局安装 Maven。
+    foreach ($folder in @('gateway', 'index', 'model-cache', 'logs', 'tmp')) { $null = New-Item -ItemType Directory -Path (Join-Path $runtimeRoot $folder) -Force } # 用户运行时才创建数据目录。
+    if (-not (Test-Path -LiteralPath $venvPython)) { # 干净机器首次创建项目隔离环境。
+        $pythonCommand = Get-Command python -ErrorAction SilentlyContinue # 优先选择标准 Python 命令。
+        if ($null -ne $pythonCommand) { $bootstrap = $pythonCommand.Source; $pythonArguments = @() } else { $bootstrap = (Get-Command py -ErrorAction Stop).Source; $pythonArguments = @('-3.11') } # 支持 Windows Python 启动器。
+        & $bootstrap @pythonArguments -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 11) else 1)' # 明确限制依赖验收过的 Python 版本，兼容旧版原生命令传参。
+        if ($LASTEXITCODE -ne 0) { throw '请安装 Python 3.11 并加入路径，或使用 py 启动器。' } # 不尝试全局安装解释器。
+        & $bootstrap @pythonArguments -m venv (Join-Path $projectRoot '.venv') # 仅在仓库内创建虚拟环境。
+        if ($LASTEXITCODE -ne 0) { throw '创建项目虚拟环境失败。' } # 不继续使用半成品环境。
+    } # 结束首次环境初始化。
+    & $venvPython -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 11) else 1)' # 已有虚拟环境也必须使用 Python 三点一一。
+    if ($LASTEXITCODE -ne 0) { throw '现有虚拟环境不是 Python 3.11，请人工确认并重建项目虚拟环境。' } # 不向错误版本环境安装依赖。
+    & $venvPython -c 'import importlib.util, sys; sys.exit(0 if all(importlib.util.find_spec(m) is not None for m in sys.argv[1:]) else 1)' fastapi uvicorn pydantic yaml httpx chromadb fastembed # 仅探测模块是否存在，避免旧版原生命令引号差异，不触发模型或本地服务。
+    $missingDependencies = $LASTEXITCODE -ne 0 # 缺模块自动补齐；损坏安装可用显式依赖开关修复。
+    if ($InstallDependencies -or $missingDependencies) { # 显式开关还可重新对齐固定依赖版本。
+        & $venvPython -m pip install -r (Join-Path $projectRoot 'capability/requirements.txt') # 仅调用虚拟环境里的 pip。
+        if ($LASTEXITCODE -ne 0) { throw '项目依赖安装失败，请检查包源和网络后重试。' } # 不启动不完整服务。
+    } # 结束依赖安装。
+    & $maven -B -f (Join-Path $projectRoot 'gateway/pom.xml') '-DskipTests' package # 打包必须在用户实际执行启动脚本时发生。
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $jarPath)) { throw '网关打包失败，未启动任何服务器。' } # 不使用过期产物掩盖失败。
+    Set-ChildEnvironment 'AICE_VAULT_PATH' $vaultRoot # 两服务使用用户明确选择的同一正文路径。
+    Set-ChildEnvironment 'AICE_DB_PATH' (Join-Path $runtimeRoot 'gateway/app.db') # 业务库独立于派生索引。
+    Set-ChildEnvironment 'AICE_INDEX_PATH' (Join-Path $runtimeRoot 'index/fts.db') # 全文索引放在可重建目录。
+    Set-ChildEnvironment 'AICE_VECTOR_PATH' (Join-Path $runtimeRoot 'index/chroma') # 向量索引不写入正文树。
+    Set-ChildEnvironment 'AICE_EMBED_CACHE' (Join-Path $runtimeRoot 'index/embeddings.db') # 嵌入结果使用独立缓存。
+    Set-ChildEnvironment 'FASTEMBED_CACHE_PATH' (Join-Path $runtimeRoot 'model-cache/fastembed') # 权重缓存不进入记忆仓库。
+    Set-ChildEnvironment 'HF_HOME' (Join-Path $runtimeRoot 'model-cache/huggingface') # Hugging Face 同样使用运行缓存。
+    Set-ChildEnvironment 'TEMP' (Join-Path $runtimeRoot 'tmp') # 原生向量库使用本项目可写临时目录，避免继承受限运行器的临时权限。
+    Set-ChildEnvironment 'TMP' (Join-Path $runtimeRoot 'tmp') # Windows 原生库和 Python 同步使用相同隔离临时目录。
+    Set-ChildEnvironment 'AICE_CAPABILITY_URL' 'http://127.0.0.1:8000' # 本地服务间调用只走回环地址。
+    Set-ChildEnvironment 'SERVER_ADDRESS' '127.0.0.1' # 本地 Java 也只监听本机。
+    if ($env:AICE_EMBED_MODEL_PATH) { # 本地模式将模型路径相对于项目根目录规范化。
+        $modelPath = Resolve-ProjectPath $env:AICE_EMBED_MODEL_PATH # 避免工作目录变化改变模型加载位置。
+        if (-not (Test-Path -LiteralPath $modelPath -PathType Container)) { throw '离线模型路径必须为现有目录。' } # 文件路径不能冒充完整模型目录。
+        Set-ChildEnvironment 'AICE_EMBED_MODEL_PATH' $modelPath # 子进程接收真实绝对模型目录。
+    } # 结束模型目录校验。
+    $pythonExecutables = @(Get-PythonExecutables) # 首次创建虚拟环境后重新读取基础解释器身份。
+    $pythonProcess = Start-Process -FilePath $venvPython -ArgumentList @('-m', 'uvicorn', 'aice.main:app', '--host', '127.0.0.1', '--port', '8000') -WorkingDirectory (Join-Path $projectRoot 'capability') -RedirectStandardOutput (Join-Path $runtimeRoot 'logs/capability.stdout.log') -RedirectStandardError (Join-Path $runtimeRoot 'logs/capability.stderr.log') -PassThru # 异步启动能力服务并分离标准输出与错误日志。
+    $started.Add($pythonProcess) # 一经启动立即登记，以便后续失败时回收。
+    Wait-LocalHealth 'http://127.0.0.1:8000/health' $pythonProcess # 内部健康检查不会加载模型。
+    $pythonRecord = Get-ProcessRecord 'capability' $pythonProcess # 记录启动器实际路径与完整命令。
+    $pythonChildren = @() # 保存启动器直接创建且已核验的实际运行解释器。
+    foreach ($childInfo in @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($pythonProcess.Id)")) { # 仅查询本次持有启动器的直接子进程。
+        if ($childInfo.Name -ne 'python.exe') { continue } # 不把系统控制台宿主等非服务子项纳入状态或停止范围。
+        if ($childInfo.ExecutablePath -notin $pythonExecutables -or $childInfo.CommandLine -notmatch '(?i)-m\s+uvicorn\s+aice\.main:app\s+--host\s+127\.0\.0\.1\s+--port\s+8000(?:\s|$)') { throw '能力服务出现未能核实的子进程，请人工确认。' } # 不把任意后代纳入停止范围。
+        $childProcess = Get-Process -Id $childInfo.ProcessId -ErrorAction Stop; $started.Add($childProcess) # 核验后立即保留句柄用于失败回收。
+        $pythonChildren += Get-ProcessRecord 'capability' $childProcess # 保存基础解释器真实路径和独立创建时间。
+    } # 结束实际解释器子进程核验。
+    $pythonRecord.children = $pythonChildren # 启动器退出后仍可通过子记录安全停止服务。
+    $javaProcess = Start-Process -FilePath $javaExe -ArgumentList @('-jar', ('"' + $jarPath + '"')) -WorkingDirectory (Join-Path $projectRoot 'gateway') -RedirectStandardOutput (Join-Path $runtimeRoot 'logs/gateway.stdout.log') -RedirectStandardError (Join-Path $runtimeRoot 'logs/gateway.stderr.log') -PassThru # 固定完整产物路径支持含空格目录。
+    $started.Add($javaProcess) # 网关也仅登记当前启动实例。
+    Wait-LocalHealth 'http://127.0.0.1:8080/v1/health' $javaProcess # 等待网关首次初始化及 HTTP 就绪。
+    $records = @($pythonRecord, (Get-ProcessRecord 'gateway' $javaProcess)) # 不保存环境、用户名密码或任何令牌。
+    foreach ($record in $records) { $null = @(Resolve-OwnedProcess ([pscustomobject]$record)) } # 写入前再次核验实际进程身份与完整命令。
+    [IO.File]::WriteAllText($statePath, (ConvertTo-Json -InputObject $records -Depth 6), [Text.UTF8Encoding]::new($false)) # 仅成功启动后写入供停止使用的完整状态。
+    Write-Host '本地服务健康检查通过；桌面连接 http://127.0.0.1:8080，停止使用 .\start.ps1 -Stop。' # 只展示本地入口与停止方式。
+} catch { # 启动失败时只回收当前脚本持有的进程实例。
+    foreach ($process in $started) { try { Stop-ManagedProcess $process } catch { Write-Warning '本次新建进程未能自动回收，请根据日志人工核实。' } } # 只回收本次持有的进程树，不扫描端口或杀死其他服务。
+    throw # 将原始失败交给调用者，不能伪装启动成功。
+} finally { # 恢复当前进程，异步子进程保留启动时环境副本。
+    foreach ($name in $savedEnvironment.Keys) { [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name], 'Process') } # 空原值会恢复为未设置状态。
+} # 结束统一清理边界。

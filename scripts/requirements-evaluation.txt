@@ -1,0 +1,2 @@
+# -*- coding: utf-8 -*- # 固定可复现的验收工具依赖，独立于生产服务
+playwright==1.55.0 # 使用已安装 Microsoft Edge 执行真实页面交互验收
