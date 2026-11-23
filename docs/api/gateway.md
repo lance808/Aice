@@ -236,6 +236,20 @@ HTTP `500`：`50000` 表示未预期的服务器错误，响应不包含内部�
 
 GET /v1/conversations 及 GET /v1/conversations/{id} 仅 JWT，返回当前用户会话列表或消息详情。默认最近六轮原文，旧轮次有界确定性摘录；会话竞争返回 409，不跨网络持有数据库事务。查询审计额外含 citations_json，保存本次实际引用编号与文档定位。 <!-- 历史与审计 -->
 
+## 第 7 周：暂存与人工审阅 <!-- 写入必须先暂存 -->
+
+POST /v1/ingest 接受 JWT 或 write Key，参数 clientId、space、targetPath、baseHash、content；targetPath 为授权空间内相对 .md 路径，新文件基线为空，已有文件必须传当前完整 SHA256。成功 201 返回 id、status=STAGED、docId，不写 Markdown。 <!-- 外部写入契约 -->
+
+```json
+{"clientId":"local-tool","space":"personal","targetPath":"事件/example.md","baseHash":null,"content":"# 合成示例\n\n等待人工批准。\n"}
+```
+
+GET /v1/pending 与 GET /v1/pending/{id} 仅 JWT 所有者；详情包含 beforeContent、afterContent、diff.before/after 行数组、摘要与状态。POST /v1/pending/{id}/approve 或 /reject 仅 JWT 人工决定。Key 即使 write 也不能批准、拒绝或查看管理正文。 <!-- 审阅与决策接口 -->
+
+批准成功 status=COMMITTED 并返回 commitHash；拒绝为 REJECTED。基线冲突返回 409，状态 CONFLICT，原文不变；非法终态迁移返回 409。Git 已生效而数据库待恢复时成功响应 metadataPending=true，再次显式批准核验 Git 证据后恢复，不创建重复提交。 <!-- 状态与恢复响应 -->
+
+同一实际目标的已提交同内容可返回 DEDUPLICATED 与已有 docId；路径穿越、隐藏目录、链接与不合法导航元数据被拒绝。提交后索引先持久排队，运行状态为 running/done/error，错误可通过运维重新发起，不回滚已经成功的 Markdown 提交。 <!-- 去重与索引 -->
+
 ## 契约测试与运行提示 <!-- 说明自动化测试执行范围 -->
 在网关模块执行 `mvn -Dtest=WeekThreeIntegrationTest test`，测试使用真实 SpringBootTest、MockMvc、UUID SQLite 文件、独立测试 vault 和异步 future 完成信号。是否通过以本次实际测试报告为准，本文不作验收结论。<!-- 说明执行命令和验证声明边界 -->
 测试容器使用大于 32 字节的 JWT 测试密钥，以及 `admin` / `testpassword` 测试账号；这些值仅用于独立测试环境。<!-- 说明测试固定凭证的限定用途 -->

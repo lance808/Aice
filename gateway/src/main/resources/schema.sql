@@ -124,6 +124,35 @@ CREATE TABLE IF NOT EXISTS conversation_message ( -- 成功完整回合的原始
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), -- 消息创建时间
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')) -- 消息记录更新时间
 ); -- 结束会话消息表
+CREATE TABLE IF NOT EXISTS staged_ingest ( -- 第 7 周：人工审批暂存元数据，正文仅保存在受保护 JSON
+    id TEXT PRIMARY KEY, -- 服务器生成随机任务编号
+    user_id INTEGER NOT NULL REFERENCES user(id), -- 可信所有者
+    key_id INTEGER REFERENCES api_key(id), -- 外部调用来源 Key，可为空
+    client_id TEXT NOT NULL, -- 工具来源标记
+    space TEXT NOT NULL, -- 逻辑知识空间
+    target_path TEXT NOT NULL, -- 空间目录内相对 Markdown 路径
+    base_hash TEXT, -- 新文件为空，更新必须匹配当前版本
+    content_hash TEXT NOT NULL, -- 候选正文完整 SHA256
+    doc_id INTEGER NOT NULL REFERENCES doc(id), -- 同路径稳定文档元数据编号
+    status TEXT NOT NULL CHECK(status IN ('STAGED','COMMITTED','REJECTED','CONFLICT','ERROR')), -- 只允许明确状态
+    commit_hash TEXT, -- 实际生效的 Git 提交编号
+    error_message TEXT, -- 脱敏失败分类或索引重试提示
+    created_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')), -- UTC 暂存创建时间
+    updated_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')) -- UTC 状态迁移时间
+); -- 结束待审批记录表
+CREATE TABLE IF NOT EXISTS index_task ( -- 第 7 周：持久化的重建或增量索引任务
+    id TEXT PRIMARY KEY, -- 服务器生成任务编号
+    user_id INTEGER NOT NULL REFERENCES user(id), -- 任务所有者
+    space TEXT NOT NULL, -- 被处理的授权空间
+    status TEXT NOT NULL CHECK(status IN ('running','done','error')), -- 运维可轮询的任务状态
+    elapsed_ms INTEGER NOT NULL DEFAULT 0, -- 本轮已处理耗时
+    result_json TEXT, -- 实际索引统计结果
+    error TEXT, -- 脱敏错误摘要
+    created_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')), -- 接收时间
+    updated_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')) -- 最新进度时间
+); -- 结束索引任务表
+CREATE INDEX IF NOT EXISTS idx_staged_owner ON staged_ingest(user_id,created_at,id); -- 加速当前用户待审批列表
+CREATE INDEX IF NOT EXISTS idx_index_task_owner ON index_task(user_id,created_at,id); -- 加速运维任务查询
 CREATE INDEX IF NOT EXISTS idx_conversation_owner ON conversation(user_id,space,updated_at); -- 加速管理用户会话列表
 CREATE INDEX IF NOT EXISTS idx_message_conversation ON conversation_message(conversation_id,id); -- 加速最近消息读取
 CREATE INDEX IF NOT EXISTS idx_query_time ON query_log(user_id, created_at, id); -- 加速归属与时间过滤
