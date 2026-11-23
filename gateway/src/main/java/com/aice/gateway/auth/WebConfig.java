@@ -15,6 +15,6 @@ public class WebConfig implements WebMvcConfigurer { // 配置版本化接口的
 
     @Override // 扩展框架拦截器注册流程
     public void addInterceptors(InterceptorRegistry registry) { // 注册认证拦截器与路径约束
-        registry.addInterceptor(jwtInterceptor).addPathPatterns("/v1/**"); // 仅拦截版本化接口并由拦截器精确检查公开方法和路径
+        registry.addInterceptor(jwtInterceptor).addPathPatterns("/v1/**"); // 统一认证入口内部按密钥身份调用限流器以避免登录令牌请求消耗令牌桶
     } // 拦截器注册结束
 } // 网页接口配置结束

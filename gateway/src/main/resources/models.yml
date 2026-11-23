@@ -1,0 +1,11 @@
+models: # 配置面只声明能力，上游连接由后续能力服务配置
+  - id: aice-chat # 默认文本问答模型别名
+    capability: # 模型可声明的三类能力
+      stream: true # 支持流式输出
+      tools: false # 当前问答链不调用工具
+      context: 8192 # 上下文预算，以模型侧实际配置为准
+  - id: aice-chat-long # 长上下文模型别名
+    capability: # 第二个模型采用相同稳定结构
+      stream: true # 支持 SSE 流式响应
+      tools: false # 不承诺工具执行能力
+      context: 32768 # 长上下文预算
