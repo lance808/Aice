@@ -35,6 +35,12 @@ d:\Aice\
 - 异步查询和写入统计审计、时间区间过滤、两个模型的能力配置面。 <!-- 审计与模型 -->
 - 完整[接口说明](docs/api/gateway.md)与[第 3 周记录](docs/weekly/w3.md)。默认空间编号为 personal，对应记忆树的个人目录。 <!-- 使用入口 -->
 
+## 第 4 周已交付 <!-- 对照计划 Day 19–24 -->
+
+- Python 内部服务支持令牌保护的解析、关键词查询和原子重建，所有空间受目录白名单约束。 <!-- 内部能力层 -->
+- Markdown frontmatter、h1/h2 标题路径、源行号、重叠窗口与完整代码块，SQLite FTS5 trigram 支持中文检索。 <!-- 解析与中文检索 -->
+- 启动与重建命令见[第 4 周记录](docs/weekly/w4.md)，合成语料效果见[FTS 基线](docs/evaluation/fts-baseline.md)。 <!-- 本周入口 -->
+
 ## 本地启动网关 <!-- 换台机器照着做即可 -->
 
 ```powershell
