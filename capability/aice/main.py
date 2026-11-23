@@ -1,3 +1,4 @@
+from functools import lru_cache  # 同一部署复用模型和连接组件，避免每次新问题重新加载 ONNX
 import hashlib  # 为文档与切片构造稳定标识
 import tempfile  # 使用临时源文件复用同一 Markdown 解析逻辑
 from pathlib import Path  # 处理临时文件路径
@@ -8,7 +9,7 @@ from .fts_index import FTSIndex  # 访问可重建中文关键词索引
 from .internal_auth import require_internal  # 所有能力调用必须通过服务间认证
 from .parser import load_doc, split_by_heading  # 复用 frontmatter 和标题解析器
 from .reindex import rebuild  # 调用原子全量重建逻辑
-from .schemas import ParseRequest, QueryRequest, ReindexRequest  # 严格校验服务输入
+from .schemas import ParseRequest, QueryRequest, ReindexRequest, RetrieveRequest  # 严格校验服务输入
 app = FastAPI(title="Aice internal capability", docs_url=None, redoc_url=None)  # 内部能力服务默认不开放交互文档
 @app.exception_handler(PermissionError)  # 白名单拒绝统一为权限错误
 async def forbidden(request, error):  # 不将本地目录暴露给调用方
@@ -40,6 +41,31 @@ def query(body: QueryRequest):  # 同步端点由 FastAPI 工作线程处理 SQL
     settings = Settings()  # 每次读取当前部署配置
     settings.space_path(body.space)  # 空间未授权时不触碰索引
     return {"chunks": FTSIndex(settings.index).query_keyword(body.query, body.space, body.top_k)}  # 所有查询强制空间过滤
+@lru_cache(maxsize=8)  # 只缓存有限组独立数据目录的检索器
+def _retriever(index, vector, cache, vault, spaces):  # 配置指纹确保测试与不同部署不串用模型状态
+    from .retrieve import Retriever  # 模型模块直到第一次使用才导入
+    return Retriever(Settings())  # 共享批量嵌入缓存与已加载模型
+def get_retriever(settings):  # 主接口通过配置指纹选择共享检索器
+    return _retriever(str(settings.index), str(settings.vector), str(settings.embedding_cache), str(settings.vault), tuple(sorted(settings.spaces.items())))  # 所有文件边界均纳入缓存键
+@app.post("/retrieve", dependencies=[Depends(require_internal)])  # 为网关提供空间隔离的统一检索契约
+def retrieve(body: RetrieveRequest):  # 模型和索引 I/O 在线程池执行
+    from .retrieve import Retriever  # 惰性导入使纯 FTS 功能不依赖向量库安装状态
+    settings = Settings()  # 取得本次请求的授权边界
+    settings.space_path(body.space)  # 未授权时不加载模型也不读取索引
+    try:  # 向量依赖或模型不可用时给出可恢复的服务状态
+        return get_retriever(settings).retrieve(body.query, body.space, body.top_k, body.mode)  # 向量与融合使用真实嵌入后端
+    except (ImportError, RuntimeError, OSError) as error:  # 不把模型路径、网络凭证与堆栈泄露出去
+        raise HTTPException(status_code=503, detail="检索能力暂不可用，请检查模型与索引配置") from None  # 禁止静默降级并误标为语义检索
+@app.post("/sync", dependencies=[Depends(require_internal)])  # 关键词重建后显式同步向量派生索引
+def sync(body: ReindexRequest):  # 只对变更的文档重新嵌入
+    from .retrieve import Retriever  # 延迟导入嵌入与 Chroma 组件
+    settings = Settings()  # 读取当前空间与索引路径
+    if body.space is not None:  # 指定空间时先验证白名单
+        settings.space_path(body.space)  # 拒绝空间编号伪装路径
+    try:  # 将缺少模型或存储依赖归一为运行状态
+        return get_retriever(settings).sync(body.space)  # 显式返回实际同步统计
+    except (ImportError, RuntimeError, OSError):  # 模型未安装或目录不可写均明确报告
+        raise HTTPException(status_code=503, detail="向量同步不可用，请检查模型与索引配置") from None  # 保留旧关键词索引可用性
 @app.post("/reindex", dependencies=[Depends(require_internal)])  # 重建只能由受信任的网关发起
 def reindex(body: ReindexRequest):  # 全量解析和写入在工作线程中完成
     settings = Settings()  # 构造本次重建的路径和白名单

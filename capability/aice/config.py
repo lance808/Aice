@@ -6,6 +6,8 @@ class Settings:  # 每次请求显式取得当前配置，方便独立测试覆�
         root = Path(__file__).resolve().parents[2]  # 定位根仓库，不依赖启动工作目录
         self.vault = Path(os.environ.get("AICE_VAULT_PATH", root / "memory-vault")).resolve()  # Markdown 真相源根目录
         self.index = Path(os.environ.get("AICE_INDEX_PATH", self.vault / ".index" / "fts.db")).resolve()  # 派生 FTS 数据库位置
+        self.vector = Path(os.environ.get("AICE_VECTOR_PATH", self.vault / ".index" / "chroma")).resolve()  # Chroma 持久派生索引路径
+        self.embedding_cache = Path(os.environ.get("AICE_EMBED_CACHE", self.vault / ".index" / "embeddings.db")).resolve()  # 以模型和文本指纹复用嵌入
         self.internal_token = os.environ.get("AICE_INTERNAL_TOKEN", "")  # 无默认凭证，缺失时内部调用不放行
         raw = json.loads(os.environ.get("AICE_SPACES", '{"personal":"个人"}'))  # 配置逻辑空间与相对目录映射
         if not isinstance(raw, dict) or not raw:  # 空白名单不可提供任何文件访问
