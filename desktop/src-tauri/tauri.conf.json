@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "艾斯知识工作台",
+  "productName": "Aice",
   "version": "0.1.0",
   "identifier": "com.aice.desktop",
   "build": {
@@ -11,7 +11,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "艾斯 · 知识工作台",
+        "title": "Aice",
         "url": "index.html",
         "create": false,
         "width": 1280,

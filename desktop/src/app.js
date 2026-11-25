@@ -11,7 +11,7 @@ function stopServicePoll() { clearTimeout(service.timer); service.timer = null; 
 function renderService() { // 根据原生真实状态渲染首次配置、登录和生命周期按钮。
   const status = service.status; const setup = service.native && status?.configured === false; const locked = service.busy || service.booting || service.loginBusy; const phase = status?.phase; // 未取得状态时不假定已经配置。
   $('setup-form').hidden = !setup; $('login-form').hidden = Boolean(state.token) || setup || (service.native && !status) || service.booting; $('service-port-controls').hidden = setup; // 原生初始化和普通登录互斥。
-  $('service-native-controls').hidden = !service.native || Boolean(state.token); $('service-save-port').hidden = !service.native || setup; $('service-port').disabled = locked || (service.native && (!status?.configured || !['stopped', 'error'].includes(phase))); // 停止或可恢复错误允许编辑，实际保存仍由原生检查运行记录与端口。
+  $('service-native-controls').hidden = !service.native || Boolean(state.token); $('service-save-port').hidden = !service.native || setup; $('service-port').disabled = locked || (service.native && (!status?.configured || !['stopped', 'error'].includes(phase))); $('landing-session').hidden = !state.token; // 停止或可恢复错误允许编辑，实际保存仍由原生检查运行记录与端口；登录后才显示返回工作台入口。
   $('service-save-port').disabled = locked || !status?.configured || !['stopped', 'error'].includes(phase); $('service-start').disabled = locked || !status?.configured || !['stopped', 'error'].includes(phase); $('service-stop').disabled = locked || !status?.configured || !['ready', 'error'].includes(phase); $('service-refresh').disabled = locked; // 错误态可选择空闲端口恢复，原生拒绝任何仍有运行记录的修改。
   for (const id of ['setup-username', 'setup-password', 'setup-confirm', 'setup-port', 'setup-submit']) $(id).disabled = locked || service.setupUnknown || !setup || phase !== 'unconfigured'; $('login-submit').disabled = locked || (service.native && phase !== 'ready'); // 初始化结果不明时必须刷新状态确认，长启动期间禁止重复初始化。
   $('service-progress').hidden = !service.booting && !service.transition && phase !== 'starting'; $('service-panel').setAttribute('aria-busy', String(service.booting || service.transition || phase === 'starting')); // 启动期间展示真实不定进度。
@@ -62,7 +62,7 @@ function resetSession(message = '') { // 清除全部敏感状态并使旧请求
   $('review-title').textContent = '选择一条修改'; $('review-meta').textContent = ''; $('review-message').textContent = ''; // 清理审阅元信息。
   $('task-result').textContent = ''; $('task-status').textContent = '尚未开始任务'; $('task-progress').value = 0; $('task-elapsed').textContent = '耗时：—'; // 清理维护状态。
   $('approve').disabled = true; $('reject').disabled = true; $('chat-submit').disabled = false; $('chat-stop').disabled = true; $('reindex').disabled = false; $('space').value = 'personal'; $('ops-space').textContent = 'personal'; $('space-options').replaceChildren(); // 恢复默认空间与按钮并清除旧账户空间建议。
-  showPage('home'); renderService(); notice(message, Boolean(message)); // 未登录时始终回到首页并恢复原生服务面板。
+  showPage('landing'); renderService(); notice(message, Boolean(message)); // 未登录时始终回到首页并恢复原生服务面板。
 } // 会话清理结束。
 async function request(path, { method = 'GET', body, signal, stream = false, authenticated = true } = {}) { // 所有请求统一使用白名单来源和鉴权。
   const base = normalizeBaseURL(state.baseURL); const generation = state.generation; // 每次请求均重新验证服务地址。
@@ -94,9 +94,9 @@ async function request(path, { method = 'GET', body, signal, stream = false, aut
     throw error; // 已规范的业务错误交由统一出口处理。
   } finally { if (!handedOff) release(); } // 普通请求与流握手失败立即释放，成功流在读取结束时释放。
 } // 网络请求结束。
-function showPage(page) { // 三个固定页面通过隐藏属性切换。
-  if (!state.token && page !== 'home') { notice('请先登录后再继续', true); return; } // 未登录不能进入受保护页面。
-  for (const name of ['home', 'pending', 'ops']) $(`page-${name}`).hidden = name !== page; // 同一时刻只显示一个页面。
+function showPage(page) { // 四个固定页面通过隐藏属性切换。
+  if (!state.token && page !== 'landing') { notice('请先登录后再继续', true); return; } // 未登录只能停留在承载登录的首页。
+  for (const name of ['landing', 'home', 'pending', 'ops']) $(`page-${name}`).hidden = name !== page; // 同一时刻只显示一个页面。
   document.querySelectorAll('[data-page]').forEach((button) => { if (button.dataset.page === page) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current'); }); // 同步无障碍导航状态。
 } // 页面切换结束。
 function clearDocument() { // 清空正文并立即取消上一次文档读取。
@@ -149,7 +149,7 @@ async function loadSpaces() { // 空间列表接口未就绪时允许默认个�
 } // 空间列表加载结束。
 async function enterWorkspace() { // 验证已保存令牌后打开工作台。
   const me = await request('/v1/auth/me'); // 不仅依赖本地是否存在令牌。
-  $('account-name').textContent = String(me?.username || '已登录'); $('logout').hidden = false; $('login-form').hidden = true; $('workspace').hidden = false; // 展示验证后的身份。
+  $('account-name').textContent = String(me?.username || '已登录'); $('logout').hidden = false; $('login-form').hidden = true; $('workspace').hidden = false; showPage('home'); // 展示验证后的身份并直接进入知识页。
   await Promise.all([run(loadSpaces), run(loadTree)]); // 独立加载目录与空间建议并收敛各自错误。
 } // 工作台初始化结束。
 async function loadPending() { // 加载待审批列表。
@@ -284,6 +284,7 @@ $('login-form').addEventListener('submit', (event) => { // 表单提交同时覆
 }); // 登录事件绑定结束。
 $('logout').addEventListener('click', () => resetSession()); // 主动退出立即清除页面会话。
 document.querySelectorAll('[data-page]').forEach((button) => button.addEventListener('click', () => { showPage(button.dataset.page); if (state.token && button.dataset.page === 'pending') run(loadPending); })); // 审阅页每次进入刷新列表。
+$('landing-workspace').addEventListener('click', () => showPage('home')); // 登录后从首页一键返回知识页。
 $('space-form').addEventListener('submit', (event) => { event.preventDefault(); run(async () => { const space = $('space').value.trim(); if (!space) throw new Error('请填写知识空间'); if (state.chat) throw new Error('请先断开当前回答，再切换空间'); if (space !== state.space) { state.space = space; state.conversationId = null; $('chat-history').replaceChildren(); } $('ops-space').textContent = space; await loadTree(); }); }); // 空间变化时开始全新对话避免混用上下文。
 $('pending-refresh').addEventListener('click', () => run(loadPending)); // 用户可重试列表加载。
 $('approve').addEventListener('click', () => run(() => decide('approve'))); // 通过固定动作执行批准。

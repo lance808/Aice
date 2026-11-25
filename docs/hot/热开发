@@ -1,0 +1,41 @@
+# 前端热开发（开发版，不走编译版）
+
+前端文件位于 `desktop/src`：`index.html`、`styles.css`、`app.js`、`helpers.js`。修改这些文件时使用 Tauri 开发模式，不要使用根目录编译出来的 `Aice.exe`。
+
+## 前置条件
+
+- 已安装 Rust MSVC 工具链与 Visual Studio C++ 生成工具（`rustup show` 显示 `stable-x86_64-pc-windows-msvc`）。
+- `cargo` 必须能在终端中直接找到。若出现 `failed to run 'cargo metadata' ... program not found`，说明 `%USERPROFILE%\.cargo\bin` 不在 PATH：
+  - 临时生效（当前终端）：`$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"`
+  - 长期生效：把该目录加入用户环境变量 `Path`，然后重开终端/IDE。
+
+## 操作步骤
+
+```powershell
+# 1) 启动后端网关（二选一）
+.\Aice.exe                                                   # 窗口里点“启动”，首次按向导配置
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start.ps1 -DesktopMode -SkipBuild
+
+# 2) 启动桌面开发版
+cd D:\Aice\desktop
+npm ci                                                       # 首次或依赖变更时执行
+npm run dev
+```
+# 非首次或依赖变更时执行
+cd D:\Aice\desktop
+npm run dev
+
+## 工作方式
+
+- `npm run dev` 编译的是 debug 壳，不会覆盖根目录的 `Aice.exe`，也不生成安装包。
+- 前端不打包、不内嵌：Tauri 内建静态服务直接从 `desktop/src` 读取文件，默认地址 `http://127.0.0.1:1430`。
+- 内建服务会 watch `desktop/src` 目录，保存 `html/css/js` 后开发窗口自动刷新，且不触发 Rust 重新编译。
+- 只有修改 `desktop/src-tauri`（Rust）才会重新编译并重启应用。
+
+## 注意事项
+
+- 首次 `npm run dev` 需要编译 debug 依赖，耗时较长；之后纯前端改动为秒级生效。
+- 保存后若未自动刷新，在开发窗口按 `F5` 或 `Ctrl+R` 手动刷新，仍是读取磁盘最新文件，不重新编译。
+- 保持 1430 端口空闲：网关 `CorsConfig.java` 只放行 `http://127.0.0.1:1430` 与 `http://localhost:1430` 两个开发来源，端口被占用顺延后会导致登录跨域失败。
+- 纯前端修改无需 `npm run build`；发布版资源在编译时内嵌，构建后再改 `src` 不会生效，必须重新构建。
+- 出安装包时才执行 `npm run build`。
