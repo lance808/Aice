@@ -163,7 +163,13 @@ Windows 桌面开发与发布需要 Rust MSVC 工具链、Windows SDK、WebView2
 | 任务失败 | 让测试能力服务明确返回失败，重新点击 `#reindex`；最终 `#task-status` 显示未完成，`#task-result` 显示服务端脱敏错误，进度值为 0、按钮恢复；不将失败报告为成功。 |
 | 退出与失效 | 点击 `#logout`，或让真实请求返回 401；登录表单恢复，目录、正文、问答、审阅、任务与空间建议清空，活动读取和任务轮询停止。 |
 
-原生窗口默认使用 Tauri 的当前用户应用数据目录。受限宿主或便携验收可设置 AICE_DESKTOP_DATA_DIR 为现有或可创建的绝对路径，再启动程序；该目录只保存 WebView2 数据，不给网页增加文件系统权限。若运行器注入受限 TEMP/TMP，可仅在当前启动进程指定项目可写临时目录，不必修改系统权限。 <!-- 原生数据目录与运行环境 -->
+原生窗口采用运行时便携模式：显式绝对 AICE_HOME 优先，否则独立 exe 所在目录为根；仅当 exe 位于完整项目的 desktop/src-tauri/target 下时自动识别项目根。WebView2 数据固定在根下 runtime/desktop，TEMP/TMP/TMPDIR 无条件切到 runtime/tmp/desktop，启动错误写 runtime/logs/startup-error.log；这些初始化在 Tauri 启动前完成，不再回退 LOCALAPPDATA 或系统 TEMP。 <!-- 默认便携路径 -->
+
+已有 AICE_DESKTOP_DATA_DIR 配置仍可使用，但必须是 AICE_HOME 内的绝对目录；外部目录、相对路径和 .. 上跳明确报错。应用根目录必须可写，不能把便携版放进无写权限的 Program Files 后指望自动改写用户目录。Windows 系统日志和已安装 WebView2 Runtime 仍由系统管理，不属于应用数据路径保证。 <!-- 显式覆盖与运行边界 -->
+
+建议把生成的 aice-desktop.exe 复制到 D:\Aice 根目录后双击，或在当前终端设置 $env:AICE_HOME='D:\Aice' 再启动。桌面只连接后端，不会自动启动 Java/Python；后端继续使用根启动脚本。安装版 exe 如位于其他目录，应通过设置 AICE_HOME 的启动命令明确选择数据根。 <!-- 独立exe运行方式 -->
+
+迁移旧数据前关闭全部 Aice 窗口和后端，将原 exe 旁 desktop-data 的内容复制到新根目录的 runtime/desktop，保留 EBWebView 层级；原 temp 不必复制，新的桌面临时目录会重建。先确认新版本能够启动和阅读数据，再自行处理旧目录；程序不会自动删除或移动旧 desktop-data、业务库、正文或 C 盘目录。 <!-- 旧桌面数据手动迁移 -->
 
 ## 本次验证
 

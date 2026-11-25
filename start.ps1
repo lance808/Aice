@@ -5,12 +5,11 @@ $ErrorActionPreference = 'Stop' # 任何关键步骤失败立即停止启动流�
 $projectRoot = $PSScriptRoot # 始终以脚本所在仓库根目录定位文件。
 function Resolve-ProjectPath([string]$Value) { # 相对路径统一相对于项目根目录，避免调用位置改变含义。
     if (-not [IO.Path]::IsPathRooted($Value)) { $Value = Join-Path $projectRoot $Value } # 不依赖当前终端目录。
-    return [IO.Path]::GetFullPath($Value).TrimEnd([IO.Path]::DirectorySeparatorChar) # 使用规范绝对路径核验状态与挂载。
+    $full = [IO.Path]::GetFullPath($Value); $root = [IO.Path]::GetPathRoot($full) # 保留磁盘根或共享根末尾的分隔符。
+    if ($full -eq $root) { return $root } else { return $full.TrimEnd([IO.Path]::DirectorySeparatorChar) } # 使用规范绝对路径核验状态与挂载。
 } # 结束项目路径解析。
-$envPath = Resolve-ProjectPath $EnvFile # 配置路径仅用于启动，本地停止不读取配置。
-$vaultRoot = Resolve-ProjectPath $(if ($VaultPath) { $VaultPath } elseif ($env:AICE_VAULT_PATH) { $env:AICE_VAULT_PATH } else { 'memory-vault' }) # 参数优先于调用者环境，配置文件值稍后解析。
-$runtimeRoot = Resolve-ProjectPath $(if ($RuntimePath) { $RuntimePath } else { 'runtime' }) # 运行目录可独立隔离，停止时复用相同参数。
-$statePath = Join-Path $runtimeRoot 'run.json' # 记录本脚本创建的实际进程及启动器。
+$envPath = Resolve-ProjectPath $EnvFile # 配置路径仅用于启动，本地停止不读取配置，始终相对于代码根。
+$appHome = $projectRoot; $vaultRoot = ''; $runtimeRoot = ''; $statePath = '' # 应用数据根在加载环境后解析，代码根始终不变。
 $pythonExecutables = @() # 允许的解释器路径在本地启动或停止时从虚拟环境配置读取。
 $jarPath = Join-Path $projectRoot 'gateway/target/gateway-0.0.1-SNAPSHOT.jar' # 固定可执行网关产物路径。
 $venvPython = Join-Path $projectRoot '.venv/Scripts/python.exe' # Windows 项目虚拟环境解释器。
@@ -20,6 +19,66 @@ function Set-ChildEnvironment([string]$Name, [string]$Value) { # 所有环境写
     if (-not $savedEnvironment.ContainsKey($Name)) { $savedEnvironment[$Name] = [Environment]::GetEnvironmentVariable($Name, 'Process') } # 第一次修改时保留原值。
     [Environment]::SetEnvironmentVariable($Name, $Value, 'Process') # 仅当前脚本和随后启动的子进程可见。
 } # 结束环境写入函数。
+function Test-AbsolutePath([string]$Value) { # Windows 盘符相对路径与当前盘根路径都不算显式绝对路径。
+    return ($Value -match '^[A-Za-z]:[\\/]' -or $Value -match '^\\\\[^\\/]+[\\/][^\\/]+(?:[\\/]|$)') # 接受完整盘符路径或包含共享名的网络绝对路径。
+} # 结束绝对路径判定。
+function Resolve-AppPath([string]$Value) { # 本地数据路径统一相对于应用数据根。
+    if (-not (Test-AbsolutePath $Value)) { # 普通相对路径允许，含盘符或根分隔符的歧义路径拒绝。
+        if ([IO.Path]::IsPathRooted($Value) -or $Value -match '^[A-Za-z]:') { throw '数据路径必须为普通相对路径或完整绝对路径。' } # 不依赖调用者当前磁盘目录。
+        $Value = Join-Path $appHome $Value # 相对数据路径不再跟随代码根。
+    } # 结束相对路径处理。
+    return Resolve-ProjectPath $Value # 仅复用规范化逻辑，传入路径此时已为绝对路径。
+} # 结束应用数据路径解析。
+function Test-PathWithin([string]$Path, [string]$Parent) { # 边界检查不要求目标目录已经存在。
+    $prefix = $Parent.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar # 使用分隔符防止同名前缀误判。
+    return ([string]::Equals($Path, $Parent, [StringComparison]::OrdinalIgnoreCase) -or $Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) # Windows 路径忽略大小写比较。
+} # 结束目录边界判定。
+function Assert-AppPath([string]$Path, [string]$Name) { # 本地运行数据不得逃出应用数据根。
+    if (-not (Test-PathWithin $Path $appHome)) { throw "$Name 必须位于 AICE_HOME 应用数据根目录内；请人工复制旧数据后修改配置，脚本不会迁移或删除数据。" } # 明确拒绝已有外路径配置。
+    $current = $Path # 检查已有祖先，避免目录链接把运行写入重定向到根外。
+    while ($current -and -not [string]::Equals($current, $appHome, [StringComparison]::OrdinalIgnoreCase)) { # 不要求尚未创建的目标路径存在。
+        if (Test-Path -LiteralPath $current) { # 只有已经存在的节点需要链接检查。
+            $item = Get-Item -LiteralPath $current -Force # 仅读取路径属性，不创建目录。
+            if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "$Name 路径包含目录链接或重解析点；请使用应用数据根内的普通目录。" } # 保守拒绝可能逃逸的链接。
+        } # 结束已有节点检查。
+        $current = Split-Path -Path $current -Parent # 逐级向应用数据根回溯。
+    } # 结束已有祖先检查。
+} # 结束应用数据边界检查。
+function Initialize-LocalPaths { # 启动在环境加载后调用，停止只使用当前进程环境。
+    if (-not [string]::IsNullOrWhiteSpace($env:AICE_HOME)) { # 显式配置必须独立于调用位置。
+        if (-not (Test-AbsolutePath $env:AICE_HOME)) { throw 'AICE_HOME 必须为显式绝对路径。' } # 不接受相对路径或仅有盘符的路径。
+        $script:appHome = Resolve-ProjectPath $env:AICE_HOME # 规范化用户指定的数据根。
+    } else { $script:appHome = $projectRoot } # 未配置时直接使用代码项目根。
+    $script:runtimeRoot = Resolve-AppPath $(if ($RuntimePath) { $RuntimePath } else { 'runtime' }) # 运行参数相对应用根解析。
+    $script:statePath = Join-Path $runtimeRoot 'run.json' # 记录本脚本创建的实际进程及启动器。
+    if ($Stop) { # 停止允许显式绝对运行路径定位旧记录，不读配置或创建目录。
+        if (-not ($RuntimePath -and (Test-AbsolutePath $RuntimePath))) { Assert-AppPath $runtimeRoot 'RuntimePath' } # 相对停止参数仍不得逃出当前应用根。
+        return # 停止不解析正文和模型等无关配置。
+    } # 结束停止路径定位。
+    $script:vaultRoot = Resolve-AppPath $(if ($VaultPath) { $VaultPath } elseif ($env:AICE_VAULT_PATH) { $env:AICE_VAULT_PATH } else { 'memory-vault' }) # 命令行参数优先于最终环境值。
+    Assert-AppPath $vaultRoot 'VaultPath'; Assert-AppPath $runtimeRoot 'RuntimePath' # 启动前拒绝根外正文和运行目录。
+    if (Test-PathWithin $runtimeRoot $vaultRoot) { throw '运行目录不得位于正文目录内部。' } # 不向正文树写入运行数据。
+    foreach ($name in @('AICE_DB_PATH', 'AICE_INDEX_PATH', 'AICE_VECTOR_PATH', 'AICE_EMBED_CACHE', 'FASTEMBED_CACHE_PATH', 'HF_HOME')) { # 已有外路径配置必须报错，不能静默覆盖。
+        $value = [Environment]::GetEnvironmentVariable($name, 'Process') # 仅查看最终生效的配置值。
+        if (-not [string]::IsNullOrWhiteSpace($value)) { Assert-AppPath (Resolve-AppPath $value) $name } # 允许根内旧值，实际写入仍由运行目录统一管理。
+    } # 结束历史数据路径配置检查。
+    if ($env:AICE_EMBED_MODEL_PATH) { # 显式离线模型也限定在应用数据根内。
+        $modelPath = Resolve-AppPath $env:AICE_EMBED_MODEL_PATH # 相对模型路径以应用数据根为准。
+        Assert-AppPath $modelPath 'AICE_EMBED_MODEL_PATH' # 外部模型不被静默接受。
+        if (-not (Test-Path -LiteralPath $modelPath -PathType Container)) { throw '离线模型路径必须为现有目录。' } # 不要求运行与正文目录存在，但模型必须可读。
+        Set-ChildEnvironment 'AICE_EMBED_MODEL_PATH' $modelPath # 子进程接收规范绝对模型目录。
+    } # 结束模型目录校验。
+    Set-ChildEnvironment 'AICE_HOME' $appHome # 向后端子服务及后续桌面子进程传递同一应用数据根。
+} # 结束本地路径初始化。
+function Initialize-LocalEnvironment { # 在任何本地依赖创建、安装或打包前设置运行临时环境。
+    foreach ($folder in @('gateway', 'gateway/app.db', 'index', 'index/fts.db', 'index/chroma', 'index/embeddings.db', 'model-cache', 'model-cache/fastembed', 'model-cache/huggingface', 'logs', 'tmp', 'tmp/java', 'python-cache')) { Assert-AppPath (Join-Path $runtimeRoot $folder) '运行数据路径' } # 创建之前拒绝已有数据子路径中的链接逃逸。
+    foreach ($folder in @('gateway', 'index', 'model-cache', 'logs', 'tmp', 'tmp/java', 'python-cache')) { $null = New-Item -ItemType Directory -Path (Join-Path $runtimeRoot $folder) -Force } # 提前创建应用专属运行目录。
+    foreach ($name in @('TEMP', 'TMP', 'TMPDIR')) { Set-ChildEnvironment $name (Join-Path $runtimeRoot 'tmp') } # 所有子进程共享应用运行临时目录。
+    Set-ChildEnvironment 'PYTHONPYCACHEPREFIX' (Join-Path $runtimeRoot 'python-cache') # 阻止基础解释器库目录写入字节码。
+    Set-ChildEnvironment 'PYTHONNOUSERSITE' '1' # 子进程不加载用户级包目录。
+    Set-ChildEnvironment 'FASTEMBED_CACHE_PATH' (Join-Path $runtimeRoot 'model-cache/fastembed') # 模型缓存始终属于应用运行目录。
+    Set-ChildEnvironment 'HF_HOME' (Join-Path $runtimeRoot 'model-cache/huggingface') # 下载缓存与用户全局目录隔离。
+} # 结束本地临时环境初始化。
 function Import-LocalEnvironment { # 只解析受限键值语法，绝不执行环境文件内容。
     if (-not (Test-Path -LiteralPath $envPath -PathType Leaf)) { throw '缺少 .env；请复制 .env.example 为 .env，替换三个凭证占位值后重试。' } # 不自动生成或打印密钥。
     $seen = @{} # 重复键拒绝处理，避免与 Compose 的覆盖顺序发生分歧。
@@ -120,10 +179,9 @@ function Wait-LocalHealth([string]$Uri, $Process) { # 对单个服务最多等�
 } # 结束健康轮询。
 try { # 无论成功失败，都恢复调用者环境。
     $pythonExecutables = @(Get-PythonExecutables) # 停止也能独立读取允许的真实解释器路径。
-    if ($Stop -and -not $UseDocker) { Stop-LocalServices; return } # 本地停止不要求读取凭证或检测构建工具。
+    if ($Stop -and -not $UseDocker) { Initialize-LocalPaths; Stop-LocalServices; return } # 本地停止只从当前环境或显式运行参数定位状态，不读取配置。
     if ($UseDocker -and ($VaultPath -or $RuntimePath)) { throw 'VaultPath 与 RuntimePath 仅用于本地模式；容器挂载以 Compose 配置为准。' } # 不静默忽略隔离参数。
     if (-not ($Stop -and $UseDocker)) { Import-LocalEnvironment } # 容器停止使用占位配置即可，不要求仍持有生产密钥。
-    if (-not $VaultPath -and $env:AICE_VAULT_PATH) { $vaultRoot = Resolve-ProjectPath $env:AICE_VAULT_PATH } # 配置文件提供的本地正文路径也可生效。
     if ($UseDocker) { # 容器模式不检测本机 Java、Python 或 Maven。
         $docker = (Get-Command docker -ErrorAction Stop).Source # 明确要求 Docker 命令存在。
         Push-Location $projectRoot # Compose 相对路径始终以根目录解释。
@@ -136,10 +194,11 @@ try { # 无论成功失败，都恢复调用者环境。
         } finally { Pop-Location } # 恢复调用者所在目录。
         return # 容器模式不进入本地启动分支。
     } # 结束容器分支。
+    Initialize-LocalPaths # 容器提前返回，只有本地启动应用便携根约束。
     if (Test-Path -LiteralPath $statePath) { throw '已存在 runtime/run.json；请先执行 .\start.ps1 -Stop，核实并清理上一轮进程记录。' } # 不重复启动或自动接管旧进程。
     Assert-FreePort 8000; Assert-FreePort 8080 # 确认两个固定本机端口均空闲。
     if (-not (Test-Path -LiteralPath (Join-Path $vaultRoot '.git'))) { throw '正文目录缺少独立 Git 仓库标记；请先准备原仓库，本脚本不自动初始化或提交。' } # 同时支持普通仓库目录与工作树标记文件。
-    if ($runtimeRoot -eq $vaultRoot -or $runtimeRoot.StartsWith($vaultRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw '运行目录不得位于正文目录内部。' } # 不向正文树写入日志和派生数据。
+    Initialize-LocalEnvironment # 依赖创建、安装、编译及版本探测前配置临时目录和字节码缓存。
     $null = Get-Command git -ErrorAction Stop # 网关审批需要系统已安装的 Git。
     if ($env:JAVA_HOME) { # 优先使用用户明确选择的 JDK。
         $javaExe = Join-Path $env:JAVA_HOME 'bin/java.exe'; $javacExe = Join-Path $env:JAVA_HOME 'bin/javac.exe' # Java 与编译器必须来自同一个 JDK。
@@ -151,7 +210,6 @@ try { # 无论成功失败，都恢复调用者环境。
     $javaVersion = (& $javacExe -version | Out-String) # 通过编译器标准输出检查 JDK，避免旧版 PowerShell 把 Java 标准错误版本信息当异常。
     if ($LASTEXITCODE -ne 0 -or $javaVersion -notmatch 'javac\s+(\d+)(?:\.|\s|$)' -or [int]$Matches[1] -lt 21) { throw '本地启动需要 JDK 21 或更新版本，请调整 JAVA_HOME。' } # Maven 以二十一为编译目标，较新完整 JDK 同样可用。
     $maven = (Get-Command mvn -ErrorAction Stop).Source # 不自动下载或全局安装 Maven。
-    foreach ($folder in @('gateway', 'index', 'model-cache', 'logs', 'tmp')) { $null = New-Item -ItemType Directory -Path (Join-Path $runtimeRoot $folder) -Force } # 用户运行时才创建数据目录。
     if (-not (Test-Path -LiteralPath $venvPython)) { # 干净机器首次创建项目隔离环境。
         $pythonCommand = Get-Command python -ErrorAction SilentlyContinue # 优先选择标准 Python 命令。
         if ($null -ne $pythonCommand) { $bootstrap = $pythonCommand.Source; $pythonArguments = @() } else { $bootstrap = (Get-Command py -ErrorAction Stop).Source; $pythonArguments = @('-3.11') } # 支持 Windows Python 启动器。
@@ -175,17 +233,8 @@ try { # 无论成功失败，都恢复调用者环境。
     Set-ChildEnvironment 'AICE_INDEX_PATH' (Join-Path $runtimeRoot 'index/fts.db') # 全文索引放在可重建目录。
     Set-ChildEnvironment 'AICE_VECTOR_PATH' (Join-Path $runtimeRoot 'index/chroma') # 向量索引不写入正文树。
     Set-ChildEnvironment 'AICE_EMBED_CACHE' (Join-Path $runtimeRoot 'index/embeddings.db') # 嵌入结果使用独立缓存。
-    Set-ChildEnvironment 'FASTEMBED_CACHE_PATH' (Join-Path $runtimeRoot 'model-cache/fastembed') # 权重缓存不进入记忆仓库。
-    Set-ChildEnvironment 'HF_HOME' (Join-Path $runtimeRoot 'model-cache/huggingface') # Hugging Face 同样使用运行缓存。
-    Set-ChildEnvironment 'TEMP' (Join-Path $runtimeRoot 'tmp') # 原生向量库使用本项目可写临时目录，避免继承受限运行器的临时权限。
-    Set-ChildEnvironment 'TMP' (Join-Path $runtimeRoot 'tmp') # Windows 原生库和 Python 同步使用相同隔离临时目录。
     Set-ChildEnvironment 'AICE_CAPABILITY_URL' 'http://127.0.0.1:8000' # 本地服务间调用只走回环地址。
     Set-ChildEnvironment 'SERVER_ADDRESS' '127.0.0.1' # 本地 Java 也只监听本机。
-    if ($env:AICE_EMBED_MODEL_PATH) { # 本地模式将模型路径相对于项目根目录规范化。
-        $modelPath = Resolve-ProjectPath $env:AICE_EMBED_MODEL_PATH # 避免工作目录变化改变模型加载位置。
-        if (-not (Test-Path -LiteralPath $modelPath -PathType Container)) { throw '离线模型路径必须为现有目录。' } # 文件路径不能冒充完整模型目录。
-        Set-ChildEnvironment 'AICE_EMBED_MODEL_PATH' $modelPath # 子进程接收真实绝对模型目录。
-    } # 结束模型目录校验。
     $pythonExecutables = @(Get-PythonExecutables) # 首次创建虚拟环境后重新读取基础解释器身份。
     $pythonProcess = Start-Process -FilePath $venvPython -ArgumentList @('-m', 'uvicorn', 'aice.main:app', '--host', '127.0.0.1', '--port', '8000') -WorkingDirectory (Join-Path $projectRoot 'capability') -RedirectStandardOutput (Join-Path $runtimeRoot 'logs/capability.stdout.log') -RedirectStandardError (Join-Path $runtimeRoot 'logs/capability.stderr.log') -PassThru # 异步启动能力服务并分离标准输出与错误日志。
     $started.Add($pythonProcess) # 一经启动立即登记，以便后续失败时回收。
@@ -199,7 +248,9 @@ try { # 无论成功失败，都恢复调用者环境。
         $pythonChildren += Get-ProcessRecord 'capability' $childProcess # 保存基础解释器真实路径和独立创建时间。
     } # 结束实际解释器子进程核验。
     $pythonRecord.children = $pythonChildren # 启动器退出后仍可通过子记录安全停止服务。
-    $javaProcess = Start-Process -FilePath $javaExe -ArgumentList @('-jar', ('"' + $jarPath + '"')) -WorkingDirectory (Join-Path $projectRoot 'gateway') -RedirectStandardOutput (Join-Path $runtimeRoot 'logs/gateway.stdout.log') -RedirectStandardError (Join-Path $runtimeRoot 'logs/gateway.stderr.log') -PassThru # 固定完整产物路径支持含空格目录。
+    $javaTemp = Join-Path $runtimeRoot 'tmp/java' # Java 与本地共享临时目录分开，专供虚拟机和 SQLite 解包。
+    $javaArguments = @('-XX:-UsePerfData', ('"-Djava.io.tmpdir=' + $javaTemp + '"'), ('"-Dorg.sqlite.tmpdir=' + $javaTemp + '"'), '-jar', ('"' + $jarPath + '"')) # 引号覆盖整个属性参数以支持 Windows 含空格路径，产物仍紧跟在执行参数后。
+    $javaProcess = Start-Process -FilePath $javaExe -ArgumentList $javaArguments -WorkingDirectory (Join-Path $projectRoot 'gateway') -RedirectStandardOutput (Join-Path $runtimeRoot 'logs/gateway.stdout.log') -RedirectStandardError (Join-Path $runtimeRoot 'logs/gateway.stderr.log') -PassThru # 显式临时属性在执行产物前传给虚拟机，停止正则仍匹配原执行路径位置。
     $started.Add($javaProcess) # 网关也仅登记当前启动实例。
     Wait-LocalHealth 'http://127.0.0.1:8080/v1/health' $javaProcess # 等待网关首次初始化及 HTTP 就绪。
     $records = @($pythonRecord, (Get-ProcessRecord 'gateway' $javaProcess)) # 不保存环境、用户名密码或任何令牌。
