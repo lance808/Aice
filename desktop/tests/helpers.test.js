@@ -1,6 +1,18 @@
 import test from 'node:test'; // 使用Node内置测试执行器无需安装依赖。
 import assert from 'node:assert/strict'; // 使用严格断言检查安全边界和真实文本结果。
-import { normalizeBaseURL, createSSEParser, diffLines, reviewTextPair, isReviewPending, citationLabel, taskResultText } from '../src/helpers.js'; // 测试实际页面共用的纯函数与真实引用、任务和审阅协议边界。
+import { normalizeBaseURL, portAddress, validateSetupInput, createSSEParser, diffLines, reviewTextPair, isReviewPending, citationLabel, taskResultText } from '../src/helpers.js'; // 测试实际页面共用的纯函数与真实引用、任务、首次配置和审阅协议边界。
+test('端口地址默认1008且严格拒绝非整数、注入、越界与内部端口', () => { // 验证服务地址无法承载用户控制的路径或远程主机。
+  assert.equal(portAddress(), 'http://127.0.0.1:1008'); for (const port of [1, 80, 1008, 65535, '1008', '00080']) assert.equal(portAddress(port), `http://127.0.0.1:${Number(port)}`); // 默认值、合法边界与字符串端口均生成固定来源。
+  for (const port of [null, true, false, {}, [], '', ' ', ' 1008', '1008 ', '1e3', '1.0', '+1008', '-1', '1008/v1', '1008@evil.test', '1008?x=1', '0x400', '１２３', NaN, Infinity, 1.5, 0, -1, 65536, 8000, '8000']) assert.throws(() => portAddress(port)); // 非整数语法、隐式类型转换、注入及保留端口全部拒绝。
+}); // 严格端口地址测试结束。
+test('首次配置按字符和UTF8字节限制密码且不接受不一致确认', () => { // 测试首次保存的真实输入边界与规范字段。
+  const valid = { username: ' admin ', password: 'abcdefghijkl', confirmPassword: 'abcdefghijkl', port: '1008' }; assert.deepEqual(validateSetupInput(valid), { username: 'admin', password: valid.password, confirmPassword: valid.password, port: 1008 }); // 用户名规范化且端口发送为整数。
+  assert.equal(validateSetupInput({ ...valid, port: 80 }).port, 80); assert.equal(validateSetupInput({ ...valid, port: undefined }).port, 1008); // 标准HTTP端口不会因URL默认端口折叠而变为零。
+  for (const password of ['a'.repeat(12), 'a'.repeat(72), '中'.repeat(24), '🙂'.repeat(18)]) assert.equal(validateSetupInput({ ...valid, password, confirmPassword: password }).password, password); // 十二字符下界、七十二字节上界与多字节字符均按规则接受。
+  for (const password of ['a'.repeat(11), 'a'.repeat(73), '中'.repeat(25), '🙂'.repeat(19), '🙂'.repeat(6)]) assert.throws(() => validateSetupInput({ ...valid, password, confirmPassword: password })); // 拒绝字符不足与编码超限，不把代理对当作两个字符。
+  for (const input of [null, [], { ...valid, username: ' ' }, { ...valid, username: 'a'.repeat(129) }, { ...valid, username: 'admin\nPORT=8000' }, { ...valid, username: 'a b' }, { ...valid, username: '管理员=admin' }, { ...valid, password: 123456789012 }, { ...valid, confirmPassword: '不一致' }, { ...valid, port: 8000 }]) assert.throws(() => validateSetupInput(input)); // 缺失参数、超长用户名、确认不符与内部端口都阻止原生保存。
+  assert.equal(validateSetupInput({ ...valid, username: '中'.repeat(128) }).username.length, 128); // 合法中文用户名不按UTF8字节误拒绝。
+}); // 首次配置输入测试结束。
 test('真实引用定位转换为可读字符串并保留安全展示所需原文', () => { // 防止只有真实蛇形字段的来源降级为未知或对象字符串。
   assert.equal(citationLabel({ number: 2, space: 'personal', doc_id: '事件/睡眠.md', heading_path: ['睡眠记录', '调整计划'], line_start: 12, line_end: 18, chunk_id: 'chunk-42' }), '[2] personal / 事件/睡眠.md · 睡眠记录 › 调整计划 · 第 12–18 行 · 片段 chunk-42'); // 编号、空间、文档、标题层级、行区间和片段全部对应真实字段。
   assert.equal(citationLabel({ number: 1, doc_id: '<img src=x onerror=alert(1)>.md', heading_path: ['<script>原文</script>'], line_start: 3, line_end: 3 }), '[1] <img src=x onerror=alert(1)>.md · <script>原文</script> · 第 3 行'); // 格式化只返回字符串，保留由textContent安全呈现的原文且不重复单行号。

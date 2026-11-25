@@ -68,21 +68,21 @@ d:\Aice\
 
 ## 运行时便携化 <!-- 应用数据统一保存在自己的根目录 -->
 
-根目录已生成便携程序 Aice.exe，可直接双击；它只是桌面客户端，后端仍需运行启动脚本。桌面默认将 WebView2 数据写到应用根的 runtime/desktop，临时文件写 runtime/tmp/desktop，启动错误写 runtime/logs；独立 exe 以自身目录为根，项目 target 构建产物自动识别项目根，也可设置绝对 AICE_HOME。不会再向 C 盘用户目录或系统 TEMP 降级；根不可写时明确记录失败。 <!-- 桌面便携布局 -->
+根目录已生成便携程序 Aice.exe，可直接双击；首次无配置时按向导填写管理员和确认密码、选择默认1008端口，点击保存并启动即可等待本地后端就绪；已有配置时可在窗口启动和停止服务。桌面默认将 WebView2 数据写到应用根的 runtime/desktop，临时文件写 runtime/tmp/desktop，启动错误写 runtime/logs；独立 exe 以自身目录为根，项目 target 构建产物自动识别项目根，也可设置绝对 AICE_HOME。不会再向 C 盘用户目录或系统 TEMP 降级；根不可写时明确记录失败。 <!-- 桌面便携布局 -->
 
 后端启动脚本使用同一 AICE_HOME，默认正文 memory-vault、业务库 runtime/gateway、索引 runtime/index、模型缓存 runtime/model-cache 和临时 runtime/tmp；Java 运行显式指定自身临时目录。旧 desktop-data 需要关闭程序后按[桌面指南](desktop/CONFIG.md)复制，程序不自动迁移或清理。Windows 系统与 WebView2 Runtime、Maven/npm/Cargo 构建缓存不在本轮迁移范围。 <!-- 后端与迁移范围 -->
 
 ## 一键运行完整应用 <!-- 首次下载所需时间取决于工具与网络 -->
 
-准备 JDK 21 或更高、Maven 3.9、Python 3.11 和 Git；桌面构建另需 Node、Rust MSVC、Windows SDK、WebView2。先保留已有独立记忆树 Git 仓库，确保工作树干净且忽略 pending/、conflicts/ 和 .index/；脚本不会替你初始化或提交记忆树。 <!-- 工具与正文前提 -->
+运行已打包桌面服务需 JDK 21 或更高、项目内 Python 3.11 虚拟环境和 Git；从源码打包另需 Maven 3.9；桌面构建另需 Node、Rust MSVC、Windows SDK、WebView2。先保留已有独立记忆树 Git 仓库，确保工作树干净且忽略 pending/、conflicts/ 和 .index/；脚本不会替你初始化或提交记忆树。 <!-- 工具与正文前提 -->
 
 ```powershell
-Copy-Item .env.example .env # 仅首次复制；已有配置不要覆盖，然后填写三个独立随机凭证
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start.ps1 # 单次进程运行本地脚本，不修改系统执行策略
+.\Aice.exe # 首次在图形界面创建账号、确认密码并选择1008端口，保存并启动后输入密码登录
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start.ps1 -DesktopMode -SkipBuild # 已完成图形初始化时也可手动启动已打包后端
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start.ps1 -Stop # 核实进程身份后停止两服务，保留全部数据
 ```
 
-启动成功后，桌面地址为 `http://127.0.0.1:8080`，使用首次预置账户登录。完整本地模型可通过 AICE_EMBED_MODEL_PATH 指定，未提供时首次向量功能尝试联网下载；实际生成问答还需要 AICE_LLM_BASE_URL 与真实模型配置，未配置时明确提示不可用。 <!-- 首次功能条件 -->
+启动成功后，地址自动为 `http://127.0.0.1:1008`，登录页只选择数字端口；停止服务后可保存其他空闲端口再启动，原账号不变。首次配置与恢复边界见[图形向导指南](docs/first-run.md)。完整本地模型可通过 AICE_EMBED_MODEL_PATH 指定，未提供时首次向量功能尝试联网下载；实际生成问答还需要 AICE_LLM_BASE_URL 与真实模型配置，未配置时明确提示不可用。 <!-- 首次功能条件 -->
 
 ```powershell
 cd desktop # 进入桌面构建目录

@@ -11,6 +11,7 @@ import threading  # 在同一验收进程运行静态资源服务
 import time  # 有界等待真实异步索引任务
 import urllib.error  # 捕获预期权限错误
 import urllib.request  # 调用实际网关准备待审提议
+import urllib.parse  # 仅接受合法本机端口，兼容新的1008默认值
 import uuid  # 每次验收使用新目标避免重复运行覆盖旧内容
 from functools import partial  # 固定静态资源目录，不切换全局工作目录
 ROOT = Path(__file__).resolve().parents[1]  # 根据脚本位置定位生产前端
@@ -28,8 +29,9 @@ def load_environment(path):  # 仅支持验收工具生成的JSON配置，不执
 def evaluate(config):  # 浏览器执行真实生产页面按钮操作
     from playwright.sync_api import sync_playwright, expect  # 仅运行UI验收时需要单独安装Playwright
     base = config["base_url"].rstrip("/")  # 固定唯一网关地址
-    if base not in ("http://127.0.0.1:8080", "http://localhost:8080"):  # 只验收本机启动脚本提供的网关
-        raise ValueError("验收网关必须为本机8080")  # 不发送凭证到远程地址
+    address = urllib.parse.urlsplit(base)  # 只允许固定回环主机和数字端口。
+    if address.scheme != "http" or address.hostname not in ("127.0.0.1", "localhost") or address.path not in ("", "/") or address.username or address.query or address.fragment or address.port in (None, 8000) or not 1 <= address.port <= 65535:  # 不允许任意远程网关或内部能力端口。
+        raise ValueError("验收网关必须为有效本机端口")  # 不发送凭证到远程地址
     vault = Path(config["vault"]).resolve()  # 所有Git只读命令固定该测试仓库
     output = Path(config["output"]).resolve()  # 截图和证据不进入源码目录
     output.mkdir(parents=True, exist_ok=True)  # 建立本轮产物目录
@@ -71,7 +73,7 @@ def evaluate(config):  # 浏览器执行真实生产页面按钮操作
                     errors = []  # 只收集不含凭证的运行异常分类
                     page.on("pageerror", lambda error: errors.append(type(error).__name__))  # 运行错误不得被成功按钮掩盖
                     page.goto("http://127.0.0.1:1430", wait_until="networkidle")  # 加载生产页面与CSP
-                    page.locator("#base-url").fill(base)  # 通过真实表单选择本机服务
+                    page.locator("#service-port").fill(str(address.port))  # 通过真实表单选择本机服务
                     page.locator("#username").fill(config["username"])  # 测试账号不来自个人库
                     page.locator("#password").fill(config["password"])  # 密码只在登录框短期存在
                     page.locator("#login-submit").click()  # 使用与回车相同的真实表单提交流程

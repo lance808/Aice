@@ -1,5 +1,5 @@
 ﻿[CmdletBinding()] # 启用标准脚本错误处理与帮助约定。
-param([switch]$UseDocker, [switch]$Stop, [switch]$InstallDependencies, [string]$EnvFile = '.env', [string]$VaultPath = '', [string]$RuntimePath = '') # 默认本地启动；可明确选择独立配置、正文和运行目录。
+param([switch]$UseDocker, [switch]$Stop, [switch]$InstallDependencies, [string]$EnvFile = '.env', [string]$VaultPath = '', [string]$RuntimePath = '', [switch]$DesktopMode, [switch]$SkipBuild) # 默认本地启动；可明确选择独立配置、正文和运行目录。
 Set-StrictMode -Version Latest # 提前暴露缺失字段与未初始化变量。
 $ErrorActionPreference = 'Stop' # 任何关键步骤失败立即停止启动流程。
 $projectRoot = $PSScriptRoot # 始终以脚本所在仓库根目录定位文件。
@@ -15,6 +15,12 @@ $jarPath = Join-Path $projectRoot 'gateway/target/gateway-0.0.1-SNAPSHOT.jar' # 
 $venvPython = Join-Path $projectRoot '.venv/Scripts/python.exe' # Windows 项目虚拟环境解释器。
 $savedEnvironment = @{} # 保存被脚本修改的调用者环境以便恢复。
 $started = [System.Collections.Generic.List[object]]::new() # 失败时只回收本次创建的进程对象。
+$gatewayPort = 1008 # 外部桌面默认端口统一为1008，内部Python仍使用8000。
+function Resolve-GatewayPort { # 只接收实际可监听且不冲突内部服务的整数端口。
+    $value = if ([string]::IsNullOrWhiteSpace($env:AICE_GATEWAY_PORT)) { '1008' } else { $env:AICE_GATEWAY_PORT } # 兼容未配置的新版本默认值。
+    if ($value -notmatch '^\d{1,5}$' -or [int]$value -lt 1 -or [int]$value -gt 65535 -or [int]$value -eq 8000) { throw '服务端口必须为1到65535的整数，且不能占用内部8000端口。' } # 明确拒绝歧义输入。
+    $script:gatewayPort = [int]$value # 所有检查、进程参数与健康地址共享同一值。
+} # 结束网关端口校验。
 function Set-ChildEnvironment([string]$Name, [string]$Value) { # 所有环境写入统一经过可恢复入口。
     if (-not $savedEnvironment.ContainsKey($Name)) { $savedEnvironment[$Name] = [Environment]::GetEnvironmentVariable($Name, 'Process') } # 第一次修改时保留原值。
     [Environment]::SetEnvironmentVariable($Name, $Value, 'Process') # 仅当前脚本和随后启动的子进程可见。
@@ -99,12 +105,14 @@ function Import-LocalEnvironment { # 只解析受限键值语法，绝不执行�
         if ($value.Contains('$')) { throw '环境值请勿使用美元符号或变量插值；随机密钥建议使用十六进制。' } # 与 Compose 的插值规则保持可预期。
         if ($null -eq [Environment]::GetEnvironmentVariable($name, 'Process')) { Set-ChildEnvironment $name $value } # 调用者已有环境优先。
     } # 结束环境文件逐行读取。
-    foreach ($name in @('AICE_JWT_SECRET', 'AICE_INTERNAL_TOKEN', 'AICE_ADMIN_PASSWORD')) { # 三项生产凭证都不提供默认值。
+    $requiredSecrets = @('AICE_JWT_SECRET', 'AICE_INTERNAL_TOKEN') # 图形向导已将密码散列写库，不长期保存初始密码。
+    if (-not $DesktopMode) { $requiredSecrets += 'AICE_ADMIN_PASSWORD' } # 保留原手工首次初始化模式的明确密码要求。
+    foreach ($name in $requiredSecrets) { # 两个内部密钥仍必须配置且不能使用示例占位。
         $value = [Environment]::GetEnvironmentVariable($name, 'Process') # 读取最终有效值但不写入日志。
         if ([string]::IsNullOrWhiteSpace($value) -or $value.StartsWith('REPLACE_')) { throw "请设置 $name 并替换模板占位值。" } # 只提示缺失变量名。
     } # 结束必填凭证检查。
     if ([Text.Encoding]::UTF8.GetByteCount($env:AICE_JWT_SECRET) -lt 32) { throw '签名密钥至少需要三十二字节。' } # 与网关签名安全要求保持一致。
-    if ($env:AICE_ADMIN_PASSWORD.Length -lt 12) { throw '初始管理员密码至少使用十二个字符。' } # 避免首次启动误用短密码。
+    if (-not $DesktopMode -and ([string]$env:AICE_ADMIN_PASSWORD).Length -lt 12) { throw '初始管理员密码至少使用十二个字符。' } # 避免首次启动误用短密码。
     if ([string]::IsNullOrWhiteSpace($env:AICE_SPACES)) { throw '请按模板设置 AICE_SPACES JSON 白名单。' } # 不让两端采用不同的空白配置。
     $spaces = $env:AICE_SPACES | ConvertFrom-Json # 使用 JSON 解析器验证，不运行内容。
     if ($null -eq $spaces -or @($spaces.PSObject.Properties).Count -ne 1 -or @($spaces.PSObject.Properties.Name)[0] -ne 'personal' -or $spaces.personal -ne '个人') { throw '当前 Java 默认只配置 personal 到个人；修改空间需要先同步 Java 应用配置，本脚本仅接受该默认映射。' } # 明确默认空间的一致性约束，并拒绝错误字段而不执行内容。
@@ -169,7 +177,7 @@ function Assert-FreePort([int]$Port) { # 在构建前确认不会启动到其他
     try { $listener.Start() } catch { throw "本机端口 $Port 已占用；请先确认原服务并停止，脚本不会接管它。" } finally { $listener.Stop() } # 立即释放检查用套接字。
 } # 结束端口预检。
 function Wait-LocalHealth([string]$Uri, $Process) { # 对单个服务最多等待六十秒。
-    $deadline = [DateTime]::UtcNow.AddSeconds(60) # 健康检查不包含依赖安装和编译耗时。
+    $deadline = [DateTime]::UtcNow.AddSeconds($(if ($DesktopMode) { 45 } else { 60 })) # 桌面两阶段合计保留清理余量，外层启动上限120秒。
     while ([DateTime]::UtcNow -lt $deadline) { # 仅在限定窗口内重试。
         $Process.Refresh(); if ($Process.HasExited) { throw '新服务已退出，请查看 runtime/logs 中对应日志。' } # 进程提前退出立即报告。
         try { $reply = Invoke-RestMethod -Uri $Uri -TimeoutSec 2; if ($reply.status -eq 'ok') { return } } catch { } # 仅接受实际健康响应。
@@ -194,9 +202,10 @@ try { # 无论成功失败，都恢复调用者环境。
         } finally { Pop-Location } # 恢复调用者所在目录。
         return # 容器模式不进入本地启动分支。
     } # 结束容器分支。
+    Resolve-GatewayPort # 端口设置在本地启动前统一校验，不改变容器端口。
     Initialize-LocalPaths # 容器提前返回，只有本地启动应用便携根约束。
     if (Test-Path -LiteralPath $statePath) { throw '已存在 runtime/run.json；请先执行 .\start.ps1 -Stop，核实并清理上一轮进程记录。' } # 不重复启动或自动接管旧进程。
-    Assert-FreePort 8000; Assert-FreePort 8080 # 确认两个固定本机端口均空闲。
+    Assert-FreePort 8000; Assert-FreePort $gatewayPort # 内部端口固定8000，外部端口读取界面保存的配置。
     if (-not (Test-Path -LiteralPath (Join-Path $vaultRoot '.git'))) { throw '正文目录缺少独立 Git 仓库标记；请先准备原仓库，本脚本不自动初始化或提交。' } # 同时支持普通仓库目录与工作树标记文件。
     Initialize-LocalEnvironment # 依赖创建、安装、编译及版本探测前配置临时目录和字节码缓存。
     $null = Get-Command git -ErrorAction Stop # 网关审批需要系统已安装的 Git。
@@ -209,7 +218,7 @@ try { # 无论成功失败，都恢复调用者环境。
     } # 结束 JDK 选择。
     $javaVersion = (& $javacExe -version | Out-String) # 通过编译器标准输出检查 JDK，避免旧版 PowerShell 把 Java 标准错误版本信息当异常。
     if ($LASTEXITCODE -ne 0 -or $javaVersion -notmatch 'javac\s+(\d+)(?:\.|\s|$)' -or [int]$Matches[1] -lt 21) { throw '本地启动需要 JDK 21 或更新版本，请调整 JAVA_HOME。' } # Maven 以二十一为编译目标，较新完整 JDK 同样可用。
-    $maven = (Get-Command mvn -ErrorAction Stop).Source # 不自动下载或全局安装 Maven。
+    $maven = if (-not $SkipBuild) { (Get-Command mvn -ErrorAction Stop).Source } else { $null } # 已打包桌面启动无需再次安装Maven。
     if (-not (Test-Path -LiteralPath $venvPython)) { # 干净机器首次创建项目隔离环境。
         $pythonCommand = Get-Command python -ErrorAction SilentlyContinue # 优先选择标准 Python 命令。
         if ($null -ne $pythonCommand) { $bootstrap = $pythonCommand.Source; $pythonArguments = @() } else { $bootstrap = (Get-Command py -ErrorAction Stop).Source; $pythonArguments = @('-3.11') } # 支持 Windows Python 启动器。
@@ -220,14 +229,23 @@ try { # 无论成功失败，都恢复调用者环境。
     } # 结束首次环境初始化。
     & $venvPython -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 11) else 1)' # 已有虚拟环境也必须使用 Python 三点一一。
     if ($LASTEXITCODE -ne 0) { throw '现有虚拟环境不是 Python 3.11，请人工确认并重建项目虚拟环境。' } # 不向错误版本环境安装依赖。
-    & $venvPython -c 'import importlib.util, sys; sys.exit(0 if all(importlib.util.find_spec(m) is not None for m in sys.argv[1:]) else 1)' fastapi uvicorn pydantic yaml httpx chromadb fastembed # 仅探测模块是否存在，避免旧版原生命令引号差异，不触发模型或本地服务。
+    & $venvPython -c 'import importlib.util, sys; sys.exit(0 if all(importlib.util.find_spec(m) is not None for m in sys.argv[1:]) else 1)' fastapi uvicorn pydantic yaml httpx chromadb fastembed bcrypt # 仅探测模块是否存在，避免旧版原生命令引号差异，不触发模型或本地服务。
     $missingDependencies = $LASTEXITCODE -ne 0 # 缺模块自动补齐；损坏安装可用显式依赖开关修复。
     if ($InstallDependencies -or $missingDependencies) { # 显式开关还可重新对齐固定依赖版本。
         & $venvPython -m pip install -r (Join-Path $projectRoot 'capability/requirements.txt') # 仅调用虚拟环境里的 pip。
         if ($LASTEXITCODE -ne 0) { throw '项目依赖安装失败，请检查包源和网络后重试。' } # 不启动不完整服务。
     } # 结束依赖安装。
-    & $maven -B -f (Join-Path $projectRoot 'gateway/pom.xml') '-DskipTests' package # 打包必须在用户实际执行启动脚本时发生。
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $jarPath)) { throw '网关打包失败，未启动任何服务器。' } # 不使用过期产物掩盖失败。
+    if (-not $SkipBuild) { # 桌面只运行随项目提供的已打包后端，不在每次启动重复编译。
+        & $maven -B -f (Join-Path $projectRoot 'gateway/pom.xml') '-DskipTests' package # 手工脚本模式仍可按原规则打包。
+        if ($LASTEXITCODE -ne 0) { throw '网关打包失败，未启动任何服务器。' } # 不使用过期产物掩盖构建失败。
+    } # 结束可选构建。
+    if (-not (Test-Path -LiteralPath $jarPath)) { throw '缺少已打包网关，请先完成项目构建。' } # 不下载或执行任意替代程序。
+    if ($DesktopMode) { # 原生向导必须先安全创建管理员再启动服务。
+        $database = Join-Path $runtimeRoot 'gateway/app.db'; $username = if ($env:AICE_ADMIN_USERNAME) { $env:AICE_ADMIN_USERNAME } else { 'admin' } # 只读取固定业务库和预置账号。
+        if (-not (Test-Path -LiteralPath $database -PathType Leaf)) { throw '管理员尚未初始化，请先完成桌面首次启动向导。' } # 不在PowerShell命令行拼接SQL或密码。
+        Set-ChildEnvironment 'AICE_ADMIN_PASSWORD' '' # 桌面模式强制禁止明文预置密码，实际用户存在性由BootstrapUser查库复核。
+        if (-not $username) { throw '管理员配置不完整，请核对首次向导结果。' } # 空账号不能退回默认并创建其他用户。
+    } # 结束图形初始化前置检查。
     Set-ChildEnvironment 'AICE_VAULT_PATH' $vaultRoot # 两服务使用用户明确选择的同一正文路径。
     Set-ChildEnvironment 'AICE_DB_PATH' (Join-Path $runtimeRoot 'gateway/app.db') # 业务库独立于派生索引。
     Set-ChildEnvironment 'AICE_INDEX_PATH' (Join-Path $runtimeRoot 'index/fts.db') # 全文索引放在可重建目录。
@@ -235,6 +253,7 @@ try { # 无论成功失败，都恢复调用者环境。
     Set-ChildEnvironment 'AICE_EMBED_CACHE' (Join-Path $runtimeRoot 'index/embeddings.db') # 嵌入结果使用独立缓存。
     Set-ChildEnvironment 'AICE_CAPABILITY_URL' 'http://127.0.0.1:8000' # 本地服务间调用只走回环地址。
     Set-ChildEnvironment 'SERVER_ADDRESS' '127.0.0.1' # 本地 Java 也只监听本机。
+    Set-ChildEnvironment 'SERVER_PORT' ([string]$gatewayPort) # Spring实际监听端口与桌面选择一致。
     $pythonExecutables = @(Get-PythonExecutables) # 首次创建虚拟环境后重新读取基础解释器身份。
     $pythonProcess = Start-Process -FilePath $venvPython -ArgumentList @('-m', 'uvicorn', 'aice.main:app', '--host', '127.0.0.1', '--port', '8000') -WorkingDirectory (Join-Path $projectRoot 'capability') -RedirectStandardOutput (Join-Path $runtimeRoot 'logs/capability.stdout.log') -RedirectStandardError (Join-Path $runtimeRoot 'logs/capability.stderr.log') -PassThru # 异步启动能力服务并分离标准输出与错误日志。
     $started.Add($pythonProcess) # 一经启动立即登记，以便后续失败时回收。
@@ -252,11 +271,11 @@ try { # 无论成功失败，都恢复调用者环境。
     $javaArguments = @('-XX:-UsePerfData', ('"-Djava.io.tmpdir=' + $javaTemp + '"'), ('"-Dorg.sqlite.tmpdir=' + $javaTemp + '"'), '-jar', ('"' + $jarPath + '"')) # 引号覆盖整个属性参数以支持 Windows 含空格路径，产物仍紧跟在执行参数后。
     $javaProcess = Start-Process -FilePath $javaExe -ArgumentList $javaArguments -WorkingDirectory (Join-Path $projectRoot 'gateway') -RedirectStandardOutput (Join-Path $runtimeRoot 'logs/gateway.stdout.log') -RedirectStandardError (Join-Path $runtimeRoot 'logs/gateway.stderr.log') -PassThru # 显式临时属性在执行产物前传给虚拟机，停止正则仍匹配原执行路径位置。
     $started.Add($javaProcess) # 网关也仅登记当前启动实例。
-    Wait-LocalHealth 'http://127.0.0.1:8080/v1/health' $javaProcess # 等待网关首次初始化及 HTTP 就绪。
+    Wait-LocalHealth "http://127.0.0.1:$gatewayPort/v1/health" $javaProcess # 等待网关首次初始化及 HTTP 就绪。
     $records = @($pythonRecord, (Get-ProcessRecord 'gateway' $javaProcess)) # 不保存环境、用户名密码或任何令牌。
     foreach ($record in $records) { $null = @(Resolve-OwnedProcess ([pscustomobject]$record)) } # 写入前再次核验实际进程身份与完整命令。
     [IO.File]::WriteAllText($statePath, (ConvertTo-Json -InputObject $records -Depth 6), [Text.UTF8Encoding]::new($false)) # 仅成功启动后写入供停止使用的完整状态。
-    Write-Host '本地服务健康检查通过；桌面连接 http://127.0.0.1:8080，停止使用 .\start.ps1 -Stop。' # 只展示本地入口与停止方式。
+    Write-Host "本地服务健康检查通过；桌面连接 http://127.0.0.1:$gatewayPort，停止使用 .\start.ps1 -Stop。" # 只展示本地入口与停止方式。
 } catch { # 启动失败时只回收当前脚本持有的进程实例。
     foreach ($process in $started) { try { Stop-ManagedProcess $process } catch { Write-Warning '本次新建进程未能自动回收，请根据日志人工核实。' } } # 只回收本次持有的进程树，不扫描端口或杀死其他服务。
     throw # 将原始失败交给调用者，不能伪装启动成功。

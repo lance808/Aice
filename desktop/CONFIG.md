@@ -87,20 +87,20 @@
 | --- | --- | --- |
 | 1 | `{` | 权限对象开始。 |
 | 2 | `identifier` | 被 Tauri 安全配置引用的能力名称。 |
-| 3 | `description` | 中文说明该能力只提供基本运行权限。 |
+| 3 | `description` | 说明主窗口基本权限与固定服务命令，不授予任意文件或shell执行。 |
 | 4 | `windows` | 能力仅适用于主窗口。 |
 | 5 | `permissions` | 只有 `core:default`；没有文件系统、Shell、原生 HTTP 或其他插件权限。 |
 | 6 | `}` | 权限对象结束。 |
 
 ## 会话与安全边界
 
-网关默认 `http://127.0.0.1:8080`。地址输入只允许 `http://localhost[:端口]` 或 `http://127.0.0.1[:端口]`，拒绝账号、路径、查询、片段、其他协议、数字别名与远程主机。每次请求重新校验来源，拒绝 HTTP 重定向，不带浏览器 Cookie；令牌只通过 `Authorization: Bearer` 发送到该来源。
+本地网关默认 `http://127.0.0.1:1008`，界面只选择数字端口并自动生成127.0.0.1地址，拒绝8000内部端口、非整数和越界值；旧会话可解析合法localhost地址，但新登录固定使用规范回环地址。每次请求重新校验来源，拒绝 HTTP 重定向，不带浏览器 Cookie；令牌只通过 `Authorization: Bearer` 发送到该来源。
 
 令牌与绑定的服务来源只保存在当前窗口 `sessionStorage`；存储不可用时回退内存。不使用 `localStorage`，密码不写入任何存储且每次登录结束立即清空。退出和 HTTP 401 会清除目录、对话、审阅、任务状态及空间建议，并取消请求、聊天和轮询。启动恢复令牌后必须先调用当前用户接口重新校验。
 
 目录名、文件正文、回答、来源与错误均使用 `textContent`；没有用户内容 `innerHTML`。引用来源只显示为文字，不创建任意 URL 链接。Rust 窗口只允许应用内置来源或 CLI 注入的精确本机开发来源中的 `/`、`/index.html`，禁止其他页面导航、查询参数和新窗口。普通请求等待上限 20 秒；聊天成功握手后按 60 秒无数据超时取消。
 
-静态入口也设置 CSP；Tauri 配置设置同等策略并增加禁止嵌入。页面不调用任何原生命令，因此无需额外放行 `ipc:` 或 `http://ipc.localhost`。若日后确实增加 Tauri API，应单独评估所需 IPC 来源和权限。
+静态入口和Tauri配置CSP明确放行 ipc: 与 http://ipc.localhost，只用于五个固定首次配置和服务命令：local_status、initialize_local、start_local、stop_local、set_local_port。原生状态固定应用数据根与代码根，页面不能传任意路径、PID、命令或脚本；不授予fs/shell插件权限，普通浏览器无法调用该原生桥。
 
 ## 接口形状假设
 
@@ -126,6 +126,10 @@
 聊天每条 `data` 为 JSON：`meta` 读取 `conversationId`；`token` 支持 JSON 字符串或对象的 `token/text/delta/content` 文本；`citations` 支持数组或 `{citations:[]}`；`done` 必须含最终 `answer`，可携带 `conversationId,citations`；`error` 支持 `message/error` 与 `status/code`。未指定 `event` 时也兼容 JSON 对象 `type/event` 名称。来源条目优先支持真实字段 `{number,space,doc_id,heading_path,line_start,line_end,chunk_id}`，示例显示 `[2] personal / 事件/睡眠.md · 睡眠记录 › 调整计划 · 第 12–18 行 · 片段 chunk-42`；`heading_path` 可为字符串或字符串数组，编号与行号仅接受正整数。兼容字符串与旧 `{title,source,path,docId}`，无可读字段时显示“知识来源”，不会把对象隐式变成 `[object Object]`。全部通过 `textContent` 赋值，包含 HTML 的来源仍为原始文字。独立 `citations` 事件与最终 `done.citations` 均支持。
 
 最终 `done.answer` 覆盖暂态累计内容。服务错误、断流、解码失败、损坏 JSON、主动断开或超时均清理暂态回答和来源，显示中文原因。切换知识空间清除对话标识，进行中回答必须先断开。差异算法在百万动态规划单元内进行行级对齐，大文件退化为保序整块并排比较；冲突边界与其间的正文整块高亮。
+
+## 首次向导与服务按钮 <!-- 图形初始化替代手工编辑凭证 -->
+
+原生打开先local_status，无配置且无用户时显示setup-form；填写管理员、两次密码和setup-port默认1008，点击保存并启动，顺序调用initialize_local与start_local并轮询真实健康。成功清空初始密码，回到登录；日常服务停止时点击启动，退出后可点击停止。改service-port后保存端口，仅无运行记录时原生才接受，错误占用可选空闲端口恢复。完整操作与数据保护见[首次向导指南](../docs/first-run.md)。 <!-- 操作流程 -->
 
 ## 运行说明
 
@@ -167,7 +171,7 @@ Windows 桌面开发与发布需要 Rust MSVC 工具链、Windows SDK、WebView2
 
 已有 AICE_DESKTOP_DATA_DIR 配置仍可使用，但必须是 AICE_HOME 内的绝对目录；外部目录、相对路径和 .. 上跳明确报错。应用根目录必须可写，不能把便携版放进无写权限的 Program Files 后指望自动改写用户目录。Windows 系统日志和已安装 WebView2 Runtime 仍由系统管理，不属于应用数据路径保证。 <!-- 显式覆盖与运行边界 -->
 
-建议把生成的 aice-desktop.exe 复制到 D:\Aice 根目录后双击，或在当前终端设置 $env:AICE_HOME='D:\Aice' 再启动。桌面只连接后端，不会自动启动 Java/Python；后端继续使用根启动脚本。安装版 exe 如位于其他目录，应通过设置 AICE_HOME 的启动命令明确选择数据根。 <!-- 独立exe运行方式 -->
+建议把生成的 aice-desktop.exe 复制到 D:\Aice 根目录后双击，或在当前终端设置 $env:AICE_HOME='D:\Aice' 再启动。首次向导会通过原生命令启动固定Java/Python服务；已有配置可点击启动或停止，底层仍复用根启动脚本的进程核验。安装版 exe 如位于其他目录，应通过设置 AICE_HOME 的启动命令明确选择数据根。 <!-- 独立exe运行方式 -->
 
 迁移旧数据前关闭全部 Aice 窗口和后端，将原 exe 旁 desktop-data 的内容复制到新根目录的 runtime/desktop，保留 EBWebView 层级；原 temp 不必复制，新的桌面临时目录会重建。先确认新版本能够启动和阅读数据，再自行处理旧目录；程序不会自动删除或移动旧 desktop-data、业务库、正文或 C 盘目录。 <!-- 旧桌面数据手动迁移 -->
 
