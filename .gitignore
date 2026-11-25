@@ -25,6 +25,8 @@ desktop/node_modules/
 desktop/src-tauri/target/
 # Tauri 构建自动生成的能力模式，可由源码和依赖锁重建
 desktop/src-tauri/gen/
+# 根目录便携发布程序为构建产物，不提交二进制
+/Aice.exe
 # 操作系统生成的文件
 Thumbs.db
 ehthumbs.db
