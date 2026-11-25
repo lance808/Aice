@@ -1,5 +1,5 @@
 server: # 服务器配置根节点
-  port: 8080 # 网关监听端口：与计划验收命令 curl localhost:8080/v1/health 对应
+  port: ${AICE_GATEWAY_PORT:1008} # 桌面首次配置默认1008，启动脚本同步设置SERVER_PORT覆盖实际监听值
 
 spring: # Spring 框架配置根节点
   application: # 应用元信息

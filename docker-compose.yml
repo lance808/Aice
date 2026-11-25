@@ -7,6 +7,7 @@ services: # 定义唯一对外网关和内部能力服务。
     ports: # 只把 Java 暴露到宿主机回环地址。
       - "127.0.0.1:8080:8080" # 桌面只连接本机八零八零端口。
     environment: # 显式传入容器路径与必填凭证。
+      SERVER_PORT: "8080" # 本地默认改1008后仍保留原容器监听与映射8080，不启用或启动Docker。
       AICE_VAULT_PATH: /data/vault # 网关可写记忆树用于审批提交。
       AICE_DB_PATH: /data/gateway/app.db # 业务库独立持久化，不能当派生索引删除。
       AICE_CAPABILITY_URL: http://capability:8000 # 服务名解析仅在项目网络可见。

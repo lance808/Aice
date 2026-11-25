@@ -4,6 +4,19 @@ export function normalizeBaseURL(value) { // 只接收本机网关地址并返�
   let url; try { url = new URL(text); } catch { throw new Error('服务端口必须是 1 到 65535 之间的整数'); } if (url.port === '0') throw new Error('服务端口必须是 1 到 65535 之间的整数'); // 用中文提示越界端口并拒绝不可连接的零端口。
   return url.origin; // 只返回来源以避免拼接出其他路径。
 } // 地址规范化结束。
+export function portAddress(value = 1008) { // 将严格整数端口转换为唯一的本机服务来源，省略时使用默认端口。
+  if (!['string', 'number'].includes(typeof value) || (typeof value === 'string' && !/^\d+$/.test(value))) throw new Error('服务端口必须是 1 到 65535 之间的整数'); // 拒绝空值、空白、指数、小数与包含地址片段的输入。
+  const port = Number(value); if (!Number.isSafeInteger(port) || port < 1 || port > 65535) throw new Error('服务端口必须是 1 到 65535 之间的整数'); // 数值转换后仍检查整数与有效范围。
+  if (port === 8000) throw new Error('8000 为内部服务端口，请选择其他端口'); // 避免占用原生后端专用端口。
+  return `http://127.0.0.1:${port}`; // 端口只以已验证的数字进入固定回环地址。
+} // 端口地址生成结束。
+export function validateSetupInput(input) { // 在进入原生命令前校验首次配置且返回规范参数。
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('请填写首次配置'); // 拒绝缺失或异常表单对象。
+  const username = typeof input.username === 'string' ? input.username.trim() : ''; if (!username || Array.from(username).length > 128 || !/^[A-Za-z0-9_\u3400-\u4dbf\u4e00-\u9fff.-]+$/u.test(username)) throw new Error('用户名需为 1 到 128 个字符，仅限字母、数字、中文、下划线、点和横线'); // 与原生规则一致去除空白并拒绝换行或配置分隔符。
+  const password = input.password; if (typeof password !== 'string' || Array.from(password).length < 12 || new TextEncoder().encode(password).length > 72) throw new Error('密码至少 12 个字符，且 UTF-8 编码不能超过 72 字节'); // 同时按字符与真实编码字节检查密码边界。
+  if (password !== input.confirmPassword) throw new Error('两次输入的密码不一致'); // 确认密码必须逐字符一致。
+  portAddress(input.port); const port = Number(input.port === undefined ? 1008 : input.port); return { username, password, confirmPassword: input.confirmPassword, port }; // 只返回协议声明字段并将端口转换为数值，保留标准HTTP端口。
+} // 首次配置校验结束。
 export function createSSEParser(onEvent) { // 构造支持任意网络分包和多行数据的事件解析器。
   const decoder = new TextDecoder('utf-8', { fatal: true }); // 跨包保留中文多字节状态并拒绝损坏编码。
   let buffer = ''; // 保留尚未组成完整行的数据。

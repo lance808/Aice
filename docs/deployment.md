@@ -1,6 +1,6 @@
 # 部署与本地运行
 
-默认使用 Windows 本地模式，也可显式选择 Docker Compose。Java 是桌面唯一入口 `http://127.0.0.1:8080`。Python 本地只监听 `127.0.0.1:8000`，容器中仅通过项目网络访问，没有宿主机端口映射。
+默认使用 Windows 本地模式，也可显式选择 Docker Compose。本地Java默认入口为 `http://127.0.0.1:1008`，可在原生登录面板选择并保存其他空闲端口；容器暂保留宿主8080。Python 本地只监听 `127.0.0.1:8000`，容器中仅通过项目网络访问，没有宿主机端口映射。
 
 ## 文件与数据边界
 
@@ -15,7 +15,13 @@
 
 Dockerfile 与忽略规则的中文注释放在指令前一行，以免破坏语法；其余配置和命令示例在非空代码行附中文注释。根[Git 忽略规则](../.gitignore)已排除 `runtime/`、`models/`、`.venv/` 和本地环境文件。自定义配置、运行目录和模型缓存也应放在忽略路径中；不要提交正文之外的索引、权重或凭证。
 
-## 配置准备
+## 推荐：exe首次向导 <!-- 无需手工配置明文管理员密码 -->
+
+直接打开根目录 Aice.exe。无配置且无用户时填写管理员、密码和确认密码，服务端口默认1008，点击保存并启动；程序生成内部密钥、仅存BCrypt哈希并启动两项服务。就绪后输入密码登录。日常启动、停止和改端口都在登录面板完成，关闭窗口不自动停服务；完整步骤见[首次向导说明](first-run.md)。 <!-- 图形入口 -->
+
+原生命令仅管理当前完整项目的固定脚本与程序，不开放任意文件或命令执行。图形模式需要随项目已有的 .venv、已打包Jar、JDK和Git，不在每次启动重新编译；缺资源明确报错。已有用户不能通过向导覆盖或重置。 <!-- 资源与安全边界 -->
+
+## 手工配置准备
 
 需要 Windows PowerShell 5.1 或更新版本、完整 JDK 21 或更新版本、Maven 3.9、Python 3.11 和 Git。设置了 `JAVA_HOME` 时必须指向同时包含 `java.exe`、`javac.exe` 的完整 JDK；未设置时从 `javac` 路径推导。应用编译目标为 Java 21，本地可使用更高版本 JDK；容器固定使用 21。
 
@@ -26,7 +32,7 @@ $generator = [Security.Cryptography.RandomNumberGenerator]::Create() # 使用系
 try { $generator.GetBytes($random); -join ($random | ForEach-Object { $_.ToString('x2') }) } finally { $generator.Dispose() } # 每次生成一个随机十六进制值，分别准备三个凭证。
 ```
 
-必须替换模板中的 `AICE_JWT_SECRET`、`AICE_INTERNAL_TOKEN`、`AICE_ADMIN_PASSWORD` 三个占位值。签名密钥至少 32 个 UTF-8 字节，初始密码至少 12 字符，三个值应独立随机生成；真实值不要贴到聊天、日志或公开文档。`AICE_ADMIN_USERNAME` 默认 `admin`，账号密码仅在首次创建用户时生效；修改配置不会重置已有密码。替换 JWT 密钥会使原登录令牌失效。
+以下仅适用于仍选择手工首次初始化的方式；图形向导已经生成这些密钥且不保存明文管理员密码，无需再次复制模板。手工方式必须替换模板中的 `AICE_JWT_SECRET`、`AICE_INTERNAL_TOKEN`、`AICE_ADMIN_PASSWORD` 三个占位值。签名密钥至少 32 个 UTF-8 字节，初始密码至少 12 字符，三个值应独立随机生成；真实值不要贴到聊天、日志或公开文档。`AICE_ADMIN_USERNAME` 默认 `admin`，账号密码仅在首次创建用户时生效；修改配置不会重置已有密码。替换 JWT 密钥会使原登录令牌失效。
 
 `AICE_SPACES` 使用模板中的单行 JSON `{"personal":"个人"}`，与 Java 当前固定白名单一致。新增空间须同步应用两端配置，本启动脚本仅接受该默认映射。
 
@@ -42,7 +48,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start.ps1 -Stop # 身�
 
 示例仅为本次独立 PowerShell 进程设置 `ExecutionPolicy Bypass`，适用于未签名脚本受本机执行策略阻止的情况，不修改全局策略；若现有策略已允许，可直接运行脚本。组织组策略仍应遵守，不能保证该开关覆盖组织限制。
 
-默认启动会检查端口 8000、8080，检查正文目录含独立 Git 仓库标记，必要时创建项目虚拟环境并安装缺少的依赖，再执行 Maven 打包并异步启动两服务。脚本不安装系统工具、不构建或启动桌面、不初始化正文仓库。依赖下载和 Maven 编译可能需要联网；现有模块齐全时不会自动重新安装固定版本，损坏或版本不符时用依赖开关重新对齐。
+本地启动会检查内部8000和配置的 AICE_GATEWAY_PORT（默认1008），检查正文目录含独立 Git 仓库标记，必要时创建项目虚拟环境并安装缺少的依赖，再执行 Maven 打包并异步启动两服务。脚本不安装系统工具、不构建或启动桌面、不初始化正文仓库。依赖下载和 Maven 编译可能需要联网；现有模块齐全时不会自动重新安装固定版本，损坏或版本不符时用依赖开关重新对齐。
 
 代码项目根始终是启动脚本所在目录 `$PSScriptRoot`，用于定位代码、虚拟环境、网关产物和相对 `EnvFile`。本地应用数据根 `appHome` 优先取最终有效的 `AICE_HOME`，否则取代码根；`AICE_HOME` 必须是显式绝对路径，支持当前进程环境或环境文件配置。相对 `VaultPath`、`RuntimePath`、`AICE_VAULT_PATH` 与 `AICE_EMBED_MODEL_PATH` 都相对于 `appHome`。根环境 `AICE_HOME` 会传给后端子服务，桌面使用同一根配置。
 
@@ -140,7 +146,7 @@ Java 运行镜像显式安装 Git 和 curl，前者用于既有审批提交，�
 
 旧 `desktop-data` 中的 `EBWebView` 需要保留时，先关闭桌面及全部 WebView2 子进程，再由用户人工完整复制为 `runtime/desktop/EBWebView`，核对迁移后的桌面状态；程序不会自动移动或删除旧目录。正文、独立 Git 历史和 `runtime/gateway` 业务库应单独备份，不能当作桌面缓存误删。
 
-桌面连接 `http://127.0.0.1:8080`，使用已配置的初始账号登录，不直接访问 Python。桌面单独按照[桌面配置说明](../desktop/CONFIG.md)准备 Node、Rust MSVC、WebView2 并运行；此脚本只管理后端。
+本地桌面默认连接 `http://127.0.0.1:1008`（容器仍为8080），使用已配置的初始账号登录，不直接访问 Python。桌面单独按照[桌面配置说明](../desktop/CONFIG.md)准备 Node、Rust MSVC、WebView2 并运行；此脚本只管理后端。
 
 本轮只控制用户应用数据位置，不承诺操作系统在 C 盘零写入。Maven、npm、Cargo 的构建依赖系统缓存本轮不迁移；Windows、WebView2 Runtime、JVM attach 及系统组件可能仍使用系统位置。临时环境重定向和关闭 JVM 性能数据不能等同于消除操作系统写入。
 

@@ -8,5 +8,7 @@ build = "build.rs" # 由构建脚本生成桌面配置资源。
 tauri-build = { version = "2", features = [] } # 使用Tauri2官方构建支持。
 [dependencies] # 声明运行时最小依赖。
 tauri = { version = "2", features = [] } # 不启用文件系统、命令行或HTTP插件。
+serde = { version = "1", features = ["derive"] } # 使用既有锁定依赖序列化固定无秘密命令契约。
+serde_json = "1" # 仅通过标准输入输出传递受限 JSON 数据。
 [features] # 提供Tauri发布构建要求的资源协议开关。
 custom-protocol = ["tauri/custom-protocol"] # 发布时通过内置协议读取静态前端。

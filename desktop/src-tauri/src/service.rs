@@ -1,0 +1,157 @@
+use serde::{Deserialize, Serialize}; // 只序列化固定桌面契约并隐藏所有内部路径。
+use std::io::{Read, Write}; // 使用标准输入传递密码并限制标准输出读取大小。
+use std::path::PathBuf; // 分离不可变代码根和应用数据根。
+use std::process::{Child, Command, Stdio}; // 只调用固定项目 Python helper。
+use std::sync::{Arc, Mutex}; // 跨命令保护唯一变更操作的子进程句柄。
+use std::time::{Duration, Instant}; // 对 helper 操作设置有限等待期限。
+use tauri::State; // 只允许原生命令使用受管理的固定路径。
+#[cfg(windows)] // Windows 后台子进程不弹控制台窗口。
+use std::os::windows::process::CommandExt; // 设置创建窗口标志而不调用 shell。
+
+#[derive(Clone)] // 后台阻塞线程共享同一变更操作句柄。
+pub struct ServiceManager { // 路径只在桌面宿主初始化时确定。
+    home: PathBuf, // 便携数据根不能由前端输入替换。
+    code_root: PathBuf, // helper 和解释器只从完整项目根定位。
+    child: Arc<Mutex<Option<Child>>>, // 保存正在执行启停或配置的 helper 句柄。
+} // 固定路径状态定义结束。
+impl ServiceManager { // 供主程序在启动阶段注册状态。
+    pub fn new(home: PathBuf, code_root: PathBuf) -> Self { // 接收已由宿主确定的两个根目录。
+        Self { home, code_root, child: Arc::new(Mutex::new(None)) } // 不启动服务、不创建配置也不下载依赖。
+    } // 状态构造结束。
+} // 状态实现结束。
+
+#[derive(Debug, Serialize, Deserialize)] // 标准输出只接受明确无秘密的状态字段。
+#[serde(rename_all = "camelCase", deny_unknown_fields)] // 拒绝 helper 意外返回额外敏感字段。
+pub struct ServiceStatus { // 原生向导及轮询的唯一返回契约。
+    pub native: bool, // 标识此状态来自原生服务管理器。
+    pub configured: bool, // 表示数据根存在可检测的配置。
+    pub username: String, // 只返回当前配置用户名。
+    pub port: u16, // 网关端口不含内部服务参数。
+    pub phase: String, // 使用 unconfigured、stopped、starting、stopping、ready 或 error。
+    pub message: String, // helper 只提供预定义脱敏说明。
+} // 对外状态结构结束。
+
+#[derive(Deserialize, Serialize)] // 输入仅通过子进程标准输入暂存传递。
+#[serde(rename_all = "camelCase", deny_unknown_fields)] // 前端以 input 对象提交确认密码。
+pub struct SetupInput { // 不实现 Debug 以防意外格式化密码。
+    pub username: String, // 由 helper 严格校验用户名。
+    pub password: String, // 密码不进入 argv、环境变量或日志。
+    pub confirm_password: String, // 只在内存中验证两次输入一致。
+    pub port: u16, // helper 继续拒绝零端口和内部八千端口。
+} // 初始化输入定义结束。
+
+fn wait_for_child(child: &mut Child, deadline: Instant) -> Result<bool, String> { // 对只读状态进程执行有限轮询。
+    loop { // 仅等待本次持有的具体句柄。
+        if let Some(status) = child.try_wait().map_err(|_| "无法读取本地操作状态。".to_string())? { // 不返回操作系统原始异常。
+            return Ok(status.success()); // 退出码只决定协议是否完整。
+        } // 已完成子进程分支结束。
+        if Instant::now() >= deadline { // 不允许损坏 helper 无限占用命令。
+            let _ = child.kill(); // 只回收本次创建的 helper。
+            let _ = child.wait(); // 释放系统进程句柄。
+            return Err("本地操作超时，请检查运行记录和日志。".into()); // 不携带子进程输出或参数。
+        } // 超时分支结束。
+        std::thread::sleep(Duration::from_millis(50)); // 仅阻塞 Tauri 的后台工作线程。
+    } // 有限等待循环结束。
+} // 只读进程等待函数结束。
+
+fn invoke(manager: ServiceManager, action: &'static str, mut payload: Vec<u8>) -> Result<ServiceStatus, String> { // 动作只能由下方固定命令选择。
+    let python = manager.code_root.join(".venv").join("Scripts").join("python.exe"); // 根虚拟环境是唯一允许的解释器。
+    let helper = manager.code_root.join("scripts").join("desktop_setup.py"); // 不允许前端指定脚本路径。
+    if !manager.code_root.is_absolute() || !manager.home.is_absolute() || !python.is_file() || !helper.is_file() { // 不完整复制必须明确不可用。
+        payload.fill(0); // 错误返回前清除序列化密码缓冲。
+        return Err("本地服务不可用：请使用包含 scripts、start.ps1 和 .venv 的完整项目，单独复制 exe 无法运行后端。".into()); // 不下载任意依赖。
+    } // 固定项目路径校验结束。
+    let mut command = Command::new(python); // 使用程序加参数，不通过 shell。
+    command.arg("-B").arg(helper).arg(action).current_dir(&manager.code_root).env("AICE_HOME", &manager.home).env("PYTHONDONTWRITEBYTECODE", "1").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()); // 仅标准输入接收密码且错误流不写入日志。
+    for (key, _) in std::env::vars_os() { // 去除调用进程中可能遗留的生产凭证覆盖。
+        if key.to_string_lossy().starts_with("AICE_") && key != "AICE_HOME" { // 数据根由宿主重新固定，其他配置交 helper 读取文件。
+            command.env_remove(key); // 密码和密钥不会通过子进程环境继承。
+        } // 当前环境键处理结束。
+    } // 受限环境构造结束。
+    #[cfg(windows)] // 创建标志仅适用于 Windows。
+    command.creation_flags(0x08000000); // 后台 helper 不弹出控制台窗口。
+    let changing = action != "status"; // 状态查询不与耗时启动操作共用写锁。
+    let mut slot = if changing { // 提前预留唯一变更操作的位置。
+        let guard = manager.child.lock().map_err(|_| "本地服务管理状态不可用。".to_string())?; // 锁异常不暴露内部数据。
+        if guard.is_some() { // 避免前端重复提交多个启停动作。
+            payload.fill(0); // 拒绝路径也清除敏感序列化数据。
+            return Err("另一个本地配置或启停操作正在进行，请稍后重试。".into()); // helper 另有跨进程锁保护多 exe。
+        } // 变更操作并发检测结束。
+        Some(guard) // 保持占位锁到完成子进程创建。
+    } else { None }; // 只读状态可在启动期间独立运行。
+    let spawn_result = command.spawn(); // 仅创建已验证固定 helper。
+    let mut child = match spawn_result { // 不把 Command 的错误调试文本返回前端。
+        Ok(child) => child, // 保存本次真实进程句柄。
+        Err(_) => { payload.fill(0); return Err("无法启动项目 Python helper，请检查完整项目环境。".into()); } // 不打印参数和密码。
+    }; // 子进程创建结果处理结束。
+    let input_result = child.stdin.take().ok_or_else(|| "本地操作输入通道不可用。".to_string()).and_then(|mut input| input.write_all(&payload).map_err(|_| "无法提交本地操作输入。".to_string())); // 关闭管道后 helper 才读取完完整 JSON。
+    payload.fill(0); // 标准输入提交后立即清空序列化缓冲。
+    if let Err(message) = input_result { // 输入失败不得遗留等待标准输入的子进程。
+        let _ = child.kill(); let _ = child.wait(); // 只清理本次持有 helper。
+        return Err(message); // 返回固定无秘密错误。
+    } // 子进程标准输入处理结束。
+    let output = child.stdout.take().ok_or_else(|| "本地操作输出通道不可用。".to_string())?; // 只读取约定 JSON 输出。
+    let reader = std::thread::spawn(move || { // 与等待并行排空输出，避免管道阻塞。
+        let mut buffer = Vec::new(); // 分配有上限的结果缓冲。
+        let result = output.take(32769).read_to_end(&mut buffer); // 最多读取三十二 KiB 加一字节检测超限。
+        (result.is_ok(), buffer) // 不记录子进程原始输出。
+    }); // 输出读取工作线程建立结束。
+    let deadline = Instant::now() + Duration::from_secs(if changing { 140 } else { 25 }); // 比 helper 一百二十秒期限留出权限及收尾时间。
+    let completed = if let Some(mut guard) = slot.take() { // 变更 helper 由服务状态长期持有句柄。
+        *guard = Some(child); // 主线程不持有密码或命令参数日志。
+        drop(guard); // 启动等待期间释放 Mutex 以便检测并发请求。
+        let result = loop { // 后台工作线程等待持有的 helper 结束。
+            let mut guard = manager.child.lock().map_err(|_| "本地服务管理状态不可用。".to_string())?; // 每次仅短暂锁定句柄。
+            let current = guard.as_mut().ok_or_else(|| "本地操作句柄丢失。".to_string())?; // 不猜测其他进程 PID。
+            match current.try_wait() { // 仅查询本次创建进程的退出结果。
+                Ok(Some(status)) => { guard.take(); break Ok(status.success()); } // 完成后释放唯一变更操作占位。
+                Err(_) => { let _ = current.kill(); let _ = current.wait(); guard.take(); break Err("无法读取本地操作状态。".to_string()); } // 失败只清理 helper。
+                Ok(None) => {} // 正在执行时继续有限等待。
+            } // 退出状态分派结束。
+            if Instant::now() >= deadline { // 不无限保留已挂住的变更操作。
+                let _ = current.kill(); let _ = current.wait(); guard.take(); // 只终止本次 helper，不扫描服务端口。
+                break Err("本地操作超时，请检查运行记录和日志。".to_string()); // 控制文件期限也会让轮询显示 error。
+            } // 变更操作超时处理结束。
+            drop(guard); // 等待间隔内不阻塞其他变更操作检测。
+            std::thread::sleep(Duration::from_millis(50)); // 阻塞发生在专用后台线程。
+        }; // 后台等待循环结束。
+        result // 把有限退出结果用于协议判断。
+    } else { wait_for_child(&mut child, deadline) }; // 只读状态进程无需占用共享句柄。
+    let (read_ok, buffer) = reader.join().map_err(|_| "本地状态读取失败。".to_string())?; // 等待输出线程完成且不格式化内部错误。
+    if !completed? || !read_ok || buffer.len() > 32768 { // helper 异常或输出超限一律拒绝显示原文。
+        return Err("本地 helper 未返回有效状态，请检查项目运行环境。".into()); // 不把 stdout 或异常泄漏给前端。
+    } // 输出边界验证结束。
+    serde_json::from_slice(&buffer).map_err(|_| "本地 helper 返回格式无效，请检查完整项目版本。".into()) // 严格反序列化唯一无秘密结构。
+} // 固定 helper 调用实现结束。
+
+async fn dispatch(manager: ServiceManager, action: &'static str, payload: Vec<u8>) -> Result<ServiceStatus, String> { // 所有文件与进程操作离开 WebView 线程。
+    tauri::async_runtime::spawn_blocking(move || invoke(manager, action, payload)).await.map_err(|_| "本地后台任务未能完成。".to_string())? // 不输出阻塞线程异常对象。
+} // 异步分派结束。
+
+#[tauri::command] // 仅原生宿主暴露状态查询。
+pub async fn local_status(state: State<'_, ServiceManager>) -> Result<ServiceStatus, String> { // 启动过程中可并行调用。
+    dispatch(state.inner().clone(), "status", b"{}".to_vec()).await // 不访问任意用户指定路径。
+} // 状态命令结束。
+
+#[tauri::command] // 前端必须以 input 对象提交首次配置。
+pub async fn initialize_local(mut input: SetupInput, state: State<'_, ServiceManager>) -> Result<ServiceStatus, String> { // 密码从不写入命令行或环境。
+    let payload = serde_json::to_vec(&input).map_err(|_| "初始化输入格式无效。".to_string())?; // 序列化到待写标准输入的内存缓冲。
+    input.password.clear(); input.confirm_password.clear(); // 不在后续异步任务保留输入字段。
+    dispatch(state.inner().clone(), "setup", payload).await // helper 用事务及跨进程锁处理唯一首次写入。
+} // 首次配置命令结束。
+
+#[tauri::command] // 启动参数不由前端决定。
+pub async fn start_local(state: State<'_, ServiceManager>) -> Result<ServiceStatus, String> { // 等待启动时前端独立轮询状态。
+    dispatch(state.inner().clone(), "start", b"{}".to_vec()).await // 固定 DesktopMode 和 SkipBuild 由 helper 构造。
+} // 启动命令结束。
+
+#[tauri::command] // 停止只复用启动脚本的归属核验。
+pub async fn stop_local(state: State<'_, ServiceManager>) -> Result<ServiceStatus, String> { // 不接受 PID 或任意脚本名。
+    dispatch(state.inner().clone(), "stop", b"{}".to_vec()).await // 所有记录核验由固定项目脚本执行。
+} // 停止命令结束。
+
+#[tauri::command] // 端口变更入口只接受整数。
+pub async fn set_local_port(port: u16, state: State<'_, ServiceManager>) -> Result<ServiceStatus, String> { // helper 继续验证禁用内部端口。
+    let payload = serde_json::to_vec(&serde_json::json!({ "port": port })).map_err(|_| "端口输入格式无效。".to_string())?; // 不包含其他可注入参数。
+    dispatch(state.inner().clone(), "set-port", payload).await // 原子替换环境文件且不改密码散列。
+} // 端口变更命令结束。

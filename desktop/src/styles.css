@@ -14,7 +14,15 @@ h1 { margin: 0 0 22px; font-size: 26px; } /* 页面标题采用稳定层级。 *
 h2 { margin: 0 0 18px; font-size: 18px; } /* 卡片标题低于页面标题。 */
 p { line-height: 1.7; } /* 提升中文提示的可读性。 */
 .card { padding: 24px; background: white; border: 1px solid #dce3ec; border-radius: 12px; min-width: 0; } /* 使用卡片组织相互独立的任务。 */
-.login { max-width: 440px; margin: 40px auto; display: grid; gap: 12px; } /* 将登录表单集中展示。 */
+.login { max-width: 480px; margin: 24px auto; display: grid; gap: 12px; } /* 将首次配置与登录表单集中展示且维持一致宽度。 */
+.connection { max-width: 640px; margin: 24px auto; } /* 为连接来源与原生服务状态提供独立稳定区域。 */
+.connection h2 { margin-bottom: 8px; } /* 缩短服务标题与状态文字之间的距离。 */
+.port-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; } /* 数字端口与仅原生可见的保存按钮在窄窗口自然换行。 */
+.port-controls input { width: 128px; } /* 数字输入保持紧凑且足以容纳最大端口。 */
+.service-origin { overflow-wrap: anywhere; font-size: 14px; } /* 只读地址在小窗口中仍完整可见。 */
+#service-address { font-family: Consolas, monospace; color: #1c54ac; user-select: text; } /* 固定回环来源可复制但不能作为任意地址编辑。 */
+#service-state[data-phase="error"] { color: #9f2e21; } /* 原生错误状态明确可见且不影响是否已配置的判断。 */
+input:disabled { background: #eef2f7; color: #66778a; cursor: not-allowed; } /* 明确服务运行期间端口与提交期间配置字段被锁定。 */
 label { font-weight: 600; } /* 明确表单输入的含义。 */
 input, textarea, button { font: inherit; } /* 让控件沿用中文字体。 */
 input, textarea { border: 1px solid #b6c4d4; border-radius: 7px; padding: 10px 12px; color: inherit; background: #fff; min-width: 0; } /* 输入框使用清晰边界。 */
