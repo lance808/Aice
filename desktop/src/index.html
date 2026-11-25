@@ -4,24 +4,27 @@
   <meta charset="UTF-8"> <!-- 按UTF8解码中文。 -->
   <meta name="viewport" content="width=device-width, initial-scale=1.0"> <!-- 适配桌面窗口缩放。 -->
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'none'; form-action 'none'"> <!-- 静态预览同样限制脚本与连接来源。 -->
-  <title>艾斯 · 知识工作台</title> <!-- 设置中文窗口标题。 -->
+  <title>艾斯 · 工作台</title> <!-- 设置中文窗口标题。 -->
   <link rel="stylesheet" href="./styles.css"> <!-- 仅加载随应用提供的样式。 -->
   <script type="module" src="./app.js"></script> <!-- 仅运行本地模块脚本。 -->
 </head> <!-- 元信息结束。 -->
 <body> <!-- 界面内容开始。 -->
   <header class="topbar"> <!-- 顶部品牌与会话状态区域。 -->
-    <div><strong>艾斯</strong><span class="tagline">知识工作台</span></div> <!-- 展示产品名称与用途。 -->
+    <div><strong>Aice</strong><span class="tagline">工作台</span></div> <!-- 展示产品名称与用途。 -->
     <div class="account"><span id="account-name">尚未登录</span><button id="logout" type="button" hidden>退出登录</button></div> <!-- 提供会话状态与主动退出。 -->
   </header> <!-- 顶栏结束。 -->
-  <nav aria-label="主导航"> <!-- 三个页面使用显示状态切换。 -->
-    <button type="button" data-page="home" aria-current="page">我的知识</button> <!-- 默认显示首页。 -->
+  <nav aria-label="主导航"> <!-- 四个页面使用显示状态切换。 -->
+    <button type="button" data-page="landing" aria-current="page">首页</button> <!-- 默认显示首页，承载登录与本机服务端口配置。 -->
+    <button type="button" data-page="home">知识</button> <!-- 登录后进入知识工作台。 -->
     <button type="button" data-page="pending">内容审阅</button> <!-- 切换待处理修改。 -->
     <button type="button" data-page="ops">运行维护</button> <!-- 切换后台任务。 -->
   </nav> <!-- 导航结束。 -->
   <main> <!-- 工作内容区域开始。 -->
     <p id="notice" class="notice" role="status" aria-live="polite" hidden></p> <!-- 集中显示成功提示与错误。 -->
-    <section id="page-home" aria-labelledby="home-title"> <!-- 首页同时容纳登录和登录后的工作台。 -->
-      <h1 id="home-title">我的知识</h1> <!-- 首页中文标题。 -->
+    <section id="page-landing" aria-labelledby="landing-title"> <!-- 首页承载本机服务、首次配置与登录，登录成功后进入知识页。 -->
+      <h1 id="landing-title">欢迎使用艾斯</h1> <!-- 首页中文标题。 -->
+      <p class="muted">先确认服务端口并登录，随后进入知识工作台。</p> <!-- 说明首页只负责连接、配置与身份。 -->
+      <div id="landing-session" class="card connection" hidden><h2>已登录</h2><p class="muted">当前窗口的登录状态仍然有效，可以直接返回知识工作台。</p><button id="landing-workspace" type="button" class="primary">进入知识工作台</button></div> <!-- 登录后再次回到首页时的快捷入口。 -->
       <section id="service-panel" class="card connection" aria-labelledby="service-title"> <!-- 原生状态检查完成前只展示连接说明，避免首次配置闪现普通登录。 -->
         <h2 id="service-title">本机服务</h2><p id="service-state" role="status" aria-live="polite">正在检查本机服务…</p><progress id="service-progress" max="1" aria-label="服务启动进度"></progress> <!-- 状态与真实不定进度由原生生命周期驱动。 -->
         <div id="service-port-controls" class="port-controls"><label for="service-port">服务端口</label><input id="service-port" type="number" min="1" max="65535" step="1" value="1008" required disabled aria-describedby="service-port-hint"><button id="service-save-port" type="button" hidden disabled>保存端口</button></div> <!-- 仅允许数字端口且原生运行期间锁定编辑。 -->
@@ -44,6 +47,9 @@
         <button id="login-submit" type="submit" class="primary">登录</button> <!-- 唯一的登录提交入口。 -->
         <p class="muted">登录状态仅在当前窗口会话保留，退出后立即清除。</p> <!-- 解释会话寿命。 -->
       </form> <!-- 登录表单结束。 -->
+    </section> <!-- 首页结束。 -->
+    <section id="page-home" aria-labelledby="home-title" hidden> <!-- 知识页只保留登录后的知识目录与问答。 -->
+      <h1 id="home-title">我的知识</h1> <!-- 知识页中文标题。 -->
       <div id="workspace" hidden> <!-- 登录成功后显示知识目录与问答。 -->
         <form id="space-form" class="card toolbar"> <!-- 空间切换与目录刷新共用一次提交。 -->
           <label for="space">知识空间</label><input id="space" list="space-options" value="personal" required maxlength="128"> <!-- 允许接口未提供列表时手动输入空间。 -->
@@ -57,7 +63,7 @@
           </article> <!-- 问答区域结束。 -->
         </div> <!-- 首页网格结束。 -->
       </div> <!-- 登录后工作区结束。 -->
-    </section> <!-- 首页结束。 -->
+    </section> <!-- 知识页结束。 -->
     <section id="page-pending" aria-labelledby="pending-title" hidden> <!-- 审阅页面默认隐藏。 -->
       <div class="section-title"><h1 id="pending-title">内容审阅</h1><button id="pending-refresh" type="button">刷新待审阅</button></div> <!-- 审阅列表刷新入口。 -->
       <p class="muted">逐行核对修改后，再批准或拒绝。橙色行提示需要人工检查的冲突。</p> <!-- 解释差异标识。 -->

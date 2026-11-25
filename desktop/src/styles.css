@@ -15,6 +15,7 @@ h2 { margin: 0 0 18px; font-size: 18px; } /* 卡片标题低于页面标题。 *
 p { line-height: 1.7; } /* 提升中文提示的可读性。 */
 .card { padding: 24px; background: white; border: 1px solid #dce3ec; border-radius: 12px; min-width: 0; } /* 使用卡片组织相互独立的任务。 */
 .login { max-width: 480px; margin: 24px auto; display: grid; gap: 12px; } /* 将首次配置与登录表单集中展示且维持一致宽度。 */
+#page-landing .login { max-width: 640px; } /* 首页表单与本机服务面板同宽对齐，避免上下卡片左右错位。 */
 .connection { max-width: 640px; margin: 24px auto; } /* 为连接来源与原生服务状态提供独立稳定区域。 */
 .connection h2 { margin-bottom: 8px; } /* 缩短服务标题与状态文字之间的距离。 */
 .port-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; } /* 数字端口与仅原生可见的保存按钮在窄窗口自然换行。 */
