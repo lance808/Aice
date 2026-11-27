@@ -10,7 +10,7 @@
 </head> <!-- 元信息结束。 -->
 <body> <!-- 界面内容开始。 -->
   <header class="topbar"> <!-- 顶部品牌与会话状态区域。 -->
-    <div><strong>Aice</strong><span class="tagline">工作台</span></div> <!-- 展示产品名称与用途。 -->
+    <div><strong>Aice</strong><span class="tagline">工作台</span></div> <!-- 展示应用名称与用途。 -->
     <div class="account"><span id="account-name">尚未登录</span><button id="logout" type="button" hidden>退出登录</button></div> <!-- 提供会话状态与主动退出。 -->
   </header> <!-- 顶栏结束。 -->
   <nav aria-label="主导航"> <!-- 四个页面使用显示状态切换。 -->
@@ -24,15 +24,15 @@
     <section id="page-landing" aria-labelledby="landing-title"> <!-- 首页承载本机服务、首次配置与登录，登录成功后进入知识页。 -->
       <h1 id="landing-title">欢迎使用艾斯</h1> <!-- 首页中文标题。 -->
       <p class="muted">先确认服务端口并登录，随后进入知识工作台。</p> <!-- 说明首页只负责连接、配置与身份。 -->
-      <div id="landing-session" class="card connection" hidden><h2>已登录</h2><p class="muted">当前窗口的登录状态仍然有效，可以直接返回知识工作台。</p><button id="landing-workspace" type="button" class="primary">进入知识工作台</button></div> <!-- 登录后再次回到首页时的快捷入口。 -->
-      <section id="service-panel" class="card connection" aria-labelledby="service-title"> <!-- 原生状态检查完成前只展示连接说明，避免首次配置闪现普通登录。 -->
+      <div id="landing-session" class="card connection container" hidden><h2>已登录</h2><p class="muted">当前窗口的登录状态仍然有效，可以直接返回知识工作台。</p><button id="landing-workspace" type="button" class="primary">进入知识工作台</button></div> <!-- 登录后再次回到首页时的快捷入口。 -->
+      <section id="service-panel" class="card connection container" aria-labelledby="service-title"> <!-- 原生状态检查完成前只展示连接说明，避免首次配置闪现普通登录。 -->
         <h2 id="service-title">本机服务</h2><p id="service-state" role="status" aria-live="polite">正在检查本机服务…</p><progress id="service-progress" max="1" aria-label="服务启动进度"></progress> <!-- 状态与真实不定进度由原生生命周期驱动。 -->
         <div id="service-port-controls" class="port-controls"><label for="service-port">服务端口</label><input id="service-port" type="number" min="1" max="65535" step="1" value="1008" required disabled aria-describedby="service-port-hint"><button id="service-save-port" type="button" hidden disabled>保存端口</button></div> <!-- 仅允许数字端口且原生运行期间锁定编辑。 -->
         <p class="service-origin">连接地址：<output id="service-address" for="service-port">http://127.0.0.1:1008</output></p><p id="service-port-hint" class="muted">默认端口 1008，8000 为内部服务保留。</p> <!-- 唯一地址由端口计算且始终只读可见。 -->
         <div id="service-native-controls" class="toolbar" hidden><button id="service-start" type="button" disabled>启动服务</button><button id="service-stop" type="button" disabled>停止服务</button><button id="service-refresh" type="button">刷新状态</button></div> <!-- 原生服务动作只进入明确白名单命令。 -->
         <p id="service-description" class="muted">正在检查桌面原生配置。</p> <!-- 浏览器模式只解释已有HTTP服务连接，不提供首次配置入口。 -->
       </section> <!-- 连接与原生服务面板结束。 -->
-      <form id="setup-form" class="card login" hidden> <!-- 首次原生打开且配置不存在时展示初始化表单。 -->
+      <form id="setup-form" class="card login container" hidden> <!-- 首次原生打开且配置不存在时展示初始化表单。 -->
         <h2>首次配置艾斯</h2><p class="muted">创建本机管理员并启动服务。密码至少 12 个字符，UTF-8 编码不超过 72 字节。</p> <!-- 提前说明密码实际校验规则。 -->
         <label for="setup-username">管理员用户名</label><input id="setup-username" value="admin" autocomplete="username" required maxlength="128"> <!-- 默认管理员名称仍允许修改。 -->
         <label for="setup-password">管理员密码</label><input id="setup-password" type="password" autocomplete="new-password" required minlength="12"> <!-- 密码仅在本次表单与命令参数中短暂存在。 -->
@@ -40,7 +40,7 @@
         <label for="setup-port">服务端口</label><input id="setup-port" type="number" min="1" max="65535" step="1" value="1008" required><p class="muted">8000 为内部服务保留；关闭窗口后服务仍会运行。</p> <!-- 首次端口也执行同一严格整数与内部端口校验。 -->
         <button id="setup-submit" type="submit" class="primary">保存并启动</button> <!-- 初始化与健康检查启动按顺序完成且提交期间锁定。 -->
       </form> <!-- 首次配置表单结束。 -->
-      <form id="login-form" class="card login" hidden> <!-- 统一提交事件兼容回车且避免双重登录。 -->
+      <form id="login-form" class="card login container" hidden> <!-- 统一提交事件兼容回车且避免双重登录。 -->
         <h2>登录工作台</h2> <!-- 登录表单标题。 -->
         <label for="username">用户名</label><input id="username" autocomplete="username" required maxlength="128"> <!-- 采集用户名。 -->
         <label for="password">密码</label><input id="password" type="password" autocomplete="off" required> <!-- 密码不写入任何存储。 -->

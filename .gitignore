@@ -4,6 +4,10 @@ docs/计划
 # 记忆树是独立 Git 仓库（有自己的 .git），不纳入本仓库跟踪
 memory-vault/
 
+# AI 工具运行副产物（页面截图、HTML 分享包等），可由工具重新生成
+.screenshots/
+.trae-html-share-packages/
+
 # Java 网关的 Maven 构建产物，可重新生成，不入库
 gateway/target/
 # 本地业务数据库及其日志文件包含用户信息，禁止提交
