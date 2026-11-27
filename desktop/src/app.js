@@ -57,7 +57,7 @@ function resetSession(message = '') { // 清除全部敏感状态并使旧请求
   if (state.chat) state.chat.controller.abort(); state.chat = null; // 取消进行中的回答。
   clearTimeout(state.taskTimer); state.taskTimer = null; // 停止后台任务轮询。
   try { sessionStorage.removeItem(SESSION_KEY); } catch { /* 浏览器禁用存储时没有可清理的持久会话。 */ } // 退出不依赖存储是否可用。
-  $('password').value = ''; $('account-name').textContent = '尚未登录'; $('logout').hidden = true; $('login-form').hidden = false; $('workspace').hidden = true; // 恢复登录界面并清除密码。
+  $('password').value = ''; $('account-name').textContent = '尚未登录'; $('logout').hidden = true; $('workspace').hidden = true; // 恢复登录界面并清除密码；登录与首次配置的显隐统一交给 renderService。
   $('vault-tree').replaceChildren(); $('chat-history').replaceChildren(); $('diff').replaceChildren(); $('pending-list').replaceChildren(); clearDocument(); // 清理上一个用户的内容并使旧正文请求失效。
   $('review-title').textContent = '选择一条修改'; $('review-meta').textContent = ''; $('review-message').textContent = ''; // 清理审阅元信息。
   $('task-result').textContent = ''; $('task-status').textContent = '尚未开始任务'; $('task-progress').value = 0; $('task-elapsed').textContent = '耗时：—'; // 清理维护状态。
