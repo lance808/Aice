@@ -52,6 +52,7 @@ public class GitExecutor { // 不提供任意命令或任意仓库参数的公�
         } // 结束加锁失败处理
     } // 结束仓库互斥获取
     public void clean() throws IOException { // 任何用户未提交变更都阻止自动提交
+        ensureInternalExcludes(); // 保证内部目录被本仓库本地忽略，不修改用户工作树
         if (!command(List.of("status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"), false).isBlank()) { // 同时检查工作树、暂存区和未追踪文件
             throw new IOException("Git工作树必须干净"); // 不会把用户的dirty内容混入提交
         } // 结束工作树检查
@@ -61,6 +62,22 @@ public class GitExecutor { // 不提供任意命令或任意仓库参数的公�
             } // 结束忽略规则检查
         } // 结束所有派生目录检查
     } // 结束提交前仓库检查
+
+    private void ensureInternalExcludes() throws IOException { // 用 .git/info/exclude 补齐内部目录规则
+        Path info = paths.root().resolve(".git").resolve("info"); // 仓库本地忽略不会进入工作树
+        Path exclude = info.resolve("exclude"); // 标准本地排除文件
+        String existing = Files.isRegularFile(exclude) ? Files.readString(exclude, StandardCharsets.UTF_8) : ""; // 保留用户已有规则
+        StringBuilder append = new StringBuilder(); // 只追加缺失条目
+        for (String rule : List.of("pending/", "conflicts/", ".index/")) { // 三类内部目录均不能被提交
+            if (!existing.lines().anyMatch(line -> line.trim().equals(rule))) { // 精确检查完整规则行
+                append.append(System.lineSeparator()).append(rule); // 追加到文件末尾
+            } // 结束缺失判断
+        } // 结束规则遍历
+        if (!append.isEmpty()) { // 没有缺失时不改写文件
+            Files.createDirectories(info); // 标准仓库已存在 info，兼容极简初始化
+            Files.writeString(exclude, existing + append, StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE); // 幂等写入本地排除
+        } // 结束写入
+    } // 结束本地排除补齐
     public void onlyTargetChanged(Path target) throws IOException { // 写入之后再次排除外部用户新增的dirty内容
         String relative = relative(target); // 以字面路径确定本次唯一允许变化项
         String output = command(List.of("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"), false); // NUL格式避免中文引号与空格歧义

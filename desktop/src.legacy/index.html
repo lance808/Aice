@@ -1,0 +1,79 @@
+<!doctype html> <!-- 使用现代文档模式。 -->
+<html lang="zh-CN"> <!-- 声明简体中文界面。 -->
+<head> <!-- 页面元信息开始。 -->
+  <meta charset="UTF-8"> <!-- 按UTF8解码中文。 -->
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"> <!-- 适配桌面窗口缩放。 -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'none'; form-action 'none'"> <!-- 静态预览同样限制脚本与连接来源。 -->
+  <title>艾斯 · 工作台</title> <!-- 设置中文窗口标题。 -->
+  <link rel="stylesheet" href="./styles.css"> <!-- 仅加载随应用提供的样式。 -->
+  <script type="module" src="./app.js"></script> <!-- 仅运行本地模块脚本。 -->
+</head> <!-- 元信息结束。 -->
+<body> <!-- 界面内容开始。 -->
+  <header class="topbar"> <!-- 顶部品牌与会话状态区域。 -->
+    <div><strong>Aice</strong><span class="tagline">工作台</span></div> <!-- 展示应用名称与用途。 -->
+    <div class="account"><span id="account-name">尚未登录</span><button id="logout" type="button" hidden>退出登录</button></div> <!-- 提供会话状态与主动退出。 -->
+  </header> <!-- 顶栏结束。 -->
+  <nav aria-label="主导航"> <!-- 四个页面使用显示状态切换。 -->
+    <button type="button" data-page="landing" aria-current="page">首页</button> <!-- 默认显示首页，承载登录与本机服务端口配置。 -->
+    <button type="button" data-page="home">知识</button> <!-- 登录后进入知识工作台。 -->
+    <button type="button" data-page="pending">内容审阅</button> <!-- 切换待处理修改。 -->
+    <button type="button" data-page="ops">运行维护</button> <!-- 切换后台任务。 -->
+  </nav> <!-- 导航结束。 -->
+  <main> <!-- 工作内容区域开始。 -->
+    <p id="notice" class="notice" role="status" aria-live="polite" hidden></p> <!-- 集中显示成功提示与错误。 -->
+    <section id="page-landing" aria-labelledby="landing-title"> <!-- 首页承载本机服务、首次配置与登录，登录成功后进入知识页。 -->
+      <h1 id="landing-title">欢迎使用艾斯</h1> <!-- 首页中文标题。 -->
+      <p class="muted">先确认服务端口并登录，随后进入知识工作台。</p> <!-- 说明首页只负责连接、配置与身份。 -->
+      <div id="landing-session" class="card connection container" hidden><h2>已登录</h2><p class="muted">当前窗口的登录状态仍然有效，可以直接返回知识工作台。</p><button id="landing-workspace" type="button" class="primary">进入知识工作台</button></div> <!-- 登录后再次回到首页时的快捷入口。 -->
+      <section id="service-panel" class="card connection container" aria-labelledby="service-title"> <!-- 原生状态检查完成前只展示连接说明，避免首次配置闪现普通登录。 -->
+        <h2 id="service-title">本机服务</h2><p id="service-state" role="status" aria-live="polite">正在检查本机服务…</p><progress id="service-progress" max="1" aria-label="服务启动进度"></progress> <!-- 状态与真实不定进度由原生生命周期驱动。 -->
+        <div id="service-port-controls" class="port-controls"><label for="service-port">服务端口</label><input id="service-port" type="number" min="1" max="65535" step="1" value="1008" required disabled aria-describedby="service-port-hint"><button id="service-save-port" type="button" hidden disabled>保存端口</button></div> <!-- 仅允许数字端口且原生运行期间锁定编辑。 -->
+        <p class="service-origin">连接地址：<output id="service-address" for="service-port">http://127.0.0.1:1008</output></p><p id="service-port-hint" class="muted">默认端口 1008，8000 为内部服务保留。</p> <!-- 唯一地址由端口计算且始终只读可见。 -->
+        <div id="service-native-controls" class="toolbar" hidden><button id="service-start" type="button" disabled>启动服务</button><button id="service-stop" type="button" disabled>停止服务</button><button id="service-refresh" type="button">刷新状态</button></div> <!-- 原生服务动作只进入明确白名单命令。 -->
+        <p id="service-description" class="muted">正在检查桌面原生配置。</p> <!-- 浏览器模式只解释已有HTTP服务连接，不提供首次配置入口。 -->
+      </section> <!-- 连接与原生服务面板结束。 -->
+      <form id="setup-form" class="card login container" hidden> <!-- 首次原生打开且配置不存在时展示初始化表单。 -->
+        <h2>首次配置艾斯</h2><p class="muted">创建本机管理员并启动服务。密码至少 12 个字符，UTF-8 编码不超过 72 字节。</p> <!-- 提前说明密码实际校验规则。 -->
+        <label for="setup-username">管理员用户名</label><input id="setup-username" value="admin" autocomplete="username" required maxlength="128"> <!-- 默认管理员名称仍允许修改。 -->
+        <label for="setup-password">管理员密码</label><input id="setup-password" type="password" autocomplete="new-password" required minlength="12"> <!-- 密码仅在本次表单与命令参数中短暂存在。 -->
+        <label for="setup-confirm">确认密码</label><input id="setup-confirm" type="password" autocomplete="new-password" required minlength="12"> <!-- 单独确认密码以防首次配置误输入。 -->
+        <label for="setup-port">服务端口</label><input id="setup-port" type="number" min="1" max="65535" step="1" value="1008" required><p class="muted">8000 为内部服务保留；关闭窗口后服务仍会运行。</p> <!-- 首次端口也执行同一严格整数与内部端口校验。 -->
+        <button id="setup-submit" type="submit" class="primary">保存并启动</button> <!-- 初始化与健康检查启动按顺序完成且提交期间锁定。 -->
+      </form> <!-- 首次配置表单结束。 -->
+      <form id="login-form" class="card login container" hidden> <!-- 统一提交事件兼容回车且避免双重登录。 -->
+        <h2>登录工作台</h2> <!-- 登录表单标题。 -->
+        <label for="username">用户名</label><input id="username" autocomplete="username" required maxlength="128"> <!-- 采集用户名。 -->
+        <label for="password">密码</label><input id="password" type="password" autocomplete="off" required> <!-- 密码不写入任何存储。 -->
+        <button id="login-submit" type="submit" class="primary">登录</button> <!-- 唯一的登录提交入口。 -->
+        <p class="muted">登录状态仅在当前窗口会话保留，退出后立即清除。</p> <!-- 解释会话寿命。 -->
+      </form> <!-- 登录表单结束。 -->
+    </section> <!-- 首页结束。 -->
+    <section id="page-home" aria-labelledby="home-title" hidden> <!-- 知识页只保留登录后的知识目录与问答。 -->
+      <h1 id="home-title">我的知识</h1> <!-- 知识页中文标题。 -->
+      <div id="workspace" hidden> <!-- 登录成功后显示知识目录与问答。 -->
+        <form id="space-form" class="card toolbar"> <!-- 空间切换与目录刷新共用一次提交。 -->
+          <label for="space">知识空间</label><input id="space" list="space-options" value="personal" required maxlength="128"> <!-- 允许接口未提供列表时手动输入空间。 -->
+          <datalist id="space-options"><option value="personal">个人空间</option></datalist> <!-- 提供默认个人空间。 -->
+          <button type="submit">加载目录</button><span id="space-description" class="muted">个人空间</span> <!-- 更新当前空间的目录。 -->
+        </form> <!-- 空间选择结束。 -->
+        <div class="home-grid"> <!-- 并排展示知识目录和聊天。 -->
+          <article class="card"><h2>知识目录</h2><p id="tree-status" class="muted">选择空间后加载目录。</p><div id="vault-tree"></div><div class="document-reader" role="region" aria-labelledby="document-title"><h3 id="document-title">文档正文</h3><p id="document-meta" class="muted"></p><p id="document-status" class="muted" role="status" aria-live="polite">点击目录中的文件阅读正文。</p><pre id="document-content" tabindex="0" aria-label="文档正文"></pre></div></article> <!-- 安全递归渲染文件按钮并以纯文本展示真实Markdown正文。 -->
+          <article class="card chat"><h2>知识问答</h2><div id="chat-history" role="log" aria-live="polite"></div> <!-- 回答内容只以文本展示。 -->
+            <form id="chat-form"><label for="query">想了解什么？</label><textarea id="query" rows="3" maxlength="12000" required placeholder="向当前知识空间提问"></textarea><div class="toolbar"><button id="chat-submit" type="submit" class="primary">发送问题</button><button id="chat-stop" type="button" disabled>断开回答</button><button id="chat-reset" type="button">开始新对话</button></div></form> <!-- 提供发送、取消与重置。 -->
+          </article> <!-- 问答区域结束。 -->
+        </div> <!-- 首页网格结束。 -->
+      </div> <!-- 登录后工作区结束。 -->
+    </section> <!-- 知识页结束。 -->
+    <section id="page-pending" aria-labelledby="pending-title" hidden> <!-- 审阅页面默认隐藏。 -->
+      <div class="section-title"><h1 id="pending-title">内容审阅</h1><button id="pending-refresh" type="button">刷新待审阅</button></div> <!-- 审阅列表刷新入口。 -->
+      <p class="muted">逐行核对修改后，再批准或拒绝。橙色行提示需要人工检查的冲突。</p> <!-- 解释差异标识。 -->
+      <div class="review-grid"><aside class="card"><h2>待处理修改</h2><div id="pending-list"><p class="muted">请先登录。</p></div></aside> <!-- 渲染待处理条目按钮。 -->
+        <article class="card"><h2 id="review-title">选择一条修改</h2><p id="review-meta" class="muted"></p><p id="review-message" role="status"></p><div class="diff-head"><span>原内容 · 删除为红色</span><span>修改后 · 新增为绿色</span></div><div id="diff" class="diff" aria-label="逐行内容对照"></div><div class="toolbar review-actions"><button id="approve" type="button" class="primary" disabled>批准修改</button><button id="reject" type="button" disabled>拒绝修改</button></div></article> <!-- 并排展示旧新内容并提供审批。 -->
+      </div> <!-- 审阅布局结束。 -->
+    </section> <!-- 审阅页面结束。 -->
+    <section id="page-ops" aria-labelledby="ops-title" hidden> <!-- 运行维护页面默认隐藏。 -->
+      <h1 id="ops-title">运行维护</h1><article class="card ops-card"><h2>更新知识索引</h2><p class="muted">重新整理当前知识空间，让问答使用最新内容。</p><p>当前空间：<strong id="ops-space">personal</strong></p><button id="reindex" type="button" class="primary">开始重新整理</button><p id="task-status" role="status" aria-live="polite">尚未开始任务</p><progress id="task-progress" max="1" value="0" aria-label="整理进度"></progress><p id="task-elapsed" class="muted">耗时：—</p><pre id="task-result"></pre></article> <!-- 显示任务状态、耗时与结果。 -->
+    </section> <!-- 维护页面结束。 -->
+  </main> <!-- 工作内容区域结束。 -->
+</body> <!-- 页面主体结束。 -->
+</html> <!-- 页面结束。 -->

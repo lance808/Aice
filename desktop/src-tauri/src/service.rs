@@ -155,3 +155,57 @@ pub async fn set_local_port(port: u16, state: State<'_, ServiceManager>) -> Resu
     let payload = serde_json::to_vec(&serde_json::json!({ "port": port })).map_err(|_| "端口输入格式无效。".to_string())?; // 不包含其他可注入参数。
     dispatch(state.inner().clone(), "set-port", payload).await // 原子替换环境文件且不改密码散列。
 } // 端口变更命令结束。
+
+#[tauri::command] // 重启复用固定停止与启动顺序。
+pub async fn restart_local(state: State<'_, ServiceManager>) -> Result<ServiceStatus, String> { // 不接受脚本、PID 或任意参数。
+    let manager = state.inner().clone();
+    dispatch(manager.clone(), "stop", b"{}".to_vec()).await.map_err(|error| format!("停止服务失败：{error}"))?;
+    dispatch(manager, "start", b"{}".to_vec()).await.map_err(|error| format!("启动服务失败：{error}"))
+} // 结束重启命令。
+
+#[tauri::command] // 打开固定应用目录，不接受任意路径。
+pub async fn open_path(target: String, state: State<'_, ServiceManager>) -> Result<(), String> { // 目标只能是 logs、data、db、index。
+    let relative = match target.as_str() { // 白名单映射到便携根目录下的固定位置。
+        "logs" => Some("runtime/logs"),
+        "db" => Some("runtime/gateway"),
+        "index" => Some("runtime/index"),
+        "data" => Some(""),
+        _ => None,
+    };
+    let relative = relative.ok_or_else(|| "不支持打开的目录。".to_string())?;
+    let path = if relative.is_empty() { state.home.clone() } else { state.home.join(relative) };
+    if !path.exists() { return Err("目录不存在，请先启动服务。".to_string()); } // 不创建用户未预期的目录。
+    #[cfg(windows)] // Windows 使用资源管理器打开固定目录。
+    {
+        std::process::Command::new("explorer").arg(&path).spawn().map_err(|_| "无法打开目录。".to_string())?;
+        Ok(()) // 不等待资源管理器退出。
+    }
+    #[cfg(not(windows))] // 非 Windows 构建明确不支持。
+    {
+        let _ = path;
+        Err("当前平台不支持打开目录。".to_string())
+    }
+} // 结束打开目录命令。
+
+#[tauri::command] // 开机自启仅写当前用户注册表 Run 键。
+pub async fn set_autostart(enabled: bool) -> Result<bool, String> { // 不接受自定义命令或路径。
+    #[cfg(windows)] // 仅 Windows 实现。
+    {
+        let exe = std::env::current_exe().map_err(|_| "无法定位程序路径。".to_string())?;
+        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        let mut command = std::process::Command::new("reg");
+        if enabled {
+            command.args(["add", key, "/v", "Aice", "/t", "REG_SZ", "/d"]).arg(&exe).args(["/f"]);
+        } else {
+            command.args(["delete", key, "/v", "Aice", "/f"]);
+        }
+        command.creation_flags(0x08000000); // 后台命令不弹出控制台窗口。
+        let status = command.status().map_err(|_| "无法修改开机自启设置。".to_string())?;
+        if status.success() || !enabled { Ok(enabled) } else { Err("无法修改开机自启设置。".to_string()) }
+    }
+    #[cfg(not(windows))] // 非 Windows 构建明确不支持。
+    {
+        let _ = enabled;
+        Err("当前平台不支持开机自启。".to_string())
+    }
+} // 结束开机自启命令。

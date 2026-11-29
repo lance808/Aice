@@ -16,6 +16,7 @@ import java.net.http.HttpRequest; // 构造带内部认证的固定POST请求
 import java.net.http.HttpResponse; // 不预缓冲上游响应正文
 import java.nio.charset.StandardCharsets; // 保持SSE文本UTF8编码
 import java.time.Duration; // 指定连接和总请求超时
+import java.util.LinkedHashMap; // 保留模型配置中可空字段
 import java.util.List; // 保存上游最终引用映射供审计
 import java.util.Map; // 构建仅含授权后字段的内部请求体
 import java.util.Set; // 白名单限制允许透传的事件名称
@@ -56,16 +57,24 @@ public class ChatProxy { // 代理只转发受控事件并在合法完成时提�
         } // 配置边界检查结束
     } // 配置前置校验结束
 
-    public SseEmitter stream(long userId, Long keyId, String space, String query, int topK, String mode, String model, Map<String, String> persona, ConversationService.Prepared prepared, long started) { // 参数都由控制器完成授权与校验
+    public SseEmitter stream(long userId, Long keyId, String space, String query, int topK, String mode, String model, Map<String, Object> modelConfig, Map<String, String> persona, ConversationService.Prepared prepared, long started) { // 参数都由控制器完成授权与校验
         HttpRequest request; // 必须在创建流之前完成请求编码
         try { // 编码失败仍由统一JSON异常处理器响应
-            Map<String, Object> payload = Map.of("query", query, "space", space, "top_k", topK, "mode", mode, "model", model, "persona", persona, "history", prepared.history()); // 外部只能引用所属人设且不能注入任意history
+            Map<String, Object> payload = new LinkedHashMap<>(); // 保留可空上游密钥并明确所有内部字段
+            payload.put("query", query); // 外部问题只按受控字段发送
+            payload.put("space", space); // 空间已通过网关授权
+            payload.put("top_k", topK); // 有界检索条数
+            payload.put("mode", mode); // 固定检索模式
+            payload.put("model", model); // 数据库模型编号用于事件与历史
+            payload.put("modelConfig", modelConfig); // 真实上游配置由 Python 使用
+            payload.put("persona", persona); // 只传所属人设
+            payload.put("history", prepared.history()); // 不允许注入任意历史
             request = HttpRequest.newBuilder(base.resolve("/chat")).timeout(Duration.ofSeconds(timeoutSeconds)).header("Content-Type", "application/json").header("Accept", "text/event-stream").header("X-Internal-Token", token).POST(HttpRequest.BodyPublishers.ofByteArray(json.writeValueAsBytes(payload))).build(); // 固定唯一内部路径和内部认证头
         } catch (IOException | IllegalArgumentException error) { // 请求构造错误不能泄露正文与配置
             throw new HttpException(503, 50301, "内部聊天请求配置不合法"); // 控制器负责回收尚未交接的租约
         } // 内部请求构造结束
         SseEmitter emitter = new SseEmitter(TimeUnit.SECONDS.toMillis(timeoutSeconds) + 1000); // 独立总截止线程先于容器兜底超时触发
-        Exchange exchange = new Exchange(emitter, prepared, userId, keyId, space, query, started); // 请求身份在异步任务启动前复制为可信字段
+        Exchange exchange = new Exchange(emitter, prepared, userId, keyId, space, query, model, started); // 请求身份在异步任务启动前复制为可信字段
         FutureTask<Void> worker = new FutureTask<>(() -> { // 将实际连接和逐事件解析放进可中断任务
             exchange.run(request); // 完整请求独占准备时持有的会话许可
             return null; // 工作结果通过SSE发送而非阻塞Servlet线程
@@ -97,6 +106,7 @@ public class ChatProxy { // 代理只转发受控事件并在合法完成时提�
         private final Long keyId; // 固定可空的工具密钥编号
         private final String space; // 固定通过授权的空间
         private final String query; // 保存最终成功追加所需的当前问题
+        private final String model; // 保存本轮模型编号供历史展示
         private final long started; // 计算包含前置校验的完整业务耗时
         private final AtomicReference<InputStream> input = new AtomicReference<>(); // 任何生命周期线程都可关闭当前正文
         private final AtomicReference<FutureTask<Void>> future = new AtomicReference<>(); // 任何生命周期线程都可取消当前任务
@@ -107,13 +117,14 @@ public class ChatProxy { // 代理只转发受控事件并在合法完成时提�
         private int status = 200; // 流内error.code将替换此审计状态
         private List<?> citations = List.of(); // 保存完整引用映射并由recordChat计算条数
 
-        private Exchange(SseEmitter emitter, ConversationService.Prepared prepared, long userId, Long keyId, String space, String query, long started) { // 构建一次不可变身份快照
+        private Exchange(SseEmitter emitter, ConversationService.Prepared prepared, long userId, Long keyId, String space, String query, String model, long started) { // 构建一次不可变身份快照
             this.emitter = emitter; // 绑定下游异步输出
             this.prepared = prepared; // 接收控制器已取得的租约
             this.userId = userId; // 不再依赖异步线程中的请求属性
             this.keyId = keyId; // 使工具绑定在整个请求保持稳定
             this.space = space; // 防止后台重新读取不可信请求参数
             this.query = query; // 只在成功完成路径保存
+            this.model = model; // 与事件和审计保持一致
             this.started = started; // 审计沿用入口单调时钟
         } // 请求状态构造结束
 
@@ -211,7 +222,9 @@ public class ChatProxy { // 代理只转发受控事件并在合法完成时提�
                     if (node.get("answer").textValue().isBlank()) { // 空答案不能作为成功回合持久化
                         throw new IOException("empty successful answer"); // 返回明确拒答终态而不保存空历史
                     } // 成功答案检查结束
-                    conversations.append(userId, keyId, space, prepared, query, node.get("answer").textValue()); // 短事务CAS写入最后确认的完整答案
+                    String citationsJson = json.writeValueAsString(citations); // 完整引用映射随消息持久化
+                    long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started); // 记录本轮真实耗时
+                    conversations.append(userId, keyId, space, prepared, query, node.get("answer").textValue(), citationsJson, model, false, elapsed); // 短事务CAS写入最后确认的完整答案
                 } // 成功回合持久化结束
                 send(event, data); // 透传原始JSON使客户端以done.answer覆盖暂态token
                 terminal = true; // 标记显式合法完成防止重复终态

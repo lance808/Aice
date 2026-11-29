@@ -1,0 +1,78 @@
+:root { font-family: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif; color: #263849; background: #f4f6fa; font-synthesis: none; color-scheme: light; } /* 使用清晰中文字体和浅色工作台主题。 */
+* { box-sizing: border-box; } /* 避免边框影响布局尺寸。 */
+body { margin: 0; min-width: 360px; } /* 保持窗口缩小时仍可阅读。 */
+[hidden] { display: none !important; } /* 保证三页与登录状态始终按显示属性切换。 */
+.topbar { display: flex; align-items: center; justify-content: space-between; padding: 20px 32px; background: #172c43; color: white; gap: 16px; } /* 固定品牌区与账户操作的视觉层次。 */
+.topbar strong { font-size: 24px; letter-spacing: 3px; } /* 突出产品名称。 */
+.tagline { margin-left: 18px; color: #c4d3e2; } /* 为工作台副标题使用柔和色彩。 */
+.account, .toolbar, .section-title { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; } /* 复用横向排列与小窗口换行。 */
+nav { display: flex; gap: 8px; padding: 12px 32px; background: white; border-bottom: 1px solid #dce3ec; } /* 为三个页面提供稳定导航。 */
+nav button { border: 0; background: transparent; color: #536475; } /* 导航按钮保持轻量外观。 */
+nav button[aria-current="page"] { color: #1c54ac; background: #edf3ff; font-weight: 700; } /* 标记当前页面。 */
+main { max-width: 1520px; margin: 0 auto; padding: 24px 32px 40px; } /* 限制宽屏文本长度并保留留白。 */
+h1 { margin: 0 0 22px; font-size: 26px; } /* 页面标题采用稳定层级。 */
+h2 { margin: 0 0 18px; font-size: 18px; } /* 卡片标题低于页面标题。 */
+p { line-height: 1.7; } /* 提升中文提示的可读性。 */
+.card { padding: 24px; background: white; border: 1px solid #dce3ec; border-radius: 12px; min-width: 0; } /* 使用卡片组织相互独立的任务。 */
+.login { max-width: 480px; margin: 24px auto; display: grid; gap: 12px; } /* 将首次配置与登录表单集中展示且维持一致宽度。 */
+#page-landing { display: flex; flex-wrap: wrap; gap: 20px; align-items: flex-start; } /* 本机服务面板与唯一可见的表单并排展示，只剩一个时自动占满整行。 */
+#page-landing > h1, #page-landing > p.muted, #page-landing #landing-session { flex: 1 0 100%; max-width: none; margin: 0; } /* 标题、说明与登录后快捷入口独占整行。 */
+#page-landing .container { flex: 1 1 380px; max-width: none; margin: 0; } /* 并列卡片取消居中限宽，宽度由可用空间决定。 */
+.connection { max-width: 640px; margin: 24px auto; } /* 为连接来源与原生服务状态提供独立稳定区域。 */
+.connection h2 { margin-bottom: 8px; } /* 缩短服务标题与状态文字之间的距离。 */
+.port-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; } /* 数字端口与仅原生可见的保存按钮在窄窗口自然换行。 */
+.port-controls input { width: 128px; } /* 数字输入保持紧凑且足以容纳最大端口。 */
+.service-origin { overflow-wrap: anywhere; font-size: 14px; } /* 只读地址在小窗口中仍完整可见。 */
+#service-address { font-family: Consolas, monospace; color: #1c54ac; user-select: text; } /* 固定回环来源可复制但不能作为任意地址编辑。 */
+#service-state[data-phase="error"] { color: #9f2e21; } /* 原生错误状态明确可见且不影响是否已配置的判断。 */
+input:disabled { background: #eef2f7; color: #66778a; cursor: not-allowed; } /* 明确服务运行期间端口与提交期间配置字段被锁定。 */
+label { font-weight: 600; } /* 明确表单输入的含义。 */
+input, textarea, button { font: inherit; } /* 让控件沿用中文字体。 */
+input, textarea { border: 1px solid #b6c4d4; border-radius: 7px; padding: 10px 12px; color: inherit; background: #fff; min-width: 0; } /* 输入框使用清晰边界。 */
+textarea { width: 100%; resize: vertical; line-height: 1.6; margin: 10px 0; } /* 问题输入允许调整高度。 */
+button { border: 1px solid #c5d0dd; border-radius: 7px; padding: 10px 16px; cursor: pointer; background: #fff; color: #263849; } /* 按钮保持足够点击区域。 */
+button:hover:enabled { background: #edf3ff; } /* 为可交互按钮提供悬停反馈。 */
+button.primary { background: #2459ad; border-color: #2459ad; color: #fff; } /* 主要操作使用蓝色。 */
+button.primary:hover:enabled { background: #17458e; } /* 主要按钮悬停加深。 */
+button:disabled { opacity: .5; cursor: not-allowed; } /* 明确请求处理中的不可用状态。 */
+button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus-visible { outline: 3px solid #7aadee; outline-offset: 3px; } /* 保留键盘导航焦点。 */
+.muted { color: #66778a; font-size: 14px; } /* 辅助信息使用次级色彩。 */
+.notice { padding: 12px 16px; border-radius: 8px; background: #e7f1ff; border: 1px solid #b5cfee; overflow-wrap: anywhere; } /* 集中提示无需弹窗打断操作。 */
+.notice.error, #review-message.error { color: #9f2e21; background: #fff0ed; } /* 错误提示使用可识别颜色。 */
+.home-grid { display: grid; grid-template-columns: minmax(230px, 1fr) minmax(360px, 2fr); gap: 20px; margin-top: 20px; } /* 首页目录与聊天按一比二分配空间。 */
+#vault-tree ul { list-style: none; padding-left: 18px; } /* 目录树通过缩进表达层级。 */
+#vault-tree > ul { padding-left: 0; } /* 根目录无需额外左缩进。 */
+#vault-tree li { margin: 9px 0; overflow-wrap: anywhere; } /* 长目录名可自然折行。 */
+summary { cursor: pointer; padding: 4px 0; } /* 目录折叠标题提供明显点击目标。 */
+.file-name { display: block; width: 100%; padding: 6px 8px 6px 18px; text-align: left; overflow-wrap: anywhere; border-color: transparent; color: #1c54ac; } /* 文件作为可键盘选择的按钮读取正文。 */
+.file-name[aria-pressed="true"] { border-color: #2459ad; background: #edf3ff; } /* 明确当前正在阅读的文档。 */
+.document-reader { margin-top: 24px; padding-top: 18px; border-top: 1px solid #dce3ec; } /* 将目录和正文阅读区按用途分开。 */
+.document-reader h3 { margin: 0 0 10px; font-size: 16px; overflow-wrap: anywhere; } /* 文档标题可换行且低于知识目录标题。 */
+#document-meta { overflow-wrap: anywhere; } /* 长相对路径和空间标识不会撑宽页面。 */
+#document-content { max-height: 460px; overflow: auto; padding: 12px; background: #f5f7fa; border-radius: 7px; font-family: Consolas, "Microsoft YaHei", monospace; } /* 正文保留原始换行并在阅读区安全滚动。 */
+#chat-history { min-height: 180px; max-height: 550px; overflow: auto; padding-right: 8px; } /* 历史消息可滚动且保持输入区可见。 */
+.chat-message { border-bottom: 1px solid #e6ebf1; padding: 14px 0; } /* 通过细线分隔问答消息。 */
+.chat-message p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0; } /* 按纯文本保留回答换行。 */
+.chat-message.question { color: #1f5597; } /* 问题和回答使用不同文字色彩。 */
+.citations { padding-left: 22px; color: #66778a; font-size: 14px; overflow-wrap: anywhere; } /* 来源信息作为辅助列表展示且不创建远程链接。 */
+.section-title { justify-content: space-between; margin-bottom: 16px; } /* 标题与刷新按钮排列在两端。 */
+.section-title h1 { margin: 0; } /* 移除组合标题的多余下边距。 */
+.review-grid { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 20px; } /* 审阅列表和内容对照分别占据稳定区域。 */
+.pending-item { width: 100%; text-align: left; margin-bottom: 10px; overflow-wrap: anywhere; } /* 审阅条目适配长文件路径。 */
+.pending-item small { display: block; margin-top: 6px; color: #66778a; } /* 条目元信息放置在独立一行。 */
+.pending-item[aria-pressed="true"] { border-color: #2459ad; background: #edf3ff; } /* 高亮正在审阅的条目。 */
+.diff-head, .diff-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } /* 新旧文本严格逐行并排。 */
+.diff-head { background: #eef2f8; padding: 10px; font-size: 13px; } /* 提供左右列含义。 */
+.diff { border: 1px solid #dce3ec; max-height: 600px; overflow: auto; } /* 对照内容独立滚动。 */
+.diff-cell { display: flex; min-width: 0; padding: 6px; border-bottom: 1px solid #e9edf3; gap: 8px; } /* 每个文本单元包含行号与内容。 */
+.diff-cell + .diff-cell { border-left: 1px solid #dce3ec; } /* 分隔旧新两列。 */
+.diff-cell .line-number { color: #718195; min-width: 30px; text-align: right; user-select: none; font-size: 12px; } /* 保持行号与正文分离。 */
+.diff-cell code { white-space: pre-wrap; overflow-wrap: anywhere; font-family: Consolas, "Microsoft YaHei", monospace; font-size: 13px; } /* 文本保留空白且不解释HTML。 */
+.diff-cell.removed { background: #fff0ed; color: #8b2b24; } /* 删除内容以红色背景提示。 */
+.diff-cell.added { background: #ebf7ee; color: #216737; } /* 新增内容以绿色背景提示。 */
+.diff-row.conflict .diff-cell { background: #fff0cc; border-bottom-color: #e3bd63; color: #805000; } /* 冲突标记优先使用橙色高亮。 */
+.review-actions { margin-top: 20px; } /* 审批按钮与对照内容分开。 */
+.ops-card { max-width: 760px; } /* 任务信息无需占据整个宽屏。 */
+progress { width: 100%; height: 12px; accent-color: #2459ad; } /* 同一进度条表达进行中与完成。 */
+pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 14px; line-height: 1.7; } /* 任务结果以安全纯文本换行展示。 */
+@media (max-width: 850px) { .home-grid, .review-grid { grid-template-columns: 1fr; } main { padding: 20px 16px; } .topbar, nav { padding-left: 16px; padding-right: 16px; } .card { padding: 18px; } .tagline { display: none; } } /* 窄窗口将卡片改为单列且保留并排差异。 */

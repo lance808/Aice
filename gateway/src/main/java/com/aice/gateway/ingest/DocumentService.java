@@ -1,6 +1,7 @@
 package com.aice.gateway.ingest; // 声明文档元数据与暂存状态持久化组件
 import com.aice.gateway.common.HttpException; // 表达归属隐藏和状态冲突
 import java.util.List; // 返回当前用户的暂存列表
+import java.util.Map; // 返回审批统计与文档对象
 import org.springframework.jdbc.core.JdbcTemplate; // 使用参数化SQL读写既有业务库
 import org.springframework.jdbc.core.RowMapper; // 明确数据库记录转换契约
 import org.springframework.stereotype.Service; // 注册元数据服务
@@ -9,16 +10,16 @@ import org.springframework.transaction.support.TransactionTemplate; // 在Git外
 public class DocumentService { // 所有编号和归属读取都依赖数据库而非JSON
     private final JdbcTemplate jdbc; // 保存共享数据库访问器
     private final TransactionTemplate transactions; // 保证暂存和文档元数据变更原子
-    private final RowMapper<StagedIngest> mapper = (row, index) -> new StagedIngest(row.getString("id"), row.getLong("user_id"), row.getObject("key_id") == null ? null : row.getLong("key_id"), row.getString("client_id"), row.getString("space"), row.getString("target_path"), row.getString("base_hash"), row.getString("content_hash"), row.getLong("doc_id"), row.getString("status"), row.getString("commit_hash"), row.getString("error_message"), row.getString("created_at"), row.getString("updated_at")); // 所有元数据显式映射且保留可空字段
+    private final RowMapper<StagedIngest> mapper = (row, index) -> new StagedIngest(row.getString("id"), row.getLong("user_id"), row.getObject("key_id") == null ? null : row.getLong("key_id"), row.getString("client_id"), row.getString("space"), row.getString("target_path"), row.getString("base_hash"), row.getString("content_hash"), row.getLong("doc_id"), row.getString("status"), row.getString("commit_hash"), row.getString("error_message"), row.getString("reason"), row.getString("risk"), row.getString("operation"), row.getString("source_type"), row.getString("created_at"), row.getString("updated_at")); // 所有元数据显式映射且保留可空字段
     public DocumentService(JdbcTemplate jdbc, org.springframework.transaction.PlatformTransactionManager manager) { // 注入既有JDBC和事务管理器
         this.jdbc = jdbc; // 共享应用SQLite配置
         this.transactions = new TransactionTemplate(manager); // 只在本服务执行必要短事务
     } // 结束构造
-    public synchronized StagedIngest stage(String id, long user, Long key, String client, String space, String target, String base, String hash, java.util.function.Consumer<StagedIngest> persist) { // JVM内串行接收避免SQLite读写升级互相锁定
+    public synchronized StagedIngest stage(String id, long user, Long key, String client, String space, String target, String base, String hash, String reason, String risk, String operation, String sourceType, java.util.function.Consumer<StagedIngest> persist) { // JVM内串行接收避免SQLite读写升级互相锁定
         return transactions.execute(transaction -> { // 文件原子落盘失败时回滚全部元数据
             jdbc.update("INSERT INTO doc(user_id,space,target_path,content_hash,status) VALUES(?,?,?,?,?) ON CONFLICT(user_id,space,target_path) DO NOTHING", user, space, target, hash, "STAGED"); // 同一路径拥有稳定文档编号且不提前覆盖已提交摘要
             Long doc = jdbc.queryForObject("SELECT id FROM doc WHERE user_id=? AND space=? AND target_path=?", Long.class, user, space, target); // 以数据库唯一约束找到稳定编号
-            jdbc.update("INSERT INTO staged_ingest(id,user_id,key_id,client_id,space,target_path,base_hash,content_hash,doc_id,status) VALUES(?,?,?,?,?,?,?,?,?,?)", id, user, key, client, space, target, base, hash, doc, "STAGED"); // 只保存元数据不保存正文
+            jdbc.update("INSERT INTO staged_ingest(id,user_id,key_id,client_id,space,target_path,base_hash,content_hash,doc_id,status,reason,risk,operation,source_type) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", id, user, key, client, space, target, base, hash, doc, "STAGED", reason == null ? "" : reason, risk == null ? "LOW" : risk, operation == null ? "WRITE" : operation, sourceType == null ? "TOOL" : sourceType); // 只保存元数据不保存正文
             StagedIngest row = owned(id, user); // 读取数据库生成的时间戳
             persist.accept(row); // 在数据库提交之前先确保完整正文已落盘
             return row; // 返回数据库绑定记录
@@ -57,4 +58,19 @@ public class DocumentService { // 所有编号和归属读取都依赖数据库�
     public synchronized void note(String id, String message) { // 提交成功后索引故障仅保存可重试提示
         jdbc.update("UPDATE staged_ingest SET error_message=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND status='COMMITTED'", message, id); // 不改变Git已成功的COMMITTED状态
     } // 结束提交后提示更新
+    public void noteReason(String id, long user, String reason) { // 拒绝原因随任务保留供审计与日志
+        jdbc.update("UPDATE staged_ingest SET reason=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND user_id=? AND status='STAGED'", reason == null ? "" : reason, id, user);
+    } // 结束拒绝原因更新
+    public Map<String, Object> pendingStats(long user) { // 审批页顶部统计
+        Map<String, Object> row = jdbc.queryForMap("SELECT SUM(CASE WHEN status='STAGED' THEN 1 ELSE 0 END) AS pending, SUM(CASE WHEN status='COMMITTED' AND date(updated_at)=date('now') THEN 1 ELSE 0 END) AS today_approved, AVG(CASE WHEN status='COMMITTED' THEN (julianday(updated_at)-julianday(created_at))*86400000 END) AS avg_handle FROM staged_ingest WHERE user_id=?", user);
+        Map<String, Object> result = new java.util.LinkedHashMap<>();
+        result.put("pending", number(row.get("pending")));
+        result.put("todayApproved", number(row.get("today_approved")));
+        result.put("avgHandleMs", Math.round(row.get("avg_handle") instanceof Number n ? n.doubleValue() : 0));
+        result.put("blocked", 0);
+        return result;
+    } // 结束审批统计
+    private static long number(Object value) { // 数据库聚合可能返回空值
+        return value instanceof Number number ? number.longValue() : 0L;
+    } // 结束数值兼容
 } // 结束数据库元数据服务

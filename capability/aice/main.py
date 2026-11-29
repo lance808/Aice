@@ -10,7 +10,7 @@ from .incremental import INDEX_LOCK, sync_changed  # 重建、同步与增量共
 from .internal_auth import require_internal  # 所有能力调用必须通过服务间认证
 from .parser import load_doc, split_by_heading  # 复用 frontmatter 和标题解析器
 from .reindex import rebuild  # 调用原子全量重建逻辑
-from .schemas import ParseRequest, QueryRequest, ReindexRequest, RetrieveRequest, ChatRequest, IncrementalRequest  # 严格校验服务输入
+from .schemas import ParseRequest, QueryRequest, ReindexRequest, RetrieveRequest, ChatRequest, IncrementalRequest, DocumentsRequest, StatsRequest  # 严格校验服务输入
 app = FastAPI(title="Aice internal capability", docs_url=None, redoc_url=None)  # 内部能力服务默认不开放交互文档
 @app.exception_handler(PermissionError)  # 白名单拒绝统一为权限错误
 async def forbidden(request, error):  # 不将本地目录暴露给调用方
@@ -92,3 +92,30 @@ def incremental(body: IncrementalRequest):  # 在工作线程完成扫描与数�
         return sync_changed(settings, body.space, body.vector, get_retriever(settings) if body.vector else None)  # 复用模型和文档指纹实现真正增量
     except (ImportError, RuntimeError, OSError):  # 不输出内部路径和凭证
         raise HTTPException(status_code=503, detail="增量索引不可用，请检查文档与模型配置") from None  # 不把失败伪造成完成
+@app.post("/documents", dependencies=[Depends(require_internal)])  # 网关文档列表读取真实索引清单
+def documents(body: DocumentsRequest):  # 只允许已授权空间
+    settings = Settings()  # 读取当前白名单
+    settings.space_path(body.space)  # 未授权空间不读取索引
+    index = FTSIndex(settings.index)  # 复用只读索引
+    counts = {}  # 统计每个文档的真实切片数
+    chunks = index.chunks(body.space)  # 读取当前空间全部公共切片
+    for chunk in chunks:  # 只累计内部计数，不返回正文
+        doc_id = str(chunk.get("doc_id", ""))
+        if doc_id:
+            counts[doc_id] = counts.get(doc_id, 0) + 1
+    docs = index.all_docs(body.space)  # 文档到摘要的清单包含空文档
+    return {"space": body.space, "documents": [{"doc_id": doc_id, "hash": doc_hash, "chunk_count": counts.get(doc_id, 0)} for doc_id, doc_hash in sorted(docs.items())], "total_chunks": len(chunks)}  # 不泄露正文与磁盘位置
+@app.post("/stats", dependencies=[Depends(require_internal)])  # 网关概览读取索引统计
+def stats(body: StatsRequest):  # 省略空间时统计全部白名单
+    settings = Settings()  # 读取当前部署空间
+    selected = settings.spaces if body.space is None else {body.space: settings.spaces.get(body.space)}  # 只处理明确空间
+    result, total_docs, total_chunks = [], 0, 0  # 逐空间聚合
+    index = FTSIndex(settings.index)  # 复用只读索引
+    for name in selected:  # 每个空间都必须通过路径授权
+        settings.space_path(name)  # 拒绝未知空间与链接越界
+        docs = index.all_docs(name)  # 文档清单
+        count = len(index.chunks(name))  # 真实切片数
+        result.append({"space": name, "documents": len(docs), "chunks": count})  # 只返回统计
+        total_docs += len(docs)  # 汇总文档数
+        total_chunks += count  # 汇总切片数
+    return {"spaces": result, "documents": total_docs, "chunks": total_chunks}  # 供概览与文档页共用

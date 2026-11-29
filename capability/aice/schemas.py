@@ -23,7 +23,8 @@ class HistoryMessage(BaseModel):  # 服务间只接受真实用户和助手历�
     role: Literal["user", "assistant"]  # 禁止外部历史伪造系统指令
     content: str = Field(max_length=20000)  # 限制单条历史消息预算
 class ChatRequest(RetrieveRequest):  # 流式问答复用检索参数
-    model: str = Field(default="aice-chat", min_length=1, max_length=200)  # 外部模型别名由网关目录校验
+    model: str = Field(default="aice-chat", min_length=1, max_length=200)  # 数据库模型编号，由网关查询配置
+    modelConfig: dict = Field(default_factory=dict)  # 网关数据库中的真实上游配置
     persona: dict = Field(default_factory=dict)  # 网关只发送所属人设配置
     history: list[HistoryMessage] = Field(default_factory=list, max_length=100)  # 历史只从服务器会话读取
 class IncrementalRequest(BaseModel):  # 提交后增量任务支持仅关键词或同时同步向量
@@ -33,3 +34,9 @@ class IncrementalRequest(BaseModel):  # 提交后增量任务支持仅关键词�
 class ReindexRequest(BaseModel):  # 显式触发全量重建
     model_config = ConfigDict(extra="forbid")  # 首期请求体仅允许可选空间
     space: str | None = None  # 省略时重建所有配置空间
+class DocumentsRequest(BaseModel):  # 网关读取文档清单
+    model_config = ConfigDict(extra="forbid")  # 只允许空间字段
+    space: str = Field(default="personal", min_length=1, max_length=100)  # 已授权逻辑空间
+class StatsRequest(BaseModel):  # 网关读取索引统计
+    model_config = ConfigDict(extra="forbid")  # 只允许可选空间
+    space: str | None = None  # 省略时统计全部白名单

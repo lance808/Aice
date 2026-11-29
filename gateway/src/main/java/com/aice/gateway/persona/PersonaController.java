@@ -60,4 +60,9 @@ public class PersonaController { // 控制器只负责认证身份传递和请�
     public ApiResponse<List<PersonaActionResponse>> actions(HttpServletRequest request, @PathVariable("id") long id) { // 绑定需要查看审计的人设标识
         return ApiResponse.ok(service.actions(UserContext.currentId(request), id)); // 软删除后仍通过所有权验证并返回审计链
     } // 审计接口结束
+
+    @PostMapping("/{id}/default") // 设置默认人设
+    public ApiResponse<PersonaResponse> setDefault(HttpServletRequest request, @PathVariable("id") long id) { // 同一用户只保留一个默认
+        return ApiResponse.ok(service.setDefault(UserContext.currentId(request), id)); // 不存在或已删除统一 404
+    } // 默认人设接口结束
 } // 人设接口控制器结束

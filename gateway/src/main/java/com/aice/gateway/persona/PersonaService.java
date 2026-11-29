@@ -49,8 +49,18 @@ public class PersonaService { // 人设服务：集中维护所有权、乐观�
         } // 数据库乐观锁检查结束
         mapper.insertHistory(userId, before); // 成功更新后写入先前读取的旧快照，失败会回滚更新
         mapper.insertAction(userId, id, "UPDATE", before.version(), before.version() + 1); // 审计记录精确的版本流转
+        if (Boolean.TRUE.equals(request.isDefault())) { // 更新为默认人设时清除同用户其他默认
+            mapper.setDefault(userId, id);
+        }
         return requireActive(userId, id); // 返回递增版本和数据库生成的新更新时间
     } // 更新业务结束
+
+    @Transactional // 默认人设切换与审计同一事务
+    public PersonaResponse setDefault(long userId, long id) { // 设置当前用户的默认人设
+        requireActive(userId, id); // 不存在或已删除统一 404
+        mapper.setDefault(userId, id); // 同一用户只保留一个默认
+        return requireActive(userId, id); // 返回最新状态
+    } // 默认人设业务结束
 
     @Transactional // 删除状态、版本递增、旧快照和删除审计共享事务
     public void delete(long userId, long id) { // 软删除指定人设并保留归属信息
