@@ -14,6 +14,12 @@ CREATE TABLE IF NOT EXISTS persona ( -- Day 10：带归属和版本号的人设
     refusal_policy TEXT NOT NULL CHECK (refusal_policy IN ('STRICT','EXPLAIN')), -- 拒答策略受枚举约束
     version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1), -- 从一开始，每次变更递增
     deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0,1)), -- 软删除保留历史和审计关联
+    description TEXT NOT NULL DEFAULT '', -- 新增：人设简介，展示在卡片上
+    prompt TEXT NOT NULL DEFAULT '', -- 新增：系统提示词，只允许约束表达不覆盖事实规则
+    model_id TEXT NOT NULL DEFAULT '', -- 新增：绑定的问答模型编号，空表示使用默认模型
+    temperature REAL NOT NULL DEFAULT 0.3, -- 新增：人设温度，范围由服务校验
+    avatar TEXT NOT NULL DEFAULT '', -- 新增：头像标记，仅展示
+    is_default INTEGER NOT NULL DEFAULT 0, -- 新增：默认人设标记，同一用户最多一个
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), -- 创建时间保持不变
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')) -- 服务写操作同步更新时间
 ); -- 结束人设表
@@ -25,6 +31,12 @@ CREATE TABLE IF NOT EXISTS api_key ( -- Day 7：预留第 3 周 API Key 元数�
     scope TEXT NOT NULL CHECK (scope IN ('read','write')), -- 最小权限档位
     space TEXT NOT NULL, -- 限定的知识空间
     revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0,1)), -- 吊销标记
+    name TEXT NOT NULL DEFAULT '', -- 新增：工具或用途名称
+    tool_id TEXT, -- 新增：绑定工具编号，普通 API Key 为空
+    capabilities_json TEXT NOT NULL DEFAULT '[]', -- 新增：允许的能力集合
+    rate_limit_per_min INTEGER NOT NULL DEFAULT 120, -- 新增：每分钟限流
+    last_used_at TEXT, -- 新增：最近使用时间
+    call_count INTEGER NOT NULL DEFAULT 0, -- 新增：累计调用次数
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), -- 创建时间
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')) -- 生命周期变更时间
 ); -- 结束 Key 表
@@ -113,6 +125,10 @@ CREATE TABLE IF NOT EXISTS conversation ( -- 第 6 周：绑定用户、空间�
     key_id INTEGER REFERENCES api_key(id), -- JWT 会话为空，外部会话绑定具体工具 Key
     summary TEXT NOT NULL DEFAULT '', -- 超窗历史的有界确定性摘录
     version INTEGER NOT NULL DEFAULT 0, -- 追加回合时进行 CAS 防并发覆盖
+    title TEXT NOT NULL DEFAULT '', -- 新增：会话标题
+    preview TEXT NOT NULL DEFAULT '', -- 新增：最近一条消息预览
+    last_message_at TEXT, -- 新增：最后消息时间
+    message_count INTEGER NOT NULL DEFAULT 0, -- 新增：消息条数
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), -- 创建时间
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')) -- 最新成功回合时间
 ); -- 结束会话表
@@ -121,6 +137,10 @@ CREATE TABLE IF NOT EXISTS conversation_message ( -- 成功完整回合的原始
     conversation_id TEXT NOT NULL REFERENCES conversation(id), -- 归属会话
     role TEXT NOT NULL CHECK (role IN ('user','assistant')), -- 不允许客户端提升为系统消息
     content TEXT NOT NULL, -- 最终通过引用校验的正文
+    citations_json TEXT NOT NULL DEFAULT '[]', -- 新增：本条回答实际引用
+    duration_ms INTEGER NOT NULL DEFAULT 0, -- 新增：本条回答耗时
+    model TEXT NOT NULL DEFAULT '', -- 新增：本条回答使用的模型
+    refused INTEGER NOT NULL DEFAULT 0, -- 新增：是否拒答
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), -- 消息创建时间
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')) -- 消息记录更新时间
 ); -- 结束会话消息表
@@ -137,6 +157,10 @@ CREATE TABLE IF NOT EXISTS staged_ingest ( -- 第 7 周：人工审批暂存元�
     status TEXT NOT NULL CHECK(status IN ('STAGED','COMMITTED','REJECTED','CONFLICT','ERROR')), -- 只允许明确状态
     commit_hash TEXT, -- 实际生效的 Git 提交编号
     error_message TEXT, -- 脱敏失败分类或索引重试提示
+    reason TEXT NOT NULL DEFAULT '', -- 新增：变更目的，供人工审阅
+    risk TEXT NOT NULL DEFAULT 'LOW', -- 新增：风险等级 LOW/MEDIUM/HIGH
+    operation TEXT NOT NULL DEFAULT 'WRITE', -- 新增：操作类型 WRITE/DELETE/CONFIG
+    source_type TEXT NOT NULL DEFAULT 'TOOL', -- 新增：来源类型 TOOL/HUMAN/SYSTEM
     created_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')), -- UTC 暂存创建时间
     updated_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')) -- UTC 状态迁移时间
 ); -- 结束待审批记录表
@@ -160,3 +184,109 @@ CREATE INDEX IF NOT EXISTS idx_ingest_time ON ingest_log(user_id, created_at, id
 CREATE INDEX IF NOT EXISTS idx_persona_owner ON persona(user_id, deleted, id); -- 加速用户人设列表
 CREATE INDEX IF NOT EXISTS idx_history_owner ON persona_history(user_id, persona_id, version); -- 加速用户历史查询
 CREATE INDEX IF NOT EXISTS idx_action_owner ON action_log(user_id, persona_id, to_version); -- 加速用户审计查询
+CREATE TABLE IF NOT EXISTS model_config ( -- 迁移：可管理的模型配置，真正驱动问答上游
+    id TEXT PRIMARY KEY, -- 模型编号，允许字母数字与短横线
+    user_id INTEGER NOT NULL REFERENCES user(id), -- 配置归属用户
+    name TEXT NOT NULL, -- 展示名称
+    provider TEXT NOT NULL DEFAULT '', -- 供应商说明
+    base_url TEXT NOT NULL DEFAULT '', -- OpenAI 兼容基地址
+    api_key TEXT NOT NULL DEFAULT '', -- 本机保存的上游密钥，接口只返回掩码
+    model_name TEXT NOT NULL DEFAULT '', -- 上游真实模型名
+    context_window INTEGER NOT NULL DEFAULT 8192, -- 上下文预算
+    temperature REAL NOT NULL DEFAULT 0.3, -- 生成温度
+    max_tokens INTEGER NOT NULL DEFAULT 2048, -- 最大输出
+    timeout_seconds INTEGER NOT NULL DEFAULT 60, -- 请求超时
+    purpose TEXT NOT NULL DEFAULT 'chat', -- chat/embedding/rerank
+    enabled INTEGER NOT NULL DEFAULT 1, -- 是否启用
+    is_default INTEGER NOT NULL DEFAULT 0, -- 是否默认问答模型
+    status TEXT NOT NULL DEFAULT 'unknown', -- ok/error/unknown
+    last_tested_at TEXT, -- 最近测试时间
+    last_latency_ms INTEGER, -- 最近测试延迟
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+); -- 结束模型配置表
+CREATE TABLE IF NOT EXISTS document_meta ( -- 迁移：文档列表缓存，正文仍在 Markdown
+    id TEXT PRIMARY KEY, -- 稳定文档编号：space 与 path 的摘要
+    user_id INTEGER NOT NULL REFERENCES user(id),
+    space TEXT NOT NULL,
+    path TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'UNKNOWN', -- PENDING/INDEXED/FAILED/UNKNOWN
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    chunk_count INTEGER NOT NULL DEFAULT 0,
+    content_hash TEXT NOT NULL DEFAULT '',
+    commit_hash TEXT NOT NULL DEFAULT '',
+    indexed_at TEXT,
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    UNIQUE(user_id, space, path)
+); -- 结束文档元数据表
+CREATE TABLE IF NOT EXISTS document_favorite ( -- 迁移：文档收藏
+    user_id INTEGER NOT NULL REFERENCES user(id),
+    document_id TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    PRIMARY KEY(user_id, document_id)
+); -- 结束收藏表
+CREATE TABLE IF NOT EXISTS change_log ( -- 迁移：统一变更日志
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER REFERENCES user(id),
+    actor_type TEXT NOT NULL DEFAULT 'SYSTEM', -- HUMAN/AI/SYSTEM
+    actor TEXT NOT NULL DEFAULT '', -- 展示名
+    action TEXT NOT NULL,
+    target TEXT NOT NULL DEFAULT '',
+    result TEXT NOT NULL DEFAULT 'SUCCESS', -- SUCCESS/FAIL/PENDING
+    commit_hash TEXT,
+    type TEXT NOT NULL DEFAULT 'CONFIG', -- WRITE/APPROVE/INDEX/CONFIG/TOOL/SECURITY
+    detail TEXT NOT NULL DEFAULT '',
+    diff_json TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+); -- 结束变更日志表
+CREATE TABLE IF NOT EXISTS app_setting ( -- 迁移：应用设置键值
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+); -- 结束设置表
+CREATE TABLE IF NOT EXISTS tool ( -- 迁移：外部工具注册
+    id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES user(id),
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'MCP', -- MCP/HTTP
+    endpoint TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'connected', -- connected/paused/disconnected
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+); -- 结束工具表
+CREATE TABLE IF NOT EXISTS tool_capability ( -- 迁移：工具能力授权
+    tool_id TEXT NOT NULL REFERENCES tool(id),
+    capability TEXT NOT NULL, -- read/write/delete/sql/script/network
+    enabled INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    PRIMARY KEY(tool_id, capability)
+); -- 结束工具能力表
+CREATE TABLE IF NOT EXISTS tool_call ( -- 迁移：工具调用记录
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES user(id),
+    tool_id TEXT NOT NULL,
+    capability TEXT NOT NULL DEFAULT '',
+    target TEXT NOT NULL DEFAULT '',
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    result TEXT NOT NULL DEFAULT 'SUCCESS',
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+); -- 结束工具调用表
+CREATE TABLE IF NOT EXISTS attachment ( -- 迁移：会话附件
+    id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES user(id),
+    conversation_id TEXT,
+    filename TEXT NOT NULL,
+    mime TEXT NOT NULL DEFAULT 'text/markdown',
+    size INTEGER NOT NULL DEFAULT 0,
+    content TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+); -- 结束附件表
+CREATE INDEX IF NOT EXISTS idx_model_owner ON model_config(user_id, is_default);
+CREATE INDEX IF NOT EXISTS idx_document_owner ON document_meta(user_id, space, path);
+CREATE INDEX IF NOT EXISTS idx_change_owner ON change_log(user_id, created_at, id);
+CREATE INDEX IF NOT EXISTS idx_tool_owner ON tool(user_id, status);
+CREATE INDEX IF NOT EXISTS idx_tool_call_owner ON tool_call(user_id, created_at, id);

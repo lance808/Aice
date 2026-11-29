@@ -23,4 +23,7 @@ public class UserMapper { // 封装认证使用的最小用户数据库操作
     public void insert(String username, String passwordHash) { // 仅接收已经计算好的 BCrypt 哈希
         jdbc.update("INSERT INTO user(username, password_hash) VALUES (?, ?)", username, passwordHash); // 数据库负责分配编号和初始时间戳
     } // 结束创建用户
+    public void updatePassword(long id, String passwordHash) { // 只更新当前用户的密码散列
+        jdbc.update("UPDATE user SET password_hash=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?", passwordHash, id); // 不改变用户名与创建时间
+    } // 结束修改密码
 } // 结束用户映射器

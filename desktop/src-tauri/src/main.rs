@@ -44,7 +44,7 @@ fn main() { // 先完成便携环境，之后才启动Tauri和WebView2。
     let code_root = executable.parent().into_iter().flat_map(|directory| directory.ancestors()).find(|directory| directory.join("start.ps1").is_file() && directory.join("scripts/desktop_setup.py").is_file()).unwrap_or(&paths.home).to_path_buf(); // 开发构建和根目录发布都定位完整后端资源。
     let result = tauri::Builder::default() // 只开放本应用明确声明的有限管理命令。
         .manage(service::ServiceManager::new(paths.home.clone(), code_root)) // 原生状态固定数据根和代码根，网页无权选择其他位置。
-        .invoke_handler(tauri::generate_handler![service::local_status, service::initialize_local, service::start_local, service::stop_local, service::set_local_port]) // 不授予任意shell或文件访问能力。
+        .invoke_handler(tauri::generate_handler![service::local_status, service::initialize_local, service::start_local, service::stop_local, service::set_local_port, service::restart_local, service::open_path, service::set_autostart]) // 不授予任意shell或文件访问能力。
         .setup(move |app| { // 继续使用原导航与窗口安全规则并在错误传播前记录。
             if let Err(error) = create_main_window(app, &setup_paths.desktop) { record_startup_error(Some(&setup_paths), error.as_ref()); return Err(error); } // 不依赖框架panic之后才尝试写日志。
             Ok(()) // 窗口正常就绪后继续事件循环。

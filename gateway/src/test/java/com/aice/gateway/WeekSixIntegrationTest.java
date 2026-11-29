@@ -126,7 +126,7 @@ class WeekSixIntegrationTest { // 证明网关流代理与会话行为而不声�
         assertThat(captured.token()).isEqualTo(INTERNAL_TOKEN).isNotEqualTo(token); // 只向Python发送服务间认证头
         assertThat(captured.path()).isEqualTo("/chat"); // 内部路径固定不能来自外部任意URL
         assertThat(captured.method()).isEqualTo("POST"); // 内部聊天使用约定提交方法
-        assertThat(captured.body()).isEqualTo(json.valueToTree(Map.of("query", "正常问题", "space", "personal", "top_k", 5, "mode", "rrf", "model", model, "persona", Map.of("name", "默认人设", "tone", "温和", "citationPolicy", "REQUIRED", "refusalPolicy", "STRICT"), "history", List.of()))); // 精确核对默认策略及蛇形字段
+        assertThat(captured.body()).isEqualTo(json.valueToTree(Map.of("query", "正常问题", "space", "personal", "top_k", 5, "mode", "rrf", "model", model, "modelConfig", Map.of("model", model, "baseUrl", "", "apiKey", "", "maxTokens", 2048, "timeoutSeconds", 60, "temperature", 0.3), "persona", Map.of("name", "默认人设", "tone", "温和", "citationPolicy", "REQUIRED", "refusalPolicy", "STRICT"), "history", List.of()))); // 精确核对默认策略及蛇形字段
         assertThat(messageContents(result.id())).containsExactly("正常问题", "最终完整回答[1]"); // 只保存最终确认答案而不是暂态token
         assertAudit(200, 1, null); // 完整引用JSON与命中条数恰好记录一次
     } // 成功代理与落库用例结束

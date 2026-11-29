@@ -25,7 +25,7 @@ import org.springframework.stereotype.Component; // 注册可供检索和后续�
 @Component // 只暴露经过固定路径检查的内部调用入口
 public class CapabilityClient { // 不承担检索算法、模型运行或外部用户鉴权
     private static final int MAX_RESPONSE_BYTES = 2 * 1024 * 1024; // 单次上游响应最多接受二MiB
-    private static final Set<String> PATHS = Set.of("/retrieve", "/reindex", "/sync", "/parse", "/incremental"); // 禁止调用方传入任意URL或非内部端点
+    private static final Set<String> PATHS = Set.of("/retrieve", "/reindex", "/sync", "/parse", "/incremental", "/documents", "/stats"); // 禁止调用方传入任意URL或非内部端点
     private static final TypeReference<Map<String, Object>> OBJECT = new TypeReference<>() {}; // JSON根节点必须为对象并保留原始公共字段
     private final ObjectMapper json; // 保存应用共用的JSON配置
     private final HttpClient http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(Duration.ofSeconds(2)).followRedirects(HttpClient.Redirect.NEVER).build(); // Uvicorn 使用 HTTP/1.1，禁用 h2c 升级以免首个请求丢失正文

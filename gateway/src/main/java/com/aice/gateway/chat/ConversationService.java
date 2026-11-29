@@ -65,7 +65,11 @@ public class ConversationService { // 通过内存租约与数据库版本比较
         this.messageLimit = Math.max(1, Math.min(rounds, 20)) * 2; // 保护异常配置且不超过Python历史条数限制
     } // 会话服务初始化结束
 
-    public Prepared prepare(long userId, Long keyId, String space, String optionalId) { // 在SSE开始前验证所有权并取得完整请求租约
+    public Prepared prepare(long userId, Long keyId, String space, String optionalId) { // 兼容旧调用：不携带标题
+        return prepare(userId, keyId, space, optionalId, null);
+    }
+
+    public Prepared prepare(long userId, Long keyId, String space, String optionalId, String firstQuery) { // 在SSE开始前验证所有权并取得完整请求租约
         if (space == null || space.isBlank() || optionalId != null && (optionalId.isBlank() || optionalId.length() > 100)) { // 直接调用服务时仍拒绝非法空间和会话编号
             throw new HttpException(400, 40001, "会话参数不合法"); // 参数失败保持统一JSON异常语义
         } // 输入边界检查结束
@@ -82,7 +86,8 @@ public class ConversationService { // 通过内存租约与数据库版本比较
                 throw new HttpException(409, 40902, "会话正在处理中，请稍后重试"); // 竞争失败发生在流开始之前
             } // 租约获取检查结束
             if (optionalId == null) { // 新会话首先以可信身份建立空记录
-                jdbc.update("INSERT INTO conversation(id,user_id,space,key_id) VALUES(?,?,?,?)", id, userId, space, keyId); // 不接受客户端指定其他用户或密钥
+                String title = title(firstQuery); // 用首个问题生成可读标题
+                jdbc.update("INSERT INTO conversation(id,user_id,space,key_id,title,preview,message_count,last_message_at) VALUES(?,?,?,?,?,?,?,?)", id, userId, space, keyId, title, "", 0, java.time.Instant.now().toString()); // 不接受客户端指定其他用户或密钥
             } // 新会话创建结束
             State state = owned(userId, keyId, space, id); // 用户、空间及可空密钥必须全部匹配
             List<Message> history = new ArrayList<>(); // 按确定性记忆提示与真实历史顺序组装
@@ -109,18 +114,24 @@ public class ConversationService { // 通过内存租约与数据库版本比较
         } // 准备错误处理结束
     } // 会话准备入口结束
 
-    public void append(long userId, Long keyId, String space, Prepared prepared, String query, String answer) { // 只由合法成功done路径提交完整一轮
+    public void append(long userId, Long keyId, String space, Prepared prepared, String query, String answer) { // 兼容旧调用：无引用与模型信息
+        append(userId, keyId, space, prepared, query, answer, "[]", "", false, 0);
+    }
+
+    public void append(long userId, Long keyId, String space, Prepared prepared, String query, String answer, String citationsJson, String model, boolean refused, long durationMs) { // 只由合法成功done路径提交完整一轮
         synchronized (prepared) { // 阻止同一租约被错误地并发重复追加
             if (prepared.closed.get() || prepared.appended || prepared.state.userId() != userId || !Objects.equals(prepared.state.keyId(), keyId) || !prepared.state.space().equals(space)) { // 租约身份和生命周期必须保持一致
                 throw new HttpException(409, 40902, "会话租约无效"); // 内部错误调用不能突破归属或重复写入
             } // 租约校验结束
+            String now = java.time.Instant.now().toString(); // 统一时间戳供会话与消息使用
+            String preview = clip(answer == null ? "" : answer, 120); // 预览只保留有界正文
             transactions.executeWithoutResult(status -> { // 网络已完成后才开启数据库短事务
-                int changed = jdbc.update("UPDATE conversation SET version=version+1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND user_id=? AND space=? AND key_id IS ? AND version=?", prepared.id(), userId, space, keyId, prepared.state.version()); // 跨进程竞争也必须通过CAS验证
+                int changed = jdbc.update("UPDATE conversation SET version=version+1,preview=?,message_count=message_count+2,last_message_at=?,updated_at=? WHERE id=? AND user_id=? AND space=? AND key_id IS ? AND version=?", preview, now, now, prepared.id(), userId, space, keyId, prepared.state.version()); // 跨进程竞争也必须通过CAS验证
                 if (changed != 1) { // 数据库版本改变时整个回合拒绝而非覆盖已有消息
                     throw new HttpException(409, 40902, "会话版本冲突，请重试"); // 事务回滚确保不产生半轮记录
                 } // 版本比较结束
-                jdbc.update("INSERT INTO conversation_message(conversation_id,role,content) VALUES(?,?,?)", prepared.id(), "user", query); // 用户问题与答案在同一事务追加
-                jdbc.update("INSERT INTO conversation_message(conversation_id,role,content) VALUES(?,?,?)", prepared.id(), "assistant", answer); // 只保存最终done.answer而不保存暂态token
+                jdbc.update("INSERT INTO conversation_message(conversation_id,role,content,citations_json,duration_ms,model,refused) VALUES(?,?,?,?,?,?,?)", prepared.id(), "user", query, "[]", 0, model == null ? "" : model, 0); // 用户消息与答案在同一事务追加
+                jdbc.update("INSERT INTO conversation_message(conversation_id,role,content,citations_json,duration_ms,model,refused) VALUES(?,?,?,?,?,?,?)", prepared.id(), "assistant", answer, citationsJson == null || citationsJson.isBlank() ? "[]" : citationsJson, Math.max(0, durationMs), model == null ? "" : model, refused ? 1 : 0); // 只保存最终done.answer而不保存暂态token
                 compact(prepared.id(), prepared.state.summary()); // 在同一短事务中压缩超窗历史并保存确定性摘录
             }); // 完整回合事务结束
             prepared.appended = true; // 成功提交后标记此租约已使用
@@ -128,18 +139,48 @@ public class ConversationService { // 通过内存租约与数据库版本比较
     } // 成功回合追加结束
 
     public List<Map<String, Object>> list(long userId) { // JWT管理接口只返回当前用户的会话元数据
-        return jdbc.queryForList("SELECT id,space,key_id,summary,version,created_at,updated_at FROM conversation WHERE user_id=? ORDER BY updated_at DESC,id DESC LIMIT 500", userId); // 不跨用户列出会话也不暴露任何凭证
+        return jdbc.queryForList("SELECT id,space,key_id,summary,version,title,preview,last_message_at,message_count,created_at,updated_at FROM conversation WHERE user_id=? ORDER BY updated_at DESC,id DESC LIMIT 500", userId); // 不跨用户列出会话也不暴露任何凭证
     } // 会话列表结束
 
     public Map<String, Object> detail(long userId, String id) { // 所有者JWT可管理自己的JWT及工具会话
-        List<Map<String, Object>> rows = jdbc.queryForList("SELECT id,space,key_id,summary,version,created_at,updated_at FROM conversation WHERE id=? AND user_id=?", id, userId); // 读取必须携带当前用户编号
+        List<Map<String, Object>> rows = jdbc.queryForList("SELECT id,space,key_id,summary,version,title,preview,last_message_at,message_count,created_at,updated_at FROM conversation WHERE id=? AND user_id=?", id, userId); // 读取必须携带当前用户编号
         if (rows.isEmpty()) { // 资源不存在与跨用户请求使用相同结果
             throw notFound(); // 隐藏其他用户会话是否存在
         } // 归属验证结束
         Map<String, Object> row = new java.util.LinkedHashMap<>(rows.getFirst()); // 为响应添加实际保留的消息集合
-        row.put("messages", jdbc.queryForList("SELECT id,role,content,created_at,updated_at FROM conversation_message WHERE conversation_id=? ORDER BY id", id)); // 仅在归属验证后返回消息与摘要
+        row.put("messages", jdbc.queryForList("SELECT id,role,content,citations_json,duration_ms,model,refused,created_at,updated_at FROM conversation_message WHERE conversation_id=? ORDER BY id", id)); // 仅在归属验证后返回消息与摘要
         return row; // 响应由控制器包装为统一JSON
     } // 会话详情结束
+
+    public void delete(long userId, String id) { // 删除单个会话及消息
+        transactions.executeWithoutResult(status -> {
+            int changed = jdbc.update("DELETE FROM conversation_message WHERE conversation_id=? AND conversation_id IN (SELECT id FROM conversation WHERE id=? AND user_id=?)", id, id, userId);
+            int removed = jdbc.update("DELETE FROM conversation WHERE id=? AND user_id=?", id, userId);
+            if (removed != 1) {
+                throw notFound();
+            }
+        }); // 事务保证会话与消息一致
+    } // 删除会话结束
+
+    public long deleteAll(long userId) { // 清空当前用户全部会话
+        return transactions.execute(status -> {
+            int removed = jdbc.update("DELETE FROM conversation_message WHERE conversation_id IN (SELECT id FROM conversation WHERE user_id=?)", userId);
+            jdbc.update("DELETE FROM conversation WHERE user_id=?", userId);
+            return (long) removed;
+        });
+    } // 清空会话结束
+
+    public Map<String, Object> rename(long userId, String id, String title) { // 只允许修改标题
+        String safe = title == null ? "" : title.trim();
+        if (safe.isEmpty() || safe.length() > 80) {
+            throw new HttpException(400, 40001, "title必填且最多80字");
+        }
+        int changed = jdbc.update("UPDATE conversation SET title=?,updated_at=? WHERE id=? AND user_id=?", safe, java.time.Instant.now().toString(), id, userId);
+        if (changed != 1) {
+            throw notFound();
+        }
+        return detail(userId, id);
+    } // 会话重命名结束
 
     private State owned(long userId, Long keyId, String space, String id) { // 所有聊天重用都要求三项归属完全相同
         List<State> rows = jdbc.query("SELECT id,user_id,space,key_id,summary,version FROM conversation WHERE id=? AND user_id=? AND space=? AND key_id IS ?", (row, index) -> new State(row.getString("id"), row.getLong("user_id"), row.getString("space"), row.getObject("key_id") == null ? null : row.getLong("key_id"), row.getString("summary"), row.getLong("version")), id, userId, space, keyId); // 可空密钥也用SQLite的IS精确比较
@@ -187,4 +228,12 @@ public class ConversationService { // 通过内存租约与数据库版本比较
     private static HttpException notFound() { // 所有会话归属失败共享同一错误
         return new HttpException(404, 40402, "会话不存在"); // 不区分没有记录与无权访问
     } // 未找到异常结束
+
+    private static String title(String query) { // 用首个问题生成会话标题
+        if (query == null || query.isBlank()) {
+            return "新对话";
+        }
+        String flat = query.replaceAll("\\s+", " ").trim();
+        return flat.length() <= 40 ? flat : flat.substring(0, 40) + "…";
+    } // 标题生成结束
 } // 会话业务服务结束

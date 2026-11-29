@@ -1,6 +1,7 @@
 package com.aice.gateway.ingest; // 声明暂存与人工审阅HTTP入口
 import com.aice.gateway.audit.AuditService; // 复用所有写入操作审计
 import com.aice.gateway.auth.UserContext; // 只从认证上下文读取owner和Key
+import com.aice.gateway.changelog.ChangeLogService; // 审批结果写统一变更日志
 import com.aice.gateway.common.ApiResponse; // 使用既有统一JSON外壳
 import com.aice.gateway.common.HttpException; // 明确所有权和状态冲突响应
 import com.aice.gateway.key.ScopeChecker; // 复用空间写权限检查
@@ -26,20 +27,22 @@ import org.springframework.web.bind.annotation.RequestBody; // 明确接收有�
 import org.springframework.web.bind.annotation.RestController; // 注册MVC控制器
 @RestController // 管理路由同时依赖现有JWT拦截器白名单
 public class IngestController { // 外部Key只能暂存且永远不可批准
-    public record IngestRequest(String clientId, String space, String targetPath, String baseHash, String content) {} // 请求没有可由客户端指定的id和owner
+    public record IngestRequest(String clientId, String space, String targetPath, String baseHash, String content, String reason, String operation) {} // 请求没有可由客户端指定的id和owner
     private final ScopeChecker scopes; // 保存既有空间授权入口
     private final IngestPaths paths; // 保存唯一安全目标路径入口
     private final DocumentService documents; // 保存owner绑定元数据服务
     private final PendingStore pending; // 保存原子JSON存储
     private final CommitterService committer; // 保存全局唯一串行提交者
     private final AuditService audit; // 保存写入统计审计入口
-    public IngestController(ScopeChecker scopes, IngestPaths paths, DocumentService documents, PendingStore pending, CommitterService committer, AuditService audit) { // 仅通过构造器注入共享依赖
+    private final ChangeLogService changes; // 保存统一变更日志入口
+    public IngestController(ScopeChecker scopes, IngestPaths paths, DocumentService documents, PendingStore pending, CommitterService committer, AuditService audit, ChangeLogService changes) { // 仅通过构造器注入共享依赖
         this.scopes = scopes; // 沿用既有授权策略
         this.paths = paths; // 不在控制器自行拼空间目录
         this.documents = documents; // 所有归属和状态以数据库为准
         this.pending = pending; // 原文不写数据库
         this.committer = committer; // 请求线程不能直接运行Git
         this.audit = audit; // 每个业务调用均留审计
+        this.changes = changes; // 审批与拒绝都写变更日志
     } // 结束构造
     @PostMapping("/v1/ingest") // JWT和拥有write scope的Key可创建待审记录
     public ResponseEntity<ApiResponse<Map<String, Object>>> stage(HttpServletRequest request, @RequestBody(required = false) IngestRequest body) { // 固定请求对象拒绝客户端选择内部文件名
@@ -51,6 +54,12 @@ public class IngestController { // 外部Key只能暂存且永远不可批准
             } // 结束请求字段校验
             Path target = paths.target(space, body.targetPath()); // 校验相对md路径、隐藏目录与所有链接
             IngestPaths.markdown(body.targetPath(), body.content()); // 验证正文和索引导航格式
+            String operation = body.operation() == null || body.operation().isBlank() ? "WRITE" : body.operation().toUpperCase(java.util.Locale.ROOT); // 操作类型决定风险
+            if (!java.util.Set.of("WRITE", "DELETE", "CONFIG").contains(operation)) { // 只允许明确操作类型
+                throw new IllegalArgumentException("operation必须为WRITE、DELETE或CONFIG");
+            }
+            String risk = "DELETE".equals(operation) ? "HIGH" : java.nio.file.Files.exists(target, java.nio.file.LinkOption.NOFOLLOW_LINKS) ? "MEDIUM" : "LOW"; // 后端推导风险等级
+            String sourceType = UserContext.keyId(request) == null ? "HUMAN" : "TOOL"; // 来源由认证方式决定
             long user = UserContext.currentId(request); // owner仅来自认证上下文
             String hash = IngestPaths.hash(body.content()); // 数据库只保存候选正文摘要
             Long duplicate = documents.duplicate(user, space, body.targetPath(), hash); // 只检查同一实际路径的已提交内容
@@ -61,7 +70,7 @@ public class IngestController { // 外部Key只能暂存且永远不可批准
                 String id = UUID.randomUUID().toString(); // 客户端无法指定磁盘文件名与暂存主键
                 StagedIngest row; // 数据库和JSON必须同时成功才能返回已暂存
                 try { // DB提交失败时清除本次已落盘的孤立JSON
-                    row = documents.stage(id, user, UserContext.keyId(request), body.clientId(), space, body.targetPath(), body.baseHash(), hash, staged -> { // 短事务绑定数据库分配docId
+                    row = documents.stage(id, user, UserContext.keyId(request), body.clientId(), space, body.targetPath(), body.baseHash(), hash, body.reason(), risk, operation, sourceType, staged -> { // 短事务绑定数据库分配docId
                         try { // Consumer内以非受检异常传播文件失败
                             pending.write(new PendingStore.Payload(id, user, UserContext.keyId(request), body.clientId(), space, body.targetPath(), body.baseHash(), hash, staged.docId(), body.content())); // 在数据库提交前完整原子落盘正文
                         } catch (IOException error) { // 文件失败必须使数据库事务回滚
@@ -111,6 +120,10 @@ public class IngestController { // 外部Key只能暂存且永远不可批准
                 value.put("afterContent", payload.content()); // 仅向owner公开已核对的候选正文
                 value.put("diff", Map.of("format", "before-after-lines", "before", before.lines().toList(), "after", payload.content().lines().toList())); // 主UI可用行数组直接展示前后差异
                 value.put("errorMessage", row.errorMessage()); // 冲突和索引待重试状态均可查询
+                value.put("reason", row.reason()); // 变更目的供人工判断
+                value.put("risk", row.risk()); // 后端推导的风险等级
+                value.put("operation", row.operation()); // WRITE/DELETE/CONFIG
+                value.put("sourceType", row.sourceType()); // TOOL/HUMAN/SYSTEM
                 return ApiResponse.ok(value); // 不读取不可信conflict JSON来授权
             } catch (IOException error) { // 缺失和篡改记录不泄露磁盘内容
                 throw new HttpException(409, 40973, "暂存文件不完整或已被修改"); // 阻止以错误正文完成审阅
@@ -121,22 +134,71 @@ public class IngestController { // 外部Key只能暂存且永远不可批准
     public ApiResponse<Map<String, Object>> approve(HttpServletRequest request, @PathVariable String id) { // 仅JWT身份有审批能力
         return audited(request, "", "approve", 200, () -> { // 非法状态与冲突保留真实HTTP审计
             jwtOnly(request); // 显式禁止Key审批
-            StagedIngest row = documents.owned(id, UserContext.currentId(request)); // 在入队之前先隐藏其他用户资源
+            long userId = UserContext.currentId(request); // 可信审批人
+            StagedIngest row = documents.owned(id, userId); // 在入队之前先隐藏其他用户资源
             request.setAttribute("aice.ingest.auditSpace", row.space()); // 为审批成功和冲突审计保留可信空间
             scopes.require(request, row.space(), "write"); // 审批仍受空间白名单限制
-            return ApiResponse.ok(await(committer.approve(id, row.userId()))); // 同步响应只等待future而Git始终在串行线程执行
+            Map<String, Object> result = await(committer.approve(id, row.userId())); // 同步响应只等待future而Git始终在串行线程执行
+            changes.record(userId, "HUMAN", "人工", "批准" + ("DELETE".equals(row.operation()) ? "删除" : "写入"), row.targetPath(), "SUCCESS", String.valueOf(result.get("commitHash")), ChangeLogService.TYPE_APPROVE, row.reason().isBlank() ? "审批通过并提交" : row.reason(), null); // 审批结果写入统一变更日志
+            return ApiResponse.ok(result); // 保持既有响应字段
         }); // 结束审批审计
     } // 结束审批端点
     @PostMapping("/v1/pending/{id}/reject") // 拒绝不会写目标正文或Git历史
-    public ApiResponse<Map<String, Object>> reject(HttpServletRequest request, @PathVariable String id) { // 明确拒绝操作为JWT人工管理
+    public ApiResponse<Map<String, Object>> reject(HttpServletRequest request, @PathVariable String id, @RequestBody(required = false) ReasonRequest body) { // 明确拒绝操作为JWT人工管理
         return audited(request, "", "reject", 200, () -> { // 统一记录状态非法与成功拒绝
             jwtOnly(request); // 禁止外部Key替人工决策
-            StagedIngest row = documents.owned(id, UserContext.currentId(request)); // 只接收本人暂存编号
+            long userId = UserContext.currentId(request); // 可信审批人
+            StagedIngest row = documents.owned(id, userId); // 只接收本人暂存编号
             request.setAttribute("aice.ingest.auditSpace", row.space()); // 拒绝与非法流转也记录数据库可信空间
             scopes.require(request, row.space(), "write"); // 当前空间权限必须依旧有效
-            return ApiResponse.ok(await(committer.reject(id, row.userId()))); // 与审批使用相同队列避免同时终结
+            String reason = body == null || body.reason() == null ? "" : body.reason().trim(); // 拒绝原因可选但有界
+            if (reason.length() > 500) { // 防止把任意长正文写入日志
+                throw new IllegalArgumentException("拒绝原因最多500字");
+            }
+            documents.noteReason(id, userId, reason); // 原因随暂存记录保留
+            Map<String, Object> result = await(committer.reject(id, row.userId())); // 与审批使用相同队列避免同时终结
+            changes.record(userId, "HUMAN", "人工", "拒绝" + ("DELETE".equals(row.operation()) ? "删除" : "写入"), row.targetPath(), "FAIL", null, ChangeLogService.TYPE_APPROVE, reason.isBlank() ? "审批拒绝" : "拒绝原因：" + reason, null); // 拒绝也进入变更日志
+            return ApiResponse.ok(result); // 保持既有响应字段
         }); // 结束拒绝审计
     } // 结束拒绝端点
+    @GetMapping("/v1/pending/stats") // 审批页统计
+    public ApiResponse<Map<String, Object>> stats(HttpServletRequest request) {
+        jwtOnly(request);
+        return ApiResponse.ok(documents.pendingStats(UserContext.currentId(request)));
+    } // 结束统计端点
+    @PostMapping("/v1/pending/batch-approve") // 批量批准：逐条串行提交，失败不影响其他条
+    public ApiResponse<List<Map<String, Object>>> batchApprove(HttpServletRequest request, @RequestBody(required = false) BatchRequest body) {
+        return audited(request, "", "batch_approve", 200, () -> {
+            jwtOnly(request);
+            if (body == null || body.ids() == null || body.ids().isEmpty() || body.ids().size() > 50) {
+                throw new IllegalArgumentException("ids必填且最多50条");
+            }
+            long userId = UserContext.currentId(request);
+            List<Map<String, Object>> results = new java.util.ArrayList<>();
+            for (String id : body.ids()) {
+                Map<String, Object> item = new LinkedHashMap<>();
+                item.put("id", id);
+                try {
+                    StagedIngest row = documents.owned(id, userId);
+                    scopes.require(request, row.space(), "write");
+                    Map<String, Object> result = await(committer.approve(id, row.userId()));
+                    item.put("status", result.get("status"));
+                    item.put("commitHash", result.get("commitHash"));
+                    changes.record(userId, "HUMAN", "人工", "批量批准" + ("DELETE".equals(row.operation()) ? "删除" : "写入"), row.targetPath(), "SUCCESS", String.valueOf(result.get("commitHash")), ChangeLogService.TYPE_APPROVE, row.reason().isBlank() ? "批量审批通过" : row.reason(), null);
+                } catch (HttpException error) {
+                    item.put("status", "ERROR");
+                    item.put("error", error.getMessage());
+                } catch (RuntimeException error) {
+                    item.put("status", "ERROR");
+                    item.put("error", "审批失败");
+                }
+                results.add(item);
+            }
+            return ApiResponse.ok(results);
+        });
+    } // 结束批量审批
+    public record ReasonRequest(String reason) {} // 拒绝原因
+    public record BatchRequest(List<String> ids) {} // 批量审批编号
     private void jwtOnly(HttpServletRequest request) { // 控制器自带防御避免测试或未来配置绕过Key限制
         UserContext.currentId(request); // JWT必须已有认证用户
         if (UserContext.keyId(request) != null) { // Key永远没有人工审阅权限

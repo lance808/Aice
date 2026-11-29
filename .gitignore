@@ -4,6 +4,9 @@ docs/计划
 # 记忆树是独立 Git 仓库（有自己的 .git），不纳入本仓库跟踪
 memory-vault/
 
+#原型设计
+原型设计/
+
 # AI 工具运行副产物（页面截图、HTML 分享包等），可由工具重新生成
 .screenshots/
 .trae-html-share-packages/

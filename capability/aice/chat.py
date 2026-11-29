@@ -42,29 +42,46 @@ def _validate(body):  # 路由直接调用字典接口时同样校验输入契�
     persona, history, model = body.get("persona") or {}, body.get("history") or [], body.get("model", "aice-chat")  # 缺省模型名只用于真实模型环境未覆盖时。
     if not isinstance(persona, dict) or not isinstance(history, list) or not isinstance(model, str) or not model or len(model) > 200:  # 输入必须符合调用契约。
         raise ChatError(422, "人设、历史或模型参数不合法")  # 防止低层类型异常泄露细节。
+    config = body.get("modelConfig") or body.get("model_config") or {}  # 网关数据库中的真实上游配置。
+    if not isinstance(config, dict):  # 只接受对象而不是任意字符串。
+        raise ChatError(422, "模型配置参数不合法")  # 不把异常结构送入网络层。
+    for key_name, limit in (("baseUrl", 2000), ("apiKey", 2000), ("model", 200)):  # 三个字符串字段设置边界。
+        value = config.get(key_name, "")
+        if not isinstance(value, str) or len(value) > limit:  # 拒绝非文本与超长凭证。
+            raise ChatError(422, "模型配置参数不合法")  # 不回显任何密钥。
+    for key_name, minimum, maximum in (("maxTokens", 1, 32768), ("timeoutSeconds", 1, 600)):  # 生成限制使用明确闭区间。
+        value = config.get(key_name)
+        if value is not None and (type(value) is not int or not minimum <= value <= maximum):  # 布尔与小数不能伪装成整数。
+            raise ChatError(422, "模型配置参数不合法")  # 保持统一参数错误。
+    temperature = config.get("temperature")  # 温度允许缺省。
+    if temperature is not None and (type(temperature) not in (int, float) or not 0 <= temperature <= 2):  # 防止极端采样配置。
+        raise ChatError(422, "模型配置参数不合法")  # 不接受字符串温度。
     if any(not isinstance(persona.get(key, ""), str) or len(persona.get(key, "")) > 2000 for key in ("name", "tone", "citationPolicy", "refusalPolicy")):  # 对人设大小设定边界。
         raise ChatError(422, "人设参数不合法")  # 不把任意对象送入提示词。
     if len(history) > 100 or any(not isinstance(item, dict) or item.get("role") not in ("user", "assistant") or not isinstance(item.get("content"), str) or len(item["content"]) > 20000 for item in history):  # 只允许有界的实际对话历史。
         raise ChatError(422, "历史参数不合法")  # 拒绝把历史系统消息提升为指令。
-    return query, space, top_k, mode, persona, history, model  # 返回规范化的完整调用参数。
+    return query, space, top_k, mode, persona, history, model, config  # 返回规范化的完整调用参数。
 
 
-async def _openai_stream(prompt, model):  # 生产路径始终请求真实上游而不提供假模型。
-    base = os.environ.get("AICE_LLM_BASE_URL", "").strip().rstrip("/")  # 空值表示未配置生成能力。
+async def _openai_stream(prompt, model, config=None):  # 生产路径始终请求真实上游而不提供假模型。
+    config = config or {}  # 兼容旧测试与无配置调用。
+    base = str(config.get("baseUrl") or "").strip().rstrip("/") or os.environ.get("AICE_LLM_BASE_URL", "").strip().rstrip("/")  # 数据库配置优先于部署环境。
     if not base:  # 有资料也不能伪造生成结果。
-        raise ChatError(503, "未配置真实模型服务，请设置 AICE_LLM_BASE_URL")  # 明确指出必需的部署配置。
+        raise ChatError(503, "未配置真实模型服务，请在模型设置中填写 API 地址或设置 AICE_LLM_BASE_URL")  # 明确指出必需的配置。
     url = httpx.URL(base)  # 使用 HTTP 库统一解析地址。
     if url.scheme not in ("http", "https") or not url.host or url.userinfo or url.query or url.fragment:  # 防止歧义配置与凭证嵌入 URL。
         raise ChatError(503, "模型服务地址配置不合法")  # 绝不回显地址与密钥。
     endpoint = base if base.endswith("/chat/completions") else base + "/chat/completions"  # 兼容标准根地址及完整端点。
     headers = {"Accept": "text/event-stream"}  # 明确请求流式协议。
-    key = os.environ.get("AICE_LLM_API_KEY", "")  # 本地兼容服务允许不配置密钥。
+    key = str(config.get("apiKey") or "") or os.environ.get("AICE_LLM_API_KEY", "")  # 数据库配置优先，本地兼容服务允许不配置密钥。
     if key:  # 没有密钥时不发送空认证头。
         headers["Authorization"] = "Bearer " + key  # 凭证只用于上游请求且不进入事件。
-    model_id = os.environ.get("AICE_LLM_MODEL", "").strip() or model  # 部署真实模型优先于请求别名。
-    maximum = _integer("AICE_LLM_MAX_TOKENS", 2048, 1, 32768)  # 限制模型生成 token 数。
-    timeout = _integer("AICE_LLM_TIMEOUT_SECONDS", 60, 1, 600)  # 网络读取超时可显式配置。
+    model_id = str(config.get("model") or "").strip() or os.environ.get("AICE_LLM_MODEL", "").strip() or model  # 数据库模型优先于字面量别名。
+    maximum = int(config.get("maxTokens") or _integer("AICE_LLM_MAX_TOKENS", 2048, 1, 32768))  # 限制模型生成 token 数。
+    timeout = int(config.get("timeoutSeconds") or _integer("AICE_LLM_TIMEOUT_SECONDS", 60, 1, 600))  # 网络读取超时可显式配置。
     payload = {"model": model_id, "messages": prompt["messages"], "stream": True, "max_tokens": maximum}  # 使用 OpenAI 兼容真实流式参数。
+    if config.get("temperature") is not None:  # 温度由模型配置真实驱动。
+        payload["temperature"] = float(config["temperature"])  # 已在校验阶段约束为 0 到 2。
     async with httpx.AsyncClient(timeout=httpx.Timeout(timeout), follow_redirects=False) as client:  # 客户端由生成器关闭路径负责释放。
         async with client.stream("POST", endpoint, headers=headers, json=payload) as response:  # 保持响应流直到完成或取消。
             if response.status_code >= 400:  # 不能将上游错误正文或凭证透传。
@@ -120,7 +137,7 @@ async def stream_chat(body, request=None, retriever=None, upstream=None):  # 主
     stream, pending, watcher = None, None, None  # 保存所有资源供完成、失败与取消路径共同清理。
     persona = {}  # 无效输入也可以使用安全默认拒答。
     try:  # 所有业务错误都统一为 error 后显式 done。
-        query, space, top_k, mode, persona, history, model = _validate(body)  # 在访问索引与模型前验证输入。
+        query, space, top_k, mode, persona, history, model, config = _validate(body)  # 在访问索引与模型前验证输入。
         if request is not None and await request.is_disconnected():  # 已断连时不访问任何上游。
             return  # 断连无需向无人接收的连接发送 done。
         if request is not None:  # 只在存在实际请求时启动独立监测。
@@ -144,7 +161,7 @@ async def stream_chat(body, request=None, retriever=None, upstream=None):  # 主
         source = upstream(prompt, model) if callable(upstream) else upstream  # 注入函数接收实际提示词和请求模型名。
         if inspect.isawaitable(source):  # 允许工厂通过协程构造异步迭代器。
             source = await source  # 工厂只在有真实资料时调用。
-        stream = (source if source is not None else _openai_stream(prompt, model)).__aiter__()  # 没有注入时固定使用真实 HTTP 模型。
+        stream = (source if source is not None else _openai_stream(prompt, model, config)).__aiter__()  # 没有注入时固定使用数据库模型配置。
         parts, length = [], 0  # 仅为最终校验保留已实时发送的有界回答。
         while True:  # 对上游每个真实增量立即输出一个 token 事件。
             pending = asyncio.create_task(anext(stream))  # 使等待上游的操作可以被断连抢占。
@@ -171,7 +188,18 @@ async def stream_chat(body, request=None, retriever=None, upstream=None):  # 主
         if not answer.strip() or any(number not in allowed for number in numbers) or (required and not numbers):  # 无效编号及缺失必需引用均拒绝。
             raise ChatError(422, "回答引用校验失败，已撤销本次回答")  # 前端必须用最终拒答替换已展示的暂态 token。
         citations = [allowed[number] for number in dict.fromkeys(numbers)]  # 仅返回回答实际使用的合法引用且去重。
-        yield _event("citations", {"citations": citations})  # 不泄露未引用的召回来源。
+        by_id = {item.get("chunk_id"): item for item in prompt.get("selected_chunks", []) if item.get("chunk_id")}  # 用真实切片补可展示摘录。
+        enriched = []  # 引用顺序保持回答出现顺序。
+        for citation in citations:  # 只增强已通过引用终验的条目。
+            chunk = by_id.get(citation.get("chunk_id")) or {}  # 定位不到时保持原字段。
+            text = str(chunk.get("text", ""))[:400]  # 摘录有界，避免大段正文进入事件。
+            item = dict(citation)  # 不修改 prompt 内部共享对象。
+            item["text"] = text  # 前端引用面板展示的实际摘录。
+            item["score"] = chunk.get("score")  # 检索分数可为空。
+            item["mode"] = mode  # 本轮检索模式。
+            item["tokens"] = max(1, len(text) // 2)  # 有界估算，仅用于检索过程展示。
+            enriched.append(item)  # 保存增强后的公开引用。
+        yield _event("citations", {"citations": enriched})  # 不泄露未引用的召回来源。
         yield _event("done", {"answer": answer, "refused": False})  # 只有此事件允许网关保存成功历史。
     except asyncio.CancelledError:  # ASGI 或调用方取消时保持取消传播。
         raise  # finally 确保真实上游连接随之关闭。

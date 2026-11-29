@@ -43,15 +43,36 @@ public class AuthController { // 提供登录与当前用户查询能力
     public ApiResponse<UserResponse> me(HttpServletRequest request) { // 从当前请求身份定位数据库用户
         long userId = UserContext.currentId(request); // 读取拦截器验证的用户主键
         User user = userMapper.findById(userId).orElseThrow(() -> new HttpException(401, 40101, "认证失败，请重新登录")); // 删除或不存在的用户不能继续读取身份
-        return ApiResponse.ok(new UserResponse(user.id(), user.username(), user.createdAt(), user.updatedAt())); // 明确挑选安全字段防止散列泄露
+        return ApiResponse.ok(new UserResponse(user.id(), user.username(), "ADMIN", null, user.createdAt(), user.updatedAt())); // 明确挑选安全字段防止散列泄露
     } // 当前用户接口结束
+
+    @PostMapping("/password") // 修改当前用户密码
+    public ApiResponse<Void> password(HttpServletRequest request, @RequestBody(required = false) PasswordRequest input) {
+        long userId = UserContext.currentId(request); // 只允许已登录用户修改自己的密码
+        if (UserContext.keyId(request) != null) { // API Key 不能修改账号密码
+            throw new HttpException(403, 40301, "该认证方式无权修改密码");
+        }
+        if (input == null || input.currentPassword() == null || input.newPassword() == null || !input.newPassword().equals(input.confirmPassword())) {
+            throw new HttpException(400, 40001, "两次输入的新密码不一致");
+        }
+        passwordService.validate(input.newPassword()); // 复用密码长度与字节边界
+        User user = userMapper.findById(userId).orElseThrow(() -> new HttpException(401, 40101, "认证失败，请重新登录"));
+        if (!passwordService.matches(input.currentPassword(), user.passwordHash())) {
+            throw new HttpException(400, 40001, "当前密码不正确");
+        }
+        userMapper.updatePassword(userId, passwordService.hash(input.newPassword())); // 只保存新的 BCrypt 散列
+        return ApiResponse.ok(null);
+    } // 修改密码结束
 
     public record LoginRequest(String username, String password) { // 定义仅包含账号密码的不可变请求结构
     } // 登录请求结构结束
 
+    public record PasswordRequest(String currentPassword, String newPassword, String confirmPassword) { // 修改密码请求
+    } // 修改密码请求结束
+
     public record LoginResponse(String token, String tokenType, long expiresIn) { // 定义访问令牌、认证方案及秒数有效期
     } // 登录响应结构结束
 
-    public record UserResponse(long id, String username, String createdAt, String updatedAt) { // 定义绝不包含密码散列的用户响应结构
+    public record UserResponse(long id, String username, String role, String lastLoginAt, String createdAt, String updatedAt) { // 定义绝不包含密码散列的用户响应结构
     } // 用户响应结构结束
 } // 认证控制器结束
