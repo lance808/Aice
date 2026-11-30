@@ -204,7 +204,29 @@ try { # 无论成功失败，都恢复调用者环境。
     } # 结束容器分支。
     Resolve-GatewayPort # 端口设置在本地启动前统一校验，不改变容器端口。
     Initialize-LocalPaths # 容器提前返回，只有本地启动应用便携根约束。
-    if (Test-Path -LiteralPath $statePath) { throw '已存在 runtime/run.json；请先执行 .\start.ps1 -Stop，核实并清理上一轮进程记录。' } # 不重复启动或自动接管旧进程。
+    if (Test-Path -LiteralPath $statePath) { # 失效记录自动清理，仍存活的记录保留给用户核对。
+        $stale = $true # 只有全部记录进程都已退出才视为过期。
+        try { # 损坏或不可解析的记录不自动删除。
+            $records = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
+            foreach ($record in @($records)) { # 兼容网关与能力服务两条记录。
+                $processIds = @($record.pid) + @($record.children | ForEach-Object { $_.pid }) # 能力层可能由启动器派生子进程。
+                foreach ($processId in @($processIds | Where-Object { $_ })) { # 过滤空记录项，避免参数绑定异常被当作存活。
+                    $process = $null # 默认视为已经退出。
+                    try { $process = Get-Process -Id ([int]$processId) -ErrorAction Stop } catch { $process = $null } # 单个 PID 查询失败不影响其余记录。
+                    if ($process) { $stale = $false; break } # 任一记录进程存活都拒绝启动。
+                }
+                if (-not $stale) { break }
+            }
+        } catch { $stale = $false }
+        if (-not $stale) { # 进程仍在但服务未监听时视为上次启动未完成。
+            $listening = $false
+            try { $listening = [bool](Get-NetTCPConnection -State Listen -LocalPort $gatewayPort -ErrorAction Stop) } catch { $listening = $false }
+            if (-not $listening) { $stale = $true }
+        }
+        if (-not $stale) { throw '已存在 runtime/run.json；请先执行 .\start.ps1 -Stop，核实并清理上一轮进程记录。' }
+        Remove-Item -LiteralPath $statePath -Force
+        Write-Host '已清理失效的运行记录（原进程均已退出）。'
+    }
     Assert-FreePort 8000; Assert-FreePort $gatewayPort # 内部端口固定8000，外部端口读取界面保存的配置。
     if (-not (Test-Path -LiteralPath (Join-Path $vaultRoot '.git'))) { throw '正文目录缺少独立 Git 仓库标记；请先准备原仓库，本脚本不自动初始化或提交。' } # 同时支持普通仓库目录与工作树标记文件。
     Initialize-LocalEnvironment # 依赖创建、安装、编译及版本探测前配置临时目录和字节码缓存。

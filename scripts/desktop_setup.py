@@ -165,6 +165,19 @@ def owned_running(home):  # 只有固定运行记录和实际进程身份相符�
     records = json.loads(path.read_text(encoding="utf-8-sig"))  # 记录仅作为数据解析。
     if not isinstance(records, list) or len(records) != 2 or {record.get("kind") for record in records} != {"gateway", "capability"}:  # 必须有恰好两个服务记录。
         raise SafeError("运行记录格式损坏，请人工检查后使用停止操作。")  # 禁止静默接管。
+    values = read_env(home)  # 快速路径只读取已经校验的配置。
+    fast_ports = {"gateway": int(values.get("AICE_GATEWAY_PORT", DEFAULT_PORT)), "capability": 8000}  # 两条服务的固定回环端口。
+    fast = True  # 网络栈归属一致时无需枚举全部进程。
+    for record in records:  # 先验证固定标记文件。
+        marker = CODE_ROOT / ("gateway/target/gateway-0.0.1-SNAPSHOT.jar" if record["kind"] == "gateway" else ".venv/Scripts/python.exe")  # 标记由固定代码根重新计算。
+        if os.path.normcase(str(record.get("marker", ""))) != os.path.normcase(str(marker)):  # 拒绝其他项目的记录。
+            raise SafeError("运行记录不属于当前完整项目，拒绝连接。")  # 不把任意进程视为本应用。
+        expected = {int(record["pid"])} | {int(child["pid"]) for child in record.get("children", [])}  # 主进程与启动器子进程。
+        if listening_pid(fast_ports[record["kind"]]) not in expected:  # 端口必须由记录进程监听。
+            fast = False  # 回退到完整进程身份核验。
+            break  # 不再继续快速判断。
+    if fast:  # 回环端口与记录归属一致。
+        return True  # 不扫描全部进程，避免状态查询被系统进程表拖慢。
     snapshot = powershell(PROCESS_SCRIPT, {})  # 读取实际进程路径和启动时间。
     processes = {int(item["ProcessId"]): item for item in snapshot}  # 快照只用于身份核验。
     allowed_python = {os.path.normcase(str(CODE_ROOT / ".venv/Scripts/python.exe"))}  # 解释器允许列表只来自固定虚拟环境。
@@ -186,9 +199,29 @@ def owned_running(home):  # 只有固定运行记录和实际进程身份相符�
                 command = actual["CommandLine"]  # 命令来自系统且必须匹配记录。
                 expected = (Path(actual["ExecutablePath"]).name.lower() == "java.exe" and re.search(r'-jar\s+"?' + re.escape(str(marker)) + r'"?(?:\s|$)', command, re.IGNORECASE)) if record["kind"] == "gateway" else (os.path.normcase(actual["ExecutablePath"]) in allowed_python and re.search(r"-m\s+uvicorn\s+aice\.main:app\s+--host\s+127\.0\.0\.1\s+--port\s+8000(?:\s|$)", command))  # 归属还必须符合固定 Java 产物或虚拟环境解释器服务命令。
                 matched = matched or bool(expected)  # 只有固定服务命令通过校验。
+        if not matched:  # CIM 受限视图可能看不到其他会话的进程，使用网络栈交叉验证。
+            values = read_env(home)  # 端口只来自已校验配置。
+            port = int(values.get("AICE_GATEWAY_PORT", DEFAULT_PORT)) if record["kind"] == "gateway" else 8000  # 固定内部端口。
+            expected = {int(record["pid"])} | {int(child["pid"]) for child in record.get("children", [])}  # 记录中的主进程与子进程。
+            if listening_pid(port) in expected:  # 仅当记录 PID 正在监听对应回环端口时承认归属。
+                matched = True  # 进程枚举不可见但端口归属一致。
         if not matched:  # 退出或 PID 被复用时不可报告 ready。
             return False  # 保留原记录供启动脚本安全停止。
     return True  # 只有两个服务归属都得到确认才通过。
+
+def listening_pid(port):  # 受限进程视图下用网络栈核对记录 PID。
+    result = subprocess.run(["netstat", "-ano", "-p", "tcp"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", timeout=15, creationflags=CREATE_NO_WINDOW)  # 只读系统网络表。
+    if result.returncode:  # 查询失败不改变状态判断。
+        return None  # 不能确认归属时返回空。
+    prefix = "127.0.0.1:" + str(port)  # 只接受回环监听。
+    for line in result.stdout.splitlines():  # 每行一个 TCP 端点。
+        fields = line.split()  # 标准列至少包含协议、本地、远端、状态、PID。
+        if len(fields) >= 5 and fields[0] == "TCP" and fields[1] == prefix and fields[3] == "LISTENING":  # 精确端口与监听状态。
+            try:
+                return int(fields[4])  # 返回监听进程编号。
+            except ValueError:
+                return None  # 异常输出不当作证据。
+    return None  # 没有匹配监听。
 
 def healthy(port, path):  # 只检查直接回环 HTTP，不遵循重定向或代理。
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=0.6)  # 查询不传任何密钥。
@@ -232,9 +265,8 @@ def status(home):  # 对外只暴露无秘密的固定状态对象。
                 return result  # 写锁不会阻塞进度轮询。
             result.update(phase="error", message="上次启停操作已超时，请检查日志并使用停止操作核实运行记录。")  # 过期控制记录不继续报告启动中。
             return result  # 不自动删除可能仍有归属进程的记录。
-        if metadata.get("phase") == "error":  # 上次失败原因仅返回固定安全消息。
-            result.update(phase="error", message="上次本地服务操作失败，请检查 runtime/logs/desktop-service.log 并核实运行记录。")  # 不读取或回显日志。
-            return result  # 允许显式重试或停止。
+        if metadata.get("phase") == "error":  # 上次失败但服务可能已由命令行或外部修复。
+            result.update(message="上次本地服务操作失败，请检查 runtime/logs/desktop-service.log 并核实运行记录。")  # 先保留安全提示，继续核验实际服务。
     if owned_running(home):  # 健康响应前必须先确认进程归属。
         ready = healthy(result["port"], "/v1/health") and healthy(8000, "/health")  # 两服务都必须健康。
         result.update(phase="ready" if ready else "error", message="本地服务已就绪。" if ready else "本项目服务进程存在但健康检查未通过，请先停止后重试。")  # 不把未知服务当作本应用。
@@ -316,7 +348,7 @@ def service(home, stop=False):  # 使用固定启动脚本同步完成启停。
             values = read_env(home)  # 配置损坏明确失败而不自动修复。
             if not database_users(home, values.get("AICE_ADMIN_USERNAME", "admin")):  # 空密码模式必须已有预置用户。
                 raise SafeError("配置账号尚不存在，无法以桌面模式启动。")  # 不把密码带给启动脚本。
-            if checked(home, "runtime/run.json").exists():  # 不尝试附着已有进程。
+            if checked(home, "runtime/run.json").exists() and owned_running(home):  # 只有仍存活的记录才拒绝启动；失效记录由启动脚本清理。
                 raise SafeError("已有运行记录，请先核实状态或使用停止操作。")  # 既有记录只由受控停止脚本处理。
             if not checked(home, "memory-vault/.git").exists():  # 不自动初始化正文 Git 仓库。
                 raise SafeError("正文目录缺少 .git，请准备当前数据根的 memory-vault 仓库后启动。")  # 防止写入生产正文原树。
@@ -346,6 +378,41 @@ def service(home, stop=False):  # 使用固定启动脚本同步完成启停。
             raise  # 由顶层处理脱敏输出。
     return status(home)  # 通过归属与健康核验决定最终 ready。
 
+def reset_password(home, payload):  # 本地管理员忘记密码时只重置散列，不覆盖配置或其他用户。
+    username = valid_username(payload.get("username"))  # 复用初始化用户名校验。
+    password = payload.get("password")  # 密码只存在本进程内存与标准输入。
+    if not isinstance(password, str) or len(password) < 12 or len(password.encode("utf-8")) > 72:  # 与 BCrypt 字节上限一致。
+        raise SafeError("密码至少 12 个字符且 UTF-8 编码不超过 72 字节。")  # 绝不返回密码。
+    if password != payload.get("confirmPassword"):  # 确认字段只用于内存比较。
+        raise SafeError("两次输入的密码不一致。")  # 不保留确认内容。
+    if checked(home, "runtime/run.json").exists():  # 改库前先按受控流程停止本地服务。
+        service(home, True)  # 复用启动脚本的进程归属核验与过期记录清理。
+    with operation_lock(home):  # 与初始化、启停和端口变更互斥。
+        values = read_env(home)  # 配置损坏时拒绝自动修改。
+        if values.get("AICE_ADMIN_USERNAME", "admin") != username:  # 只允许重置当前配置的管理员。
+            raise SafeError("只能重置当前配置的管理员账号。")  # 不按任意用户名修改数据。
+        db_path = checked(home, "runtime/gateway/app.db")  # 固定业务数据库位置。
+        if not db_path.exists():  # 没有数据库时无法重置。
+            raise SafeError("用户数据库不存在，请先完成首次初始化。")  # 不创建空库。
+        import bcrypt  # 只在真正重置时加载 BCrypt。
+        password_hash = bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt(rounds=10)).decode("ascii")  # 使用与生产一致的十轮散列。
+        database = sqlite3.connect(db_path, timeout=5, isolation_level=None)  # 显式控制事务范围。
+        try:  # 数据库失败必须回滚且不泄漏底层异常。
+            database.execute("BEGIN IMMEDIATE")  # 在写锁内确认用户仍然存在。
+            row = database.execute("SELECT id FROM user WHERE username=?", (username,)).fetchone()  # 只读取主键。
+            if not row:  # 账号可能在停止期间被删除。
+                raise SafeError("指定账号不存在，无法重置密码。")  # 不创建新账号。
+            database.execute("UPDATE user SET password_hash=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?", (password_hash, row[0]))  # 仅替换散列与更新时间。
+            database.execute("COMMIT")  # 成功后才视为重置完成。
+        except BaseException:  # 任何失败都不能留下半个密码。
+            if database.in_transaction:
+                database.execute("ROLLBACK")
+            raise  # 顶层只输出安全错误。
+        finally:  # 释放业务库句柄。
+            database.close()
+        write_control(home, "stopped")  # 清除上次失败或启动阶段，便于随即启动。
+    return status(home)  # 返回未启动状态，由前端随后调用启动命令。
+
 def set_port(home, payload):  # 端口变更只修改环境中的单个键。
     port = valid_port(payload.get("port"))  # 不允许内部端口及越界值。
     with operation_lock(home):  # 与启动、停止及初始化互斥。
@@ -368,8 +435,8 @@ def set_port(home, payload):  # 端口变更只修改环境中的单个键。
 def main():  # 仅五种固定动作允许调用。
     home = None  # 出错时仍能生成固定安全状态。
     try:  # 所有底层异常必须脱敏。
-        if len(sys.argv) != 2 or sys.argv[1] not in ("status", "setup", "start", "stop", "set-port"):  # 不开放任意路径或命令入口。
-            raise SafeError("仅支持 status、setup、start、stop、set-port 操作。")  # 参数不回显。
+        if len(sys.argv) != 2 or sys.argv[1] not in ("status", "setup", "start", "stop", "set-port", "reset-password"):  # 不开放任意路径或命令入口。
+            raise SafeError("仅支持 status、setup、start、stop、set-port、reset-password 操作。")  # 参数不回显。
         raw = sys.stdin.buffer.read(MAX_INPUT + 1)  # 密码只经标准输入传递且限制总长度。
         if len(raw) > MAX_INPUT:  # 超长输入不继续解析。
             raise SafeError("输入内容过大。")  # 不返回原文。
@@ -378,7 +445,7 @@ def main():  # 仅五种固定动作允许调用。
             raise SafeError("输入必须为 JSON 对象。")  # 不接受任意序列命令。
         home = home_path()  # 代码根与应用根独立。
         action = sys.argv[1]  # 动作本身不含秘密。
-        result = status(home) if action == "status" else setup(home, payload) if action == "setup" else set_port(home, payload) if action == "set-port" else service(home, action == "stop")  # 分派到固定实现。
+        result = status(home) if action == "status" else setup(home, payload) if action == "setup" else set_port(home, payload) if action == "set-port" else reset_password(home, payload) if action == "reset-password" else service(home, action == "stop")  # 分派到固定实现。
     except BaseException as error:  # 最外层保证不打印栈或秘密异常。
         result = {"native": True, "configured": bool(home and (home / ".env").exists()), "username": "", "port": DEFAULT_PORT, "phase": "error", "message": str(error) if isinstance(error, SafeError) else "本地配置或运行数据无效，操作未完成；请人工检查，桌面不会自动重置。"}  # 仅安全自定义异常原文可显示。
     sys.stdout.buffer.write((json.dumps(result, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))  # 标准输出恰好一个无秘密 JSON 对象。

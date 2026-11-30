@@ -89,32 +89,42 @@
     if (!status) return;
     status.innerHTML = `<i class="dot ${ok ? 'ok' : 'danger'}"></i><span>${esc(text)}</span><b>${esc(api.getBase().replace('http://', ''))}</b>`;
   }
-  function showLogin() {
+  function showLogin(message, ok = true, username = '') {
     state.loggedIn = false;
     openLogin();
-    setLoginStatus('本地服务已就绪', true);
+    setLoginStatus(message || '本地服务已就绪', ok);
+    setServiceButton(ok === false);
     const hint = $el('#loginLayer .login-hint');
-    if (hint) hint.textContent = '使用本机管理员账户登录';
+    if (hint) hint.textContent = ok ? '使用本机管理员账户登录' : '本地服务未就绪，请先启动服务或重置密码';
     const user = $el('#loginUser');
-    if (user && !user.value) user.value = 'admin';
+    if (user) user.value = username || 'admin';
     const pass = $el('#loginPass');
     if (pass) pass.value = '';
   }
-  function showSetupWizard(status) {
+  function setServiceButton(visible) {
+    const button = $el('#startServiceBtn');
+    if (button) {
+      button.hidden = !visible;
+      button.disabled = false;
+      button.textContent = '启动本地服务';
+    }
+  }
+  function showSetupWizard(status, mode = 'setup') {
+    const reset = mode === 'reset';
     state.loggedIn = false;
     const layer = $el('#loginLayer');
     if (layer) { layer.classList.add('is-hidden'); layer.style.display = 'none'; }
     const body = `<div class="login-card" style="box-shadow:none;border:0;background:transparent;width:100%">
-      <div class="login-title"><h2>首次配置</h2><span>创建本机管理员并启动服务</span></div>
-      <label class="login-field"><span>管理员账户</span><div class="login-input"><svg class="ic ic-14"><use href="#i-user"/></svg><input id="setupUser" type="text" value="${esc(status.username || 'admin')}" spellcheck="false"></div></label>
-      <label class="login-field"><span>管理员密码</span><div class="login-input"><svg class="ic ic-14"><use href="#i-lock"/></svg><input id="setupPass" type="password" placeholder="至少 12 个字符"></div></label>
+      <div class="login-title"><h2>${reset ? '重置管理员密码' : '首次配置'}</h2><span>${reset ? '仅更新本机管理员密码，不覆盖其他数据' : '创建本机管理员并启动服务'}</span></div>
+      <label class="login-field"><span>管理员账户</span><div class="login-input"><svg class="ic ic-14"><use href="#i-user"/></svg><input id="setupUser" type="text" value="${esc(status.username || 'admin')}" spellcheck="false" ${reset ? 'readonly' : ''}></div></label>
+      <label class="login-field"><span>${reset ? '新密码' : '管理员密码'}</span><div class="login-input"><svg class="ic ic-14"><use href="#i-lock"/></svg><input id="setupPass" type="password" placeholder="至少 12 个字符"></div></label>
       <label class="login-field"><span>确认密码</span><div class="login-input"><svg class="ic ic-14"><use href="#i-lock"/></svg><input id="setupConfirm" type="password" placeholder="再次输入"></div></label>
-      <label class="login-field"><span>监听端口</span><div class="login-input"><svg class="ic ic-14"><use href="#i-server"/></svg><input id="setupPort" type="number" min="1" max="65535" value="${esc(status.port || 1008)}"></div></label>
-      <div class="login-hint"><i class="dot ok"></i>密码只保存在本机，8000 为内部服务保留</div>
+      ${reset ? '' : `<label class="login-field"><span>监听端口</span><div class="login-input"><svg class="ic ic-14"><use href="#i-server"/></svg><input id="setupPort" type="number" min="1" max="65535" value="${esc(status.port || 1008)}"></div></label>`}
+      <div class="login-hint"><i class="dot ok"></i>${reset ? '重置会先停止本地服务，随后自动重新启动' : '密码只保存在本机，8000 为内部服务保留'}</div>
     </div>`;
     openModal({
       title: '', hideHead: true, size: 'sm', bodyClass: 'flush', body,
-      footer: `<button type="button" class="btn ghost" data-close>取消</button><button type="button" class="btn primary" id="setupSubmit">保存并启动</button>`,
+      footer: `<button type="button" class="btn ghost" data-close>取消</button><button type="button" class="btn primary" id="setupSubmit">${reset ? '重置密码' : '保存并启动'}</button>`,
       onMount(root) {
         root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
         const submit = root.querySelector('#setupSubmit');
@@ -123,41 +133,80 @@
           const username = root.querySelector('#setupUser').value.trim();
           const password = root.querySelector('#setupPass').value;
           const confirmPassword = root.querySelector('#setupConfirm').value;
-          const port = Number(root.querySelector('#setupPort').value);
+          const portInput = root.querySelector('#setupPort');
+          const port = portInput ? Number(portInput.value) : Number(status.port || 1008);
           if (!username || password.length < 12 || password !== confirmPassword || !Number.isInteger(port) || port < 1 || port > 65535 || port === 8000) {
             toast('请检查用户名、密码与端口', 'warn');
             return;
           }
           setupBusy = true;
           submit.disabled = true;
-          submit.textContent = '正在配置…';
+          submit.textContent = reset ? '正在重置…' : '正在配置…';
           try {
             requireNative();
-            const result = await api.invoke('initialize_local', { input: { username, password, confirmPassword, port } });
+            const result = reset
+              ? await api.invoke('reset_local_password', { input: { username, password, confirmPassword, port } })
+              : await api.invoke('initialize_local', { input: { username, password, confirmPassword, port } });
             api.setPort(result.port || port);
             closeModal();
-            toast('配置完成，正在启动服务');
-            await waitForReady();
+            toast(reset ? '密码已重置，正在启动服务' : '配置完成，正在启动服务');
+            try { await api.invoke('start_local'); } catch (error) { /* 启动失败由状态轮询提示 */ }
+            const ready = await waitForReady();
+            if (ready) {
+              showLogin(reset ? '密码已重置，请使用新密码登录' : '本地服务已就绪', true, username);
+            } else {
+              showLogin('本地服务未能启动，请点击“启动本地服务”重试', false, username);
+              setServiceButton(true);
+            }
           } catch (error) {
-            toast(error.message || '首次配置失败', 'danger');
+            console.error('reset/setup failed', error);
+            toast(error.message || (reset ? '重置密码失败' : '首次配置失败'), 'danger');
           } finally {
             setupBusy = false;
             submit.disabled = false;
-            submit.textContent = '保存并启动';
+            submit.textContent = reset ? '重置密码' : '保存并启动';
           }
         });
       }
     });
   }
+  async function openResetWizard() {
+    if (!native) { toast('浏览器预览无法重置本机密码', 'warn'); return; }
+    try {
+      const status = await api.invoke('local_status');
+      showSetupWizard(status, 'reset');
+    } catch (error) {
+      toast(error.message || '无法读取本机配置', 'danger');
+    }
+  }
+  async function startLocalService() {
+    const button = $el('#startServiceBtn');
+    if (button) { button.disabled = true; button.textContent = '正在启动…'; }
+    setLoginStatus('正在启动本地服务…', false);
+    try {
+      await api.invoke('start_local');
+      const ready = await waitForReady();
+      if (ready) {
+        showLogin('本地服务已就绪', true, ready.username);
+        toast('本地服务已启动');
+      } else {
+        setLoginStatus('本地服务启动失败，请检查 runtime/logs 后重试', false);
+        setServiceButton(true);
+      }
+    } catch (error) {
+      setLoginStatus(error.message || '本地服务启动失败', false);
+      setServiceButton(true);
+    } finally {
+      if (button) { button.disabled = false; button.textContent = '启动本地服务'; }
+    }
+  }
   async function waitForReady() {
     for (let attempt = 0; attempt < 90; attempt += 1) {
       const status = await api.invoke('local_status');
-      if (status.phase === 'ready') { api.setPort(status.port); showLogin(); return status; }
-      if (status.phase === 'error') { setLoginStatus(status.message || '服务启动失败', false); break; }
+      if (status.phase === 'ready') { api.setPort(status.port); return status; }
+      if (status.phase === 'error') { return null; }
       await new Promise((resolve) => setTimeout(resolve, 1000));
     }
-    showLogin();
-    setLoginStatus('服务尚未就绪，请稍后重试', false);
     return null;
   }
   async function enterApp(me) {
@@ -184,17 +233,36 @@
     const button = $el('#loginBtn');
     if (button) { button.disabled = true; button.textContent = '正在登录…'; }
     try {
+      if (native) {
+        const status = await api.invoke('local_status');
+        if (status.phase !== 'ready') {
+          setLoginStatus('本地服务未启动，正在启动…', false);
+          try { await api.invoke('start_local'); } catch (error) { /* 统一由等待结果提示 */ }
+          const ready = await waitForReady();
+          if (!ready) throw new Error('本地服务未能启动，请点击“启动本地服务”重试');
+        }
+      }
       api.clearToken();
       const data = await api.request('/v1/auth/login', { method: 'POST', body: { username, password } });
       if (!data?.token) throw new Error('登录结果不完整');
       api.setToken(data.token, keep);
       const me = await api.request('/v1/auth/me');
       await enterApp(me);
+      setServiceButton(false);
       toast('已登录 · 欢迎回来');
     } catch (error) {
       api.clearToken();
-      toast(error.message || '登录失败', 'danger');
-      setLoginStatus(error.message || '登录失败', false);
+      const message = error?.message || '登录失败';
+      const offline = /Failed to fetch|NetworkError|无法连接|Load failed/i.test(message);
+      if (offline) {
+        setLoginStatus('无法连接本地服务，请点击“启动本地服务”', false);
+        setServiceButton(true);
+        toast('无法连接本地服务', 'danger');
+      } else {
+        toast(message, 'danger');
+        setLoginStatus(message, false);
+        setServiceButton(native);
+      }
     } finally {
       const pass = $el('#loginPass');
       if (pass) pass.value = '';
@@ -1653,7 +1721,6 @@
       @keyframes caret { 50% { opacity: 0; } }
       .answer-cites .cite { margin-left: 2px; }
       .test-result.danger { color: var(--danger); }
-      .win-controls { display: none !important; }
       #loginLayer .login-hint { color: var(--text-3); }
     `;
     document.head.appendChild(style);
@@ -1872,8 +1939,7 @@
     health.length = 0;
     donutData.length = 0;
     favoriteDocs.clear();
-    const win = $el('.win-controls');
-    if (win) win.remove();
+    const win = $el('.win-controls'); // 保留原型自绘窗口按钮；内嵌窗口无系统边框。
     if (native) {
       try {
         const status = await api.invoke('local_status');
@@ -1881,19 +1947,26 @@
         applyService(status, null);
         if (!status.configured) { showSetupWizard(status); return; }
         if (status.phase !== 'ready') {
-          showLogin();
-          setLoginStatus(status.phase === 'starting' ? '服务正在启动…' : '服务未启动，正在尝试启动…', false);
-          try { await api.invoke('start_local'); } catch (error) { /* 启动失败保留登录提示 */ }
-          await waitForReady();
+          showLogin(status.message || '服务未启动，正在尝试启动…', false, status.username);
+          setServiceButton(true);
+          try { await api.invoke('start_local'); } catch (error) { /* 启动失败由等待结果提示 */ }
+          const ready = await waitForReady();
+          if (ready) { showLogin('本地服务已就绪', true, ready.username); }
+          else {
+            setLoginStatus('本地服务启动失败，请点击“启动本地服务”重试', false);
+            setServiceButton(true);
+          }
           return;
         }
+        showLogin('本地服务已就绪', true, status.username);
       } catch (error) {
-        showLogin();
-        setLoginStatus(error.message || '无法读取本机服务状态', false);
+        showLogin(error.message || '无法读取本机服务状态', false);
+        setServiceButton(true);
         return;
       }
     } else {
       applyService({ phase: 'ready', port: api.currentPort() }, null);
+      showLogin('浏览器预览：请确认网关已启动', true);
     }
     if (api.getToken()) {
       try {
@@ -1902,16 +1975,51 @@
         return;
       } catch (error) { api.clearToken(); }
     }
-    showLogin();
+  }
+  function wireWindowControls() {
+    const controls = $el('.win-controls');
+    if (!native) { controls?.remove(); return; }
+    if (!controls) return;
+    if (controls.parentElement !== document.body) document.body.appendChild(controls); // 提升到登录遮罩之上
+    controls.querySelectorAll('.win-btn').forEach((button) => {
+      button.addEventListener('click', async () => {
+        const action = button.dataset.win;
+        try {
+          if (action === 'min') await api.invoke('window_minimize');
+          else if (action === 'max') {
+            await api.invoke('window_toggle_maximize');
+            $el('.app-window')?.classList.toggle('is-maximized');
+          } else if (action === 'close') await api.invoke('window_close');
+        } catch (error) { toast(error.message || '窗口操作失败', 'danger'); }
+      });
+    });
+    const bar = $el('.titlebar');
+    if (bar) {
+      bar.addEventListener('mousedown', (event) => {
+        if (event.button !== 0 || event.target.closest('button,input,a,select,textarea')) return;
+        api.invoke('window_start_drag').catch(() => { /* 拖动失败不阻断界面 */ });
+      });
+      bar.addEventListener('dblclick', (event) => {
+        if (event.target.closest('button,input,a,select,textarea')) return;
+        api.invoke('window_toggle_maximize').then(() => { $el('.app-window')?.classList.toggle('is-maximized'); }).catch(() => {});
+      });
+    }
   }
 
   document.addEventListener('DOMContentLoaded', () => {
     wireStaticButtons();
     wireExtraDelegates();
+    wireWindowControls();
+    $el('#startServiceBtn')?.addEventListener('click', startLocalService);
+    const reset = $el('#resetPwdBtn');
+    if (reset) reset.addEventListener('click', (event) => {
+      event.preventDefault();
+      openResetWizard();
+    });
     bootstrap().catch((error) => {
       console.error(error);
-      showLogin();
-      setLoginStatus(error.message || '初始化失败', false);
+      showLogin(error.message || '初始化失败', false);
+      setServiceButton(native);
     });
   });
 })();

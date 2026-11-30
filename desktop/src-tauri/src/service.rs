@@ -163,6 +163,13 @@ pub async fn restart_local(state: State<'_, ServiceManager>) -> Result<ServiceSt
     dispatch(manager, "start", b"{}".to_vec()).await.map_err(|error| format!("启动服务失败：{error}"))
 } // 结束重启命令。
 
+#[tauri::command] // 本地管理员忘记密码时的受控重置入口。
+pub async fn reset_local_password(mut input: SetupInput, state: State<'_, ServiceManager>) -> Result<ServiceStatus, String> { // 密码同样只经标准输入。
+    let payload = serde_json::to_vec(&input).map_err(|_| "重置输入格式无效。".to_string())?; // 序列化到待写标准输入的内存缓冲。
+    input.password.clear(); input.confirm_password.clear(); // 不在异步任务保留输入字段。
+    dispatch(state.inner().clone(), "reset-password", payload).await // helper 验证账号后只替换散列。
+} // 重置密码命令结束。
+
 #[tauri::command] // 打开固定应用目录，不接受任意路径。
 pub async fn open_path(target: String, state: State<'_, ServiceManager>) -> Result<(), String> { // 目标只能是 logs、data、db、index。
     let relative = match target.as_str() { // 白名单映射到便携根目录下的固定位置。
