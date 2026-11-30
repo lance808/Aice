@@ -699,10 +699,11 @@
         <form id="loginForm" autocomplete="off">
           <label class="login-field"><span>账户</span><div class="login-input"><svg class="ic ic-14"><use href="#i-user"/></svg><input id="loginUser" type="text" value="admin" spellcheck="false"></div></label>
           <label class="login-field"><span>密码</span><div class="login-input"><svg class="ic ic-14"><use href="#i-lock"/></svg><input id="loginPass" type="password" value="aice-local" spellcheck="false"><button type="button" class="mini-icon in-input" data-eye="loginPass"><svg class="ic ic-12"><use href="#i-eye"/></svg></button></div></label>
-          <div class="login-row"><label class="check"><input type="checkbox" checked><i></i><span>保持登录</span></label><button type="button" class="link-btn" id="forgotBtn">忘记密码？</button></div>
+          <div class="login-row"><label class="check"><input type="checkbox" checked><i></i><span>保持登录</span></label><button type="button" class="link-btn" id="resetPwdBtn">忘记密码？</button></div>
           <button type="submit" class="login-submit" id="loginBtn">进入工作台</button>
         </form>
         <div class="login-status"><i class="dot ok"></i><span>本地服务运行中</span><b>127.0.0.1:1008</b></div>
+        <button type="button" class="link-btn login-service-btn" id="startServiceBtn" hidden>启动本地服务</button>
         <div class="login-hint"><i class="dot ok"></i>演示环境 · 任意凭据可登录</div>
         <div class="login-foot"><span>127.0.0.1:1008</span><span>v0.9.0</span></div>
       </div>

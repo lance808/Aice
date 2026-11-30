@@ -111,7 +111,12 @@
 
   function invoke(command, args) {
     if (typeof window.__TAURI_INTERNALS__?.invoke !== 'function') return Promise.reject(new Error('当前环境不支持桌面命令'));
-    return window.__TAURI_INTERNALS__.invoke(command, args);
+    return window.__TAURI_INTERNALS__.invoke(command, args).catch((error) => {
+      if (error instanceof Error) throw error;
+      const failure = new Error(typeof error === 'string' ? error : (error?.message || '桌面命令执行失败'));
+      failure.cause = error;
+      throw failure;
+    });
   }
 
   window.AiceAPI = { request, chatStream, invoke, setPort, currentPort, getBase, getToken, setToken, clearToken };

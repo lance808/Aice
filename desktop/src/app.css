@@ -4,7 +4,8 @@
    ============================================================ */
 
 *, *::before, *::after { box-sizing: border-box; }
-html, body { height: 100%; }
+html, body { height: 100%; width: 100%; }
+html { background: var(--canvas); }
 
 :root {
   --font: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", system-ui, sans-serif;
@@ -106,20 +107,13 @@ body {
   font-size: 13px;
   line-height: 1.5;
   color: var(--text);
-  background:
-    radial-gradient(900px 620px at 82% 4%, var(--desk-glow-1), transparent 62%),
-    radial-gradient(760px 520px at 10% 92%, var(--desk-glow-2), transparent 64%),
-    linear-gradient(135deg, var(--desk), color-mix(in srgb, var(--desk) 78%, #ffffff));
+  background: var(--canvas);
   overflow: hidden;
   -webkit-font-smoothing: antialiased;
 }
 
-[data-theme="dark"] body {
-  background:
-    radial-gradient(900px 620px at 82% 4%, var(--desk-glow-1), transparent 62%),
-    radial-gradient(760px 520px at 10% 92%, var(--desk-glow-2), transparent 64%),
-    linear-gradient(135deg, var(--desk), #05080d);
-}
+/* 窗口圆角由 Windows 11 绘制，页面背景与窗口同色，避免圆角处透出桌面渐变 */
+[data-theme="dark"] body { background: var(--canvas); }
 
 button, input, textarea, select { font: inherit; color: inherit; }
 button { cursor: pointer; border: 0; background: none; }
@@ -138,25 +132,33 @@ svg.ic-14 { width: 14px; height: 14px; }
    桌面与窗口
    ============================================================ */
 .desktop {
-  height: 100%;
-  padding: 18px;
+  position: fixed;
+  inset: 0;
+  padding: 0;
+  margin: 0;
   display: flex;
-  align-items: center;
-  justify-content: center;
+  align-items: stretch;
+  justify-content: flex-start;
+  overflow: hidden;
+  background: var(--canvas);
 }
 
 .app-window {
   position: relative;
+  flex: 1 1 auto;
   width: 100%;
   height: 100%;
-  max-width: 1600px;
-  max-height: 1020px;
+  min-width: 0;
+  min-height: 0;
+  max-width: none;
+  max-height: none;
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  border-radius: 14px;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
   background: var(--canvas);
-  box-shadow: var(--shadow-window);
   isolation: isolate;
 }
 
@@ -165,7 +167,7 @@ svg.ic-14 { width: 14px; height: 14px; }
 
 /* ---------- 标题栏 ---------- */
 .titlebar {
-  height: 40px;
+  height: 42px;
   flex: none;
   display: flex;
   align-items: center;
@@ -233,7 +235,7 @@ svg.ic-14 { width: 14px; height: 14px; }
   color: #5b667c; font-size: 10.5px; letter-spacing: .02em;
   overflow: hidden; white-space: nowrap;
 }
-.tb-right { display: flex; align-items: center; height: 100%; }
+.tb-right { display: flex; align-items: center; height: 100%; margin-right: 138px; }
 .tb-service {
   display: flex; align-items: center; gap: 6px;
   height: 22px; padding: 0 8px; margin-right: 8px;
@@ -243,7 +245,13 @@ svg.ic-14 { width: 14px; height: 14px; }
 .tb-service i { width: 6px; height: 6px; border-radius: 50%; background: #1fc49a; box-shadow: 0 0 0 3px rgba(31,196,154,.12); }
 .tb-service.is-stopped i { background: #e06666; box-shadow: 0 0 0 3px rgba(224,102,102,.12); }
 
-.win-controls { display: flex; height: 100%; }
+/* bridge.js 会把 .win-controls 提到 body 下，因此只能 fixed 定位；
+   高度与标题栏一致（42px），hover 红块正好贴到标题栏底边，不会溢出。 */
+.win-controls {
+  display: flex; align-items: stretch;
+  position: fixed; top: 0; right: 0; z-index: 100;
+  height: 42px;
+}
 .win-btn {
   width: 44px; height: 100%; display: flex; align-items: center; justify-content: center;
   color: #8b96ab; border-radius: 0;
@@ -643,8 +651,8 @@ svg.ic-14 { width: 14px; height: 14px; }
 .chart-wrap svg { display: block; width: 100%; height: 100%; overflow: visible; }
 
 .health-card { display: flex; flex-direction: column; overflow: hidden; }
-.health-list { flex: 1; min-height: 0; list-style: none; margin: 0; padding: 4px 15px; display: flex; flex-direction: column; justify-content: center; }
-.health-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 0; border-bottom: 1px dashed var(--line-soft); font-size: 11px; }
+.health-list { flex: 1; min-height: 0; list-style: none; margin: 0; padding: 4px 15px; display: flex; flex-direction: column; justify-content: center; overflow: auto; }
+.health-row { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 0; border-bottom: 1px dashed var(--line-soft); font-size: 11px; }
 .health-row:last-child { border-bottom: 0; }
 .health-left { display: flex; align-items: center; gap: 7px; min-width: 0; }
 .health-left span { color: var(--text-2); }
@@ -667,7 +675,7 @@ svg.ic-14 { width: 14px; height: 14px; }
 .account-strip .chev { color: var(--text-4); }
 
 .storage-card { display: flex; flex-direction: column; overflow: hidden; }
-.storage-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 130px minmax(0, 1fr); align-items: center; gap: 8px; padding: 4px 14px 2px 10px; }
+.storage-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 130px minmax(0, 1fr); align-items: center; gap: 8px; padding: 4px 14px 2px 10px; overflow: hidden; }
 .donut { position: relative; width: 100%; height: 100%; min-height: 90px; display: flex; align-items: center; justify-content: center; }
 .donut svg { width: 100%; height: 100%; max-height: 132px; overflow: visible; }
 .legend { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 9px; }
@@ -1355,8 +1363,6 @@ tr:hover .row-go { background: var(--accent-soft); color: var(--accent); }
    响应高度
    ============================================================ */
 @media (max-height: 840px) {
-  .desktop { padding: 12px; }
-  .titlebar { height: 36px; }
   .topbar { height: 56px; padding: 0 18px; }
   .page-heading h1 { font-size: 18px; }
   .page-host { padding: 12px 16px 14px; }
@@ -1869,4 +1875,22 @@ kbd.cmd-arrow { font-family: var(--font); font-size: 8.5px; color: var(--text-4)
 @keyframes aice-caret { 50% { opacity: 0; } }
 .answer-cites .cite { margin-left: 2px; }
 .test-result.danger { color: var(--danger); }
-.win-controls { display: none !important; }
+
+.login-service-btn { display: block; margin: 8px auto 0; }
+.login-service-btn[hidden] { display: none; }
+
+/* ============================================================
+   自适应窗口：窄/矮尺寸下保证内容不被压缩重叠
+   ============================================================ */
+@media (max-height: 800px) {
+  .page-host { overflow: auto; }
+  .home { min-height: 596px; }
+}
+
+@media (max-width: 960px) {
+  .home-grid { grid-template-columns: minmax(0, 1fr); }
+  .home { min-height: 1180px; }
+  .page-host { overflow: auto; }
+  .service-main { grid-template-columns: minmax(0, 1fr) 200px; }
+}
+

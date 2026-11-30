@@ -8,7 +8,6 @@
 | --- | --- |
 | [package.json](./package.json) | 提供桌面开发、发布与纯 JS 测试命令，只依赖 Tauri CLI。 |
 | [index.html](./src/index.html) | 登录、知识目录与问答、内容审阅、运行维护三个页面区块及静态预览 CSP。 |
-| [styles.css](./src/styles.css) | 中文桌面布局、响应式网格、并排差异和冲突标识。 |
 | [app.js](./src/app.js) | 会话、白名单 API 请求、目录文件正文读取、审批、POST 事件流、任务轮询与统一错误处理。 |
 | [helpers.js](./src/helpers.js) | 可独立测试的本机地址校验、UTF8 事件流解析、真实引用与任务结果格式化、审阅正文与状态兼容及有计算预算的逐行差异算法。 |
 | [helpers.test.js](./tests/helpers.test.js) | 验证真实引用定位与任务嵌套结果、审阅协议、地址绕过拒绝、跨包中文、多种换行、流尾部、损坏编码、恶意 HTML 原文和差异回退。 |
