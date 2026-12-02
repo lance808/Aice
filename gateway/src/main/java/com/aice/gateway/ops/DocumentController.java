@@ -76,6 +76,11 @@ public class DocumentController {
         return ApiResponse.ok(documents.reindexOne(user(request), id));
     }
 
+    @DeleteMapping("/v1/documents/{id}") // 人工直接删除文档
+    public ApiResponse<Map<String, Object>> delete(HttpServletRequest request, @PathVariable String id) {
+        return ApiResponse.ok(documents.deleteDirect(user(request), id));
+    }
+
     @PostMapping("/v1/documents/import") // 人工直接导入：写文件、提交 Git、排队索引
     public ApiResponse<Map<String, Object>> importDirect(HttpServletRequest request,
             @RequestBody(required = false) ImportRequest body) {

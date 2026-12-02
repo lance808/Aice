@@ -195,6 +195,67 @@ public class DocumentCatalogService {
         }
     }
 
+    public Map<String, Object> deleteDirect(long userId, String id) {
+        Map<String, Object> document = get(userId, id); // 先验证归属与存在
+        String space = String.valueOf(document.get("space"));
+        String path = String.valueOf(document.get("path"));
+        Path target = paths.target(space, path);
+        if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+            throw new HttpException(404, 40482, "文档不存在");
+        }
+        String original = null;
+        String commit = null;
+        String head = null;
+        GitExecutor.Lease lease = null;
+        try {
+            original = Files.readString(target, StandardCharsets.UTF_8);
+            head = git.head();
+            lease = git.lock();
+            git.clean();
+            Files.delete(target);
+            git.onlyTargetDeleted(target);
+            commit = git.commit(target, "delete-" + UUID.randomUUID().toString().substring(0, 12));
+        } catch (IOException error) {
+            if (original != null && !Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+                try {
+                    Files.writeString(target, original, StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+                } catch (IOException ignored) {
+                    // 恢复失败不能覆盖原始错误
+                }
+            }
+            try {
+                if (head != null) {
+                    git.unstage(target, head);
+                }
+            } catch (IOException ignored) {
+                // 尽力恢复索引，不掩盖原始失败
+            }
+            throw new HttpException(500, 50072, "删除文档失败");
+        } finally {
+            if (lease != null) {
+                try {
+                    lease.close();
+                } catch (IOException e) {
+                    // Handle the exception appropriately
+                }
+            }
+        }
+        jdbc.update("DELETE FROM document_favorite WHERE user_id=? AND document_id=?", userId, id);
+        jdbc.update("DELETE FROM document_meta WHERE user_id=? AND id=?", userId, id);
+        changes.record(userId, "HUMAN", "人工", "直接删除文档", path, "SUCCESS", commit, ChangeLogService.TYPE_WRITE, "人工确认删除并提交 Git", null);
+        try {
+            reindex.start(userId, space, false);
+        } catch (RuntimeException ignored) {
+            // 索引排队失败不影响已完成的删除提交
+        }
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("id", id);
+        result.put("path", path);
+        result.put("status", "DELETED");
+        result.put("commitHash", commit);
+        return result;
+    }
+
     public Map<String, Object> reindexOne(long userId, String id) {
         Map<String, Object> document = get(userId, id);
         String space = String.valueOf(document.get("space"));

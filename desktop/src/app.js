@@ -21,11 +21,11 @@ const state = {
     port: 1008,
     appliedPort: 1008,
     pending: false,
-    startedAt: Date.now() - (2 * 60 + 41) * 60000,
-    pid: 4820,
-    memory: '186 MB',
-    latency: '18 ms',
-    rpm: 24
+    startedAt: Date.now(),
+    pid: 0,
+    memory: '—',
+    latency: '—',
+    rpm: 0
   },
   trendDays: 14,
   currentConv: 'c1',
@@ -312,11 +312,23 @@ const health = [
   { name: '云端模型', version: '未配置 API Key', state: 'warn', text: '待配置', action: 'models' }
 ];
 
-const donutData = [
-  { label: '个人', value: 5360, color: 'var(--teal)' },
-  { label: '工作', value: 5170, color: 'var(--accent)' },
-  { label: '资料', value: 1950, color: 'var(--amber)' }
-];
+const donutData = [];
+
+/* 原型数组只保留结构，登录后全部由 bridge.js 用真实接口数据重建。 */
+conversations.length = 0;
+docs.length = 0;
+favoriteDocs.clear();
+approvals.length = 0;
+tools.length = 0;
+calls.length = 0;
+logs.length = 0;
+models.length = 0;
+personas.length = 0;
+health.length = 0;
+donutData.length = 0;
+TREND_DATA[7] = [0, 0, 0, 0, 0, 0, 0];
+TREND_DATA[14] = Array(14).fill(0);
+TREND_DATA[30] = Array(30).fill(0);
 
 /* ---------------- 工具函数 ---------------- */
 function escapeHTML(s) {
@@ -488,7 +500,7 @@ function openLogin() {
   layer.style.display = '';
   layer.classList.remove('is-hidden');
   state.loggedIn = false;
-  setTimeout(() => { const u = $('#loginUser'); if (u) u.focus(); }, 250);
+  setTimeout(() => { const u = $('#loginUser'); const p = $('#loginPass'); if (u && !u.value) u.focus(); else if (p) p.focus(); }, 250);
 }
 
 function completeLogin() {
@@ -599,7 +611,7 @@ function renderService() {
   if ($('#svcStateHint')) $('#svcStateHint').textContent = running ? (s.pending ? '端口变更，等待重启生效' : '已稳定运行') : '服务未启动';
   if ($('#svcOrb')) $('#svcOrb').classList.toggle('is-stopped', !running || s.starting);
   if ($('#svcRpm')) $('#svcRpm').textContent = running ? s.rpm : 0;
-  if ($('#svcSpark')) sparkline($('#svcSpark'), running ? [12,18,15,24,21,28,25,27,22,24,30,26,32,28] : [0,0,0,0,0,0,0,0], 'var(--accent)', 'svc');
+  if ($('#svcSpark')) $('#svcSpark').innerHTML = '';
   if ($('#svcEndpoint')) $('#svcEndpoint').textContent = `http://127.0.0.1:${s.port}`;
   const copyBtn = $('[data-copy^="http://127.0.0.1"]');
   if (copyBtn) copyBtn.dataset.copy = `http://127.0.0.1:${s.port}`;
@@ -654,10 +666,11 @@ function renderDonut() {
   const el = $('#donutChart');
   if (!el) return;
   const total = donutData.reduce((a, b) => a + b.value, 0);
+  const safeTotal = total || 1;
   const r = 54, cx = 80, cy = 80, circumference = 2 * Math.PI * r;
   let offset = 0;
   const arcs = donutData.map((d, i) => {
-    const len = (d.value / total) * circumference;
+    const len = (d.value / safeTotal) * circumference;
     const arc = `<circle class="donut-seg" data-idx="${i}" cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${d.color}" stroke-width="15" stroke-dasharray="${Math.max(0, len - 3)} ${circumference - Math.max(0, len - 3)}" stroke-dashoffset="${-offset}" transform="rotate(-90 ${cx} ${cy})" stroke-linecap="butt" style="cursor:pointer"/>`;
     offset += len;
     return arc;
@@ -665,12 +678,12 @@ function renderDonut() {
   el.innerHTML = `<svg viewBox="0 0 160 160">
     <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="var(--panel-3)" stroke-width="15"/>
     ${arcs}
-    <text class="donut-value" x="80" y="76" text-anchor="middle" style="font-family:var(--font);font-size:17px;font-weight:700;fill:var(--text);letter-spacing:-.03em">12,480</text>
+    <text class="donut-value" x="80" y="76" text-anchor="middle" style="font-family:var(--font);font-size:17px;font-weight:700;fill:var(--text);letter-spacing:-.03em">0</text>
     <text class="donut-label" x="80" y="92" text-anchor="middle" style="font-family:var(--font);font-size:8.5px;fill:var(--text-3);letter-spacing:.08em">检索块</text>
   </svg>`;
   const legend = $('#donutLegend');
   if (legend) {
-    legend.innerHTML = donutData.map((d, i) => `<li data-donut="${i}"><i style="background:${d.color}"></i><span>${d.label}</span><b>${money(d.value)}</b><em>${Math.round(d.value / total * 100)}%</em></li>`).join('');
+    legend.innerHTML = donutData.map((d, i) => `<li data-donut="${i}"><i style="background:${d.color}"></i><span>${d.label}</span><b>${money(d.value)}</b><em>${Math.round(d.value / safeTotal * 100)}%</em></li>`).join('');
   }
   const valueEl = el.querySelector('.donut-value');
   const labelEl = el.querySelector('.donut-label');
@@ -684,7 +697,7 @@ function renderDonut() {
     }
     const d = donutData[idx];
     valueEl.textContent = money(d.value);
-    labelEl.textContent = `${d.label} · ${Math.round(d.value / total * 100)}%`;
+    labelEl.textContent = `${d.label} · ${Math.round(d.value / safeTotal * 100)}%`;
     segs.forEach((s, i) => {
       s.setAttribute('stroke-width', i === idx ? '18' : '13');
       s.style.opacity = i === idx ? '1' : '.55';
@@ -734,7 +747,7 @@ function renderTrendChart() {
   const h = Math.max(120, el.clientHeight || 180);
   const pad = { l: 30, r: 10, t: 10, b: 20 };
   const max = Math.max(...values);
-  const yMax = Math.ceil(max / 10) * 10;
+  const yMax = Math.max(1, Math.ceil(max / 10) * 10);
   const plotW = w - pad.l - pad.r;
   const plotH = h - pad.t - pad.b;
   const pts = values.map((v, i) => ({
@@ -825,7 +838,7 @@ function syncComposerState() {
   if (send) send.disabled = busy || !input || !input.value.trim();
   const token = $('#composerToken');
   if (token) token.textContent = busy ? '生成中…' : '本地 · 32K';
-  const modelName = defaultModel()?.name || 'Qwen2.5-14B';
+  const modelName = defaultModel()?.name || '未配置模型';
   if ($('#composerModel')) $('#composerModel').textContent = modelName;
 }
 
@@ -833,7 +846,7 @@ function renderChat() {
   const scroll = $('#chatScroll');
   if (!scroll) return;
   const conv = conversations.find((c) => c.id === state.currentConv);
-  const modelName = defaultModel()?.name || 'Qwen2.5-14B';
+  const modelName = defaultModel()?.name || '未配置模型';
   if (!conv) {
     $('#chatTitle').textContent = '新对话';
     $('#chatMetaText').textContent = '未开始';
@@ -2618,16 +2631,9 @@ function animateKpisFromZero() {
 function updateLiveStats() {
   const s = state.service;
   if (!s.running) return;
-  s.rpm = 16 + Math.floor(Math.random() * 18);
-  s.latency = `${11 + Math.floor(Math.random() * 14)} ms`;
+  if ($('#svcUptime')) $('#svcUptime').textContent = formatDuration(Date.now() - s.startedAt);
   if ($('#svcRpm')) $('#svcRpm').textContent = s.rpm;
   if ($('#svcLatency')) $('#svcLatency').textContent = s.latency;
-  if ($('#svcUptime')) $('#svcUptime').textContent = formatDuration(Date.now() - s.startedAt);
-  if ($('#svcSpark')) {
-    const vals = Array.from({ length: 14 }, () => 12 + Math.floor(Math.random() * 20));
-    vals[vals.length - 1] = s.rpm;
-    sparkline($('#svcSpark'), vals, 'var(--accent)', 'svc');
-  }
 }
 
 function renderAll() {
@@ -2701,7 +2707,7 @@ function init() {
     }, 150);
   }
   if (state.view === 'home') setTimeout(renderTrendChart, 80);
-  if (!state.loggedIn) setTimeout(() => $('#loginUser')?.focus(), 350);
+  if (!state.loggedIn) setTimeout(() => { const u = $('#loginUser'); const p = $('#loginPass'); if (u && !u.value) u.focus(); else if (p) p.focus(); }, 350);
   setInterval(updateClock, 20000);
   setInterval(updateLiveStats, 5200);
   if (window.ResizeObserver) {
