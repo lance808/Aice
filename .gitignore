@@ -1,5 +1,4 @@
-docs/问题
-docs/计划
+docs/
 
 # 记忆树是独立 Git 仓库（有自己的 .git），不纳入本仓库跟踪
 memory-vault/

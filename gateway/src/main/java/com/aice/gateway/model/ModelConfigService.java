@@ -1,5 +1,6 @@
 package com.aice.gateway.model; // 模型配置管理与问答上游解析
 import com.aice.gateway.common.HttpException; // 复用统一业务异常
+import com.fasterxml.jackson.databind.JsonNode; // 解析 OpenAI 兼容模型列表
 import com.fasterxml.jackson.databind.ObjectMapper; // 序列化模型能力供轻量接口使用
 import java.net.URI; // 校验 OpenAI 兼容地址
 import java.net.http.HttpClient; // 使用真实连接测试
@@ -200,6 +201,68 @@ public class ModelConfigService {
         result.put("latencyMs", elapsed);
         result.put("message", message);
         return result;
+    }
+
+    public Map<String, Object> probe(long userId, Map<String, Object> body) { // 识别上游可用模型，供“识别上游模型”按钮使用
+        String base = text(body.get("baseUrl"));
+        String id = text(body.get("id"));
+        String key = text(body.get("apiKey"));
+        if (base.isBlank() && !id.isBlank()) {
+            base = text(get(userId, id).get("baseUrl"));
+        }
+        if (base.isBlank()) {
+            throw new HttpException(400, 40001, "API 地址不能为空");
+        }
+        if (key.isBlank() && !id.isBlank()) {
+            try {
+                key = jdbc.queryForObject("SELECT api_key FROM model_config WHERE user_id=? AND id=?", String.class, userId, id);
+            } catch (RuntimeException ignored) {
+                key = "";
+            }
+        }
+        String address = validatedBase(base, false);
+        try {
+            HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(address + "/models")).timeout(Duration.ofSeconds(8)).GET();
+            if (key != null && !key.isBlank()) {
+                builder.header("Authorization", "Bearer " + key);
+            }
+            HttpResponse<String> response = http.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() < 200 || response.statusCode() >= 300) {
+                throw new HttpException(502, 50201, "上游返回 HTTP " + response.statusCode());
+            }
+            JsonNode root = json.readTree(response.body());
+            List<String> models = new ArrayList<>();
+            JsonNode data = root == null ? null : root.get("data");
+            if (data != null && data.isArray()) {
+                for (JsonNode node : data) {
+                    String name = node.path("id").asText("");
+                    if (!name.isBlank() && !models.contains(name)) {
+                        models.add(name);
+                    }
+                }
+            }
+            JsonNode nativeModels = root == null ? null : root.get("models");
+            if (nativeModels != null && nativeModels.isArray()) {
+                for (JsonNode node : nativeModels) {
+                    String name = node.path("name").asText(node.path("model").asText(""));
+                    if (!name.isBlank() && !models.contains(name)) {
+                        models.add(name);
+                    }
+                }
+            }
+            Map<String, Object> result = new LinkedHashMap<>();
+            result.put("models", models);
+            result.put("count", models.size());
+            result.put("baseUrl", address);
+            return result;
+        } catch (HttpException error) {
+            throw error;
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            throw new HttpException(502, 50202, "识别被中断");
+        } catch (Exception error) {
+            throw new HttpException(502, 50203, "无法读取上游模型列表");
+        }
     }
 
     public Map<String, Object> stats(long userId, String id) { // 用问答审计聚合调用数据

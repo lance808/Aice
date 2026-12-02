@@ -42,6 +42,14 @@ public class ModelAdminController {
         return ApiResponse.ok(models.update(user(request), id, body));
     }
 
+    @PostMapping("/v1/models/probe") // 识别上游可用模型
+    public ApiResponse<Map<String, Object>> probe(HttpServletRequest request, @RequestBody(required = false) Map<String, Object> body) {
+        if (body == null) {
+            throw new HttpException(400, 40001, "请求不能为空");
+        }
+        return ApiResponse.ok(models.probe(user(request), body));
+    }
+
     @DeleteMapping("/v1/models/{id}") // 删除非默认模型
     public ApiResponse<Void> delete(HttpServletRequest request, @PathVariable String id) {
         models.delete(user(request), id);

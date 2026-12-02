@@ -87,6 +87,20 @@ public class GitExecutor { // 不提供任意命令或任意仓库参数的公�
             } // 结束单条状态限制
         } // 结束全部状态检查
     } // 结束单目标变化校验
+    public void onlyTargetDeleted(Path target) throws IOException { // 删除之后只允许目标工作树出现删除项
+        String relative = relative(target); // 以字面路径确定本次唯一允许变化项
+        String output = command(List.of("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"), false); // NUL格式避免中文引号与空格歧义
+        boolean seen = false; // 必须真实检测到目标删除
+        for (String entry : output.split("\\u0000")) { // 每个状态记录必须独立验证
+            if (entry.length() < 4 || !entry.substring(3).equals(relative) || !entry.startsWith(" D ")) { // 本次删除只允许目标工作树删除项
+                throw new IOException("检测到外部工作树或索引变化"); // 不提交夹杂其他用户dirty状态的工作树
+            } // 结束单条状态限制
+            seen = true; // 记录已出现目标删除项
+        } // 结束全部状态检查
+        if (!seen) {
+            throw new IOException("未检测到目标删除项");
+        }
+    }
     public String head() throws IOException { // 允许新初始化且还没有提交的仓库
         Result result = run(List.of("rev-parse", "--verify", "HEAD")); // 只读取本仓库当前提交
         return result.code() == 0 ? result.output().trim() : null; // 空仓库以空HEAD表示

@@ -16,6 +16,29 @@
   let setupBusy = false;
   let serviceTimer = null;
   let notificationsCache = [];
+  let lastQuery = '';
+  let storageCache = {};
+  let docStatsCache = {};
+  let changeStatsCache = {};
+  let toolStatsCache = {};
+  let toolEndpointCache = {};
+  let toolTokenCache = null;
+  let systemInfoCache = {};
+  let vaultFolders = [];
+  let allDocsTotal = 0;
+  let docPage = 1;
+  let logPage = 1;
+  let logTotal = 0;
+  let rpmSamples = [];
+  let lastRpmSampleAt = 0;
+  let modelLatencySamples = [];
+  let modelSamplesId = '';
+  let startPageApplied = false;
+  let docFilterKey = '';
+  let logFilterKey = '';
+  let logSearchTimer = null;
+  const DOC_PAGE_SIZE = 20;
+  const LOG_PAGE_SIZE = 20;
 
   function esc(value) {
     return String(value == null ? '' : value).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -90,16 +113,184 @@
     status.innerHTML = `<i class="dot ${ok ? 'ok' : 'danger'}"></i><span>${esc(text)}</span><b>${esc(api.getBase().replace('http://', ''))}</b>`;
   }
   function showLogin(message, ok = true, username = '') {
+    const already = state.loginShown === true; // 记录登录页是否已经呈现过。
+    clearInterval(bootTimer); // 进入登录页后停止启动进度刷新
     state.loggedIn = false;
+    setBootVisible(false);
     openLogin();
     setLoginStatus(message || '本地服务已就绪', ok);
     setServiceButton(ok === false);
+    setLoginEnabled(ok === true);
     const hint = $el('#loginLayer .login-hint');
     if (hint) hint.textContent = ok ? '使用本机管理员账户登录' : '本地服务未就绪，请先启动服务或重置密码';
     const user = $el('#loginUser');
-    if (user) user.value = username || 'admin';
+    if (user && (!user.value || !already)) user.value = username || 'admin'; // 已输入账户不被状态刷新覆盖。
     const pass = $el('#loginPass');
-    if (pass) pass.value = '';
+    /* 服务状态刷新不重置密码输入，避免用户输入过程中被清空。 */
+    state.loginShown = true;
+    if (ok === true) setTimeout(() => { try { pass?.focus({ preventScroll: true }); } catch (error) { /* 聚焦失败不影响登录 */ } }, 120);
+  }
+  function setLoginEnabled(enabled) {
+    ['#loginUser', '#loginPass'].forEach((selector) => {
+      const input = $el(selector);
+      if (input) input.disabled = !enabled;
+    });
+    const button = $el('#loginBtn');
+    if (button) {
+      button.disabled = !enabled;
+      button.textContent = enabled ? '进入工作台' : '服务未就绪';
+    }
+    const form = $el('#loginForm');
+    if (form) form.classList.toggle('is-locked', !enabled);
+  }
+  const BOOT_STEPS = [
+    { key: 'config', label: '读取本地配置', detail: 'config loaded' },
+    { key: 'env', label: '检查运行环境', detail: 'env ready' },
+    { key: 'db', label: '打开业务数据库', detail: 'sqlite opened' },
+    { key: 'index', label: '加载检索索引', detail: 'index loaded' },
+    { key: 'gateway', label: '启动本地网关', detail: 'gateway listening' },
+    { key: 'ready', label: '等待服务就绪', detail: 'health check ok' },
+  ];
+  let bootShownAt = 0;
+  let bootTimer = null;
+  let bootLastLog = '';
+  let bootStepTimes = [];
+  let bootActiveKey = '';
+  let bootStatus = null;
+  let bootFailed = false;
+  let bootCancelled = false;
+  let bootPhaseKey = '';
+  function setBootVisible(visible) {
+    const layer = $el('#loginLayer');
+    if (layer) { layer.classList.remove('is-hidden'); layer.style.display = ''; }
+    const login = $el('#loginCard');
+    const boot = $el('#bootCard');
+    if (login) login.hidden = visible;
+    if (boot) boot.hidden = !visible;
+  }
+  function bootLog(text, isError = false) {
+    if (!text || text === bootLastLog) return;
+    bootLastLog = text;
+    const box = $el('#bootLog');
+    if (!box) return;
+    const time = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+    const row = document.createElement('div');
+    if (isError) row.className = 'is-error';
+    row.innerHTML = `<span class="boot-log-time">${time}</span>${esc(text)}`;
+    box.appendChild(row);
+    while (box.children.length > 5) box.removeChild(box.firstChild);
+  }
+  function renderBoot(status, elapsedMs, failed = false) {
+    const card = $el('#bootCard');
+    if (!card) return;
+    bootStatus = status;
+    bootFailed = failed;
+    const phase = status?.phase || 'starting';
+    const ready = phase === 'ready';
+    const port = status?.port || api.currentPort();
+    card.classList.toggle('is-failed', failed);
+    card.classList.toggle('is-ready', ready);
+    const title = $el('#bootTitle');
+    const sub = $el('#bootSub');
+    const badge = $el('#bootBadge');
+    const bar = $el('#bootBar');
+    const percent = $el('#bootPercent');
+    const elapsed = $el('#bootElapsed');
+    if (title) title.textContent = failed ? '本地服务启动失败' : ready ? '本地服务已启动' : '正在启动本地服务';
+    if (sub) sub.textContent = `127.0.0.1:${port} · ${failed ? '需要重试' : ready ? '即将进入登录' : '冷启动'}`;
+    if (badge) badge.textContent = failed ? '启动失败' : ready ? '已就绪' : '启动中';
+    const elapsedSec = Math.max(0, elapsedMs / 1000);
+    let done = 0;
+    let active = 0;
+    let progress = 8;
+    if (ready) { done = BOOT_STEPS.length; active = -1; progress = 100; }
+    else if (failed || phase === 'error') { done = 3; active = 3; progress = 55; }
+    else if (phase === 'stopped') { done = 0; active = 0; progress = 8; }
+    else { // 启动中：按真实等待时间推进步骤，不提前宣称完成
+      const advanced = Math.min(BOOT_STEPS.length - 1, Math.floor(elapsedSec / 0.8));
+      done = advanced;
+      active = advanced;
+      progress = Math.min(92, Math.round(((advanced + 0.5) / BOOT_STEPS.length) * 100));
+    }
+    BOOT_STEPS.forEach((step, index) => {
+      if (index < done && bootStepTimes[index] == null) bootStepTimes[index] = `${elapsedSec.toFixed(1)}s`;
+    });
+    if (bar) bar.style.width = `${progress}%`;
+    if (percent) percent.textContent = `${progress}%`;
+    if (elapsed) elapsed.textContent = `${elapsedSec.toFixed(1)}s`;
+    const list = $el('#bootSteps');
+    if (list) {
+      list.innerHTML = BOOT_STEPS.map((step, index) => {
+        const cls = failed && index === active ? 'is-fail' : index < done ? 'is-done' : index === active ? 'is-active' : '';
+        const time = index < done ? (bootStepTimes[index] || '已完成') : index === active ? '进行中' : '—';
+        return `<li class="boot-step ${cls}"><i>${icon(failed && index === active ? 'x' : 'check', 'ic ic-12')}</i><em>${esc(step.label)}</em><time>${esc(time)}</time></li>`;
+      }).join('');
+    }
+    if (!ready && !failed && active >= 0 && active < BOOT_STEPS.length) {
+      const key = BOOT_STEPS[active].key;
+      if (key !== bootActiveKey) {
+        bootActiveKey = key;
+        bootLog(`${BOOT_STEPS[active].detail} · 127.0.0.1:${port}`);
+      }
+    }
+  }
+  function showBoot(status) {
+    bootShownAt = Date.now();
+    bootLastLog = '';
+    bootStepTimes = [];
+    bootActiveKey = '';
+    bootPhaseKey = status?.phase || 'starting';
+    const log = $el('#bootLog'); if (log) log.innerHTML = '';
+    setBootVisible(true);
+    bootLog(`本地服务 ${status?.phase || 'starting'} · 端口 ${status?.port || api.currentPort()}`);
+    bootLog(status?.message || '正在等待本地服务就绪');
+    renderBoot(status, 0);
+    clearInterval(bootTimer);
+    bootTimer = setInterval(() => {
+      const elapsedMs = Date.now() - bootShownAt;
+      renderBoot(bootStatus || status, elapsedMs, bootFailed);
+    }, 250);
+  }
+  async function bootUntilReady(initial, cold = true, opts = {}) {
+    bootCancelled = false;
+    showBoot(initial);
+    if (initial?.phase !== 'starting') {
+      try { await api.invoke('start_local'); } catch (error) { /* 由轮询显示失败 */ }
+    }
+    for (let attempt = 0; attempt < 240; attempt += 1) {
+      if (bootCancelled) return null; // 用户选择稍后启动后不再自动跳转登录
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      if (bootCancelled) return null;
+      let status;
+      try { status = await api.invoke('local_status'); } catch (error) { continue; }
+      const elapsed = Date.now() - bootShownAt;
+      if (status.phase === 'ready') {
+        api.setPort(status.port);
+        renderBoot(status, elapsed);
+        bootLog(`服务已就绪 · 127.0.0.1:${status.port}`);
+        clearInterval(bootTimer);
+        await new Promise((resolve) => setTimeout(resolve, 450));
+        if (!opts.skipLogin) showLogin('本地服务已就绪', true, status.username); // 只有启动流程负责进入登录
+        return status;
+      }
+      if (status.phase === 'error' || status.phase === 'unconfigured') {
+        renderBoot(status, elapsed, true);
+        bootLog(status.message || '本地服务启动失败', true);
+        clearInterval(bootTimer);
+        const retry = $el('#bootRetry'); if (retry) retry.hidden = false;
+        return null;
+      }
+      renderBoot(status, elapsed);
+      if (status.phase !== bootPhaseKey) { // 同一阶段的重复提示不刷屏
+        bootPhaseKey = status.phase;
+        bootLog(status.message || `服务状态：${status.phase}`);
+      }
+    }
+    renderBoot({ ...initial, phase: 'error' }, Date.now() - bootShownAt, true);
+    bootLog('等待服务就绪超时', true);
+    clearInterval(bootTimer);
+    const retry = $el('#bootRetry'); if (retry) retry.hidden = false;
+    return null;
   }
   function setServiceButton(visible) {
     const button = $el('#startServiceBtn');
@@ -111,6 +302,7 @@
   }
   function showSetupWizard(status, mode = 'setup') {
     const reset = mode === 'reset';
+    clearInterval(bootTimer); // 配置向导接管界面时停止启动进度刷新
     state.loggedIn = false;
     const layer = $el('#loginLayer');
     if (layer) { layer.classList.add('is-hidden'); layer.style.display = 'none'; }
@@ -150,8 +342,8 @@
             api.setPort(result.port || port);
             closeModal();
             toast(reset ? '密码已重置，正在启动服务' : '配置完成，正在启动服务');
-            try { await api.invoke('start_local'); } catch (error) { /* 启动失败由状态轮询提示 */ }
-            const ready = await waitForReady();
+            const next = await api.invoke('local_status'); // 读取配置后的真实阶段再进入启动页
+            const ready = await bootUntilReady(next, true, { skipLogin: true }); // 启动页就绪后由下方统一进入登录
             if (ready) {
               showLogin(reset ? '密码已重置，请使用新密码登录' : '本地服务已就绪', true, username);
             } else {
@@ -182,19 +374,15 @@
   async function startLocalService() {
     const button = $el('#startServiceBtn');
     if (button) { button.disabled = true; button.textContent = '正在启动…'; }
-    setLoginStatus('正在启动本地服务…', false);
+    let status;
+    try { status = await api.invoke('local_status'); } catch (error) { status = { phase: 'stopped', port: api.currentPort() }; }
+    setServiceButton(false);
     try {
-      await api.invoke('start_local');
-      const ready = await waitForReady();
-      if (ready) {
-        showLogin('本地服务已就绪', true, ready.username);
-        toast('本地服务已启动');
-      } else {
-        setLoginStatus('本地服务启动失败，请检查 runtime/logs 后重试', false);
-        setServiceButton(true);
-      }
+      const ready = await bootUntilReady(status, status.phase !== 'starting'); // 统一走启动页，就绪后再进入登录
+      if (ready) toast('本地服务已启动');
+      else setServiceButton(true);
     } catch (error) {
-      setLoginStatus(error.message || '本地服务启动失败', false);
+      toast(error.message || '本地服务启动失败', 'danger');
       setServiceButton(true);
     } finally {
       if (button) { button.disabled = false; button.textContent = '启动本地服务'; }
@@ -236,10 +424,11 @@
       if (native) {
         const status = await api.invoke('local_status');
         if (status.phase !== 'ready') {
-          setLoginStatus('本地服务未启动，正在启动…', false);
-          try { await api.invoke('start_local'); } catch (error) { /* 统一由等待结果提示 */ }
-          const ready = await waitForReady();
+          const ready = await bootUntilReady(status, status.phase !== 'starting', { skipLogin: true }); // 先呈现启动过程再继续登录
           if (!ready) throw new Error('本地服务未能启动，请点击“启动本地服务”重试');
+          setBootVisible(false); // 启动完成后回到登录卡继续提交凭证
+          setLoginStatus('本地服务已就绪', true);
+          setLoginEnabled(true);
         }
       }
       api.clearToken();
@@ -355,6 +544,18 @@
   };
 
   /* ---------------- 加载与映射 ---------------- */
+  async function loadAllDocs() {
+    const first = await api.request('/v1/documents?size=100&page=1');
+    let items = first.items || [];
+    const total = Number(first.total || items.length);
+    const pages = Math.min(20, Math.ceil(total / 100));
+    for (let page = 2; page <= pages; page += 1) {
+      const next = await api.request(`/v1/documents?size=100&page=${page}`);
+      items = items.concat(next.items || []);
+    }
+    return { items, total, page: 1, size: 100, loaded: items.length };
+  }
+
   async function loadAll() {
     const results = await Promise.allSettled([
       api.request('/v1/dashboard/overview?days=30'),
@@ -362,16 +563,24 @@
       api.request('/v1/system/status'),
       api.request('/v1/spaces'),
       api.request('/v1/conversations'),
-      api.request('/v1/documents?size=100'),
+      loadAllDocs(),
       api.request('/v1/pending'),
       api.request('/v1/pending/stats'),
       api.request('/v1/tools'),
       api.request('/v1/tools/calls?size=30'),
-      api.request('/v1/changes?size=50'),
+      api.request(`/v1/changes?size=20&page=1&from=${encodeURIComponent(new Date(new Date().setHours(0, 0, 0, 0)).toISOString())}`),
       api.request('/v1/models/manage'),
       api.request('/v1/personas'),
       api.request('/v1/notifications'),
       api.request('/v1/settings'),
+      api.request('/v1/tools/stats'),
+      api.request('/v1/tools/endpoint'),
+      api.request('/v1/tools/token'),
+      api.request('/v1/system/storage'),
+      api.request('/v1/documents/stats'),
+      api.request(`/v1/changes/stats?from=${encodeURIComponent(new Date(new Date().setHours(0, 0, 0, 0)).toISOString())}`),
+      api.request('/v1/ops/tasks'),
+      api.request('/v1/system/info'),
     ]);
     const value = (index) => results[index].status === 'fulfilled' ? results[index].value : null;
     overview = value(0) || { kpi: {}, trend: [], spaces: [] };
@@ -379,22 +588,35 @@
     const statusData = value(2);
     const rawSpaces = value(3) || [];
     spaces = rawSpaces.map((item) => ({ id: item.id, name: item.name }));
-    if (rawSpaces.length) {
-      const options = state.docFilter;
-      // 空间筛选项保持原型静态按钮；数据映射用名称。
+    if (spaces.length) {
+      try {
+        const tree = await api.request(`/v1/vault/tree?space=${encodeURIComponent(spaces[0].id)}`);
+        vaultFolders = (tree || []).filter((node) => node.type === 'directory').map((node) => node.name);
+      } catch (error) { vaultFolders = []; }
     }
     fillConversations(value(4) || []);
-    fillDocs(value(5) || { items: [] });
+    fillDocs(value(5) || { items: [], total: 0 });
     fillApprovals(value(6) || []);
     state.pendingStats = value(7) || { pending: 0, todayApproved: 0, avgHandleMs: 0, blocked: 0 };
     fillTools(value(8) || []);
     fillCalls(value(9) || { items: [] });
-    fillLogs(value(10) || { items: [] });
+    fillLogs(value(10) || { items: [], total: 0 });
     fillModels(value(11) || []);
     fillPersonas(value(12) || []);
     notificationsCache = value(13) || [];
     state.remoteSettings = value(14) || {};
+    toolStatsCache = value(15) || {};
+    toolEndpointCache = value(16) || {};
+    toolTokenCache = value(17) || null;
+    storageCache = value(18) || overview.storage || {};
+    docStatsCache = value(19) || {};
+    changeStatsCache = value(20) || {};
+    systemInfoCache = value(22) || {};
     applyRemoteSettings(state.remoteSettings);
+    applyStorage(storageCache);
+    applyDocStats(docStatsCache);
+    applySystemInfo(systemInfoCache);
+    fillToolSummary();
     fillHealth(healthData);
     fillOverview(statusData);
     syncSpaces();
@@ -402,6 +624,11 @@
     renderService();
     updateBadges();
     renderNotificationsBadge();
+    if (!startPageApplied) {
+      startPageApplied = true;
+      const start = state.remoteSettings?.general?.startPage;
+      if (start && typeof VIEW_META !== 'undefined' && VIEW_META[start]) navigate(start, { force: true });
+    }
     if (state.currentConv && conversations.some((conv) => conv.id === state.currentConv)) {
       loadConversation(state.currentConv);
     } else if (conversations.length) {
@@ -424,25 +651,13 @@
     list.innerHTML = items.map((item) => `<button type="button" class="space-item ${item.id === state.docFilter.space ? 'is-active' : ''}" data-space="${esc(item.id)}"><span class="space-mark ${item.cls}">${esc(item.mark)}</span><span>${esc(item.name)}</span><b>${item.count}</b></button>`).join('');
     const tree = $el('.tree-block');
     if (tree) {
-      const folders = Array.from(new Set(docs.map((doc) => doc.folder).filter(Boolean))).slice(0, 8);
-      const existing = tree.querySelectorAll('.tree-item');
-      existing.forEach((node, index) => { if (index > folders.length) node.remove(); });
-      const all = tree.querySelector('[data-folder="all"]');
-      if (all) all.classList.toggle('is-active', state.docFilter.folder === 'all');
-      // 目录项保留原型结构，只更新计数与名称。
-      $all('.tree-item', tree).forEach((node, index) => {
-        if (index === 0) { const em = node.querySelector('em'); if (em) em.textContent = String(total); return; }
-        const folder = folders[index - 1];
-        if (!folder) { node.hidden = true; return; }
-        node.hidden = false;
-        node.dataset.folder = folder;
-        const span = node.querySelector('span');
-        if (span) span.textContent = folder;
-        const em = node.querySelector('em');
-        if (em) em.textContent = String(docs.filter((doc) => doc.folder === folder).length);
-        node.classList.toggle('is-active', state.docFilter.folder === folder);
-      });
+      const folders = Array.from(new Set(vaultFolders.concat(docs.map((doc) => doc.folder).filter(Boolean)))).slice(0, 12);
+      tree.innerHTML = `<div class="tree-title">常用目录</div>` + [{ name: '全部', id: 'all', count: total }].concat(folders.map((folder) => ({ name: folder, id: folder, count: docs.filter((doc) => doc.folder === folder).length }))).map((item) => {
+        const active = item.id === 'all' ? state.docFilter.folder === 'all' : state.docFilter.folder === item.id;
+        return `<button type="button" class="tree-item ${active ? 'is-active' : ''}" data-folder="${esc(item.id)}">${icon('folder', 'ic ic-14')}<span>${esc(item.name)}</span>${item.id === 'all' ? '' : `<em>${item.count}</em>`}</button>`;
+      }).join('');
     }
+    updateWorkspaceMeta();
   }
 
   function fillConversations(items) {
@@ -454,11 +669,19 @@
         title: item.title || '新对话',
         preview: item.preview || item.summary || '尚无消息',
         time: relTime(item.updated_at),
+        updatedAt: item.updated_at || item.created_at || '',
         messages: [],
         _loaded: false,
         _loading: false,
       });
     });
+    const weekStart = Date.now() - 7 * 86400000;
+    const week = conversations.filter((item) => {
+      const at = Date.parse(item.updatedAt);
+      return Number.isFinite(at) && at >= weekStart;
+    }).length;
+    const node = $el('#convWeekCount');
+    if (node) node.textContent = `本周 ${week} 次对话`;
   }
   function messageHtml(text, citations) {
     let safe = esc(text).replace(/\n/g, '<br>');
@@ -518,6 +741,7 @@
     docs.length = 0;
     favoriteDocs.clear();
     const items = payload.items || [];
+    allDocsTotal = Number(payload.total || items.length);
     items.forEach((item) => {
       const folder = item.path && item.path.includes('/') ? item.path.split('/')[0] : '根目录';
       docs.push({
@@ -529,6 +753,7 @@
         title: item.title,
         tags: item.tags || [],
         updated: relTime(item.updatedAt),
+        updatedAt: item.updatedAt || '',
         status: item.status === 'INDEXED' ? '已索引' : item.status === 'FAILED' ? '索引失败' : '待索引',
         size: fmtBytes(item.sizeBytes),
         sizeBytes: item.sizeBytes,
@@ -558,6 +783,7 @@
         risk: item.risk === 'HIGH' ? 'high' : item.risk === 'MEDIUM' ? 'mid' : 'low',
         riskText: item.risk === 'HIGH' ? '高风险' : item.risk === 'MEDIUM' ? '中风险' : '低风险',
         time: relTime(item.createdAt),
+        createdAt: item.createdAt || '',
         status,
         reason: item.reason || '',
         add: 0,
@@ -588,6 +814,31 @@
       });
     });
   }
+  function fillToolSummary() {
+    const count = tools.length;
+    const calls = Number(toolStatsCache.calls || 0);
+    const errorRate = Number(toolStatsCache.errorRate || 0);
+    const countPill = $el('#toolCountPill');
+    if (countPill) {
+      countPill.className = `pill ${count > 0 ? 'ok' : 'subtle'}`;
+      countPill.innerHTML = `<i></i>${count} 个工具`;
+    }
+    const callsText = $el('#toolCallsText');
+    if (callsText) callsText.textContent = `今日 ${calls.toLocaleString('en-US')} 次调用${calls ? ` · 失败率 ${errorRate}%` : ''}`;
+    const url = toolEndpointCache.url || `http://127.0.0.1:${state.service.appliedPort || api.currentPort()}/mcp`;
+    const endpoint = $el('#mcpEndpoint');
+    if (endpoint) endpoint.textContent = url;
+    const copyMcp = $el('#copyMcpEndpoint');
+    if (copyMcp) copyMcp.dataset.copy = url;
+    const token = $el('#toolToken');
+    if (token) token.textContent = toolTokenCache?.masked || (count ? '令牌不可用' : '尚未接入工具');
+    const copyToken = $el('#copyToolToken');
+    if (copyToken) {
+      copyToken.dataset.copy = toolTokenCache?.masked || '';
+      copyToken.disabled = !toolTokenCache?.masked;
+      copyToken.title = toolTokenCache?.masked ? '复制掩码' : '尚无工具令牌';
+    }
+  }
   function fillCalls(payload) {
     calls.length = 0;
     (payload.items || []).forEach((item) => {
@@ -603,11 +854,14 @@
   }
   function fillLogs(payload) {
     logs.length = 0;
+    logTotal = Number(payload.total || (payload.items || []).length);
+    logPage = Number(payload.page || 1);
     (payload.items || []).forEach((item) => {
       const created = Date.parse(item.createdAt);
       const today = Number.isFinite(created) && new Date(created).toDateString() === new Date().toDateString();
       logs.push({
         id: String(item.id),
+        createdAt: item.createdAt || '',
         time: today ? (hhmm(item.createdAt) || relTime(item.createdAt)) : relTime(item.createdAt),
         actorType: item.actorType === 'HUMAN' ? 'human' : item.actorType === 'AI' ? 'ai' : 'system',
         actor: item.actor || (item.actorType === 'HUMAN' ? '人工' : item.actorType === 'AI' ? 'AI 工具' : '系统'),
@@ -652,9 +906,32 @@
     const selected = models.find((item) => item.isDefault) || models[0];
     state.defaultModelId = selected ? selected.id : '';
     state.selectedModel = Math.max(0, models.indexOf(selected));
-    const addModel = $el('#addModelBtn');
-    const modelCount = addModel?.closest('.panel')?.querySelector('.panel-head p');
+    const modelCount = $el('#modelCount');
     if (modelCount) modelCount.textContent = `${models.length} 个`;
+    applyModelLocalState(selected);
+  }
+  function applyModelLocalState(model) {
+    const base = String(model?.base || '');
+    const local = /127\.0\.0\.1|localhost|0\.0\.0\.0/i.test(base) || /本地/i.test(String(model?.provider || ''));
+    let text = '未配置模型';
+    let tone = 'warn';
+    if (model) {
+      if (!base) { text = '未配置 API 地址'; tone = 'warn'; }
+      else if (local) { text = model.enabled ? '本地推理 · 已启用' : '本地推理 · 已停用'; tone = model.enabled ? 'ok' : 'warn'; }
+      else { text = model.enabled ? '云端推理 · 已启用' : '云端推理 · 已停用'; tone = model.enabled ? 'ok' : 'warn'; }
+    }
+    const label = $el('#modelLocalText');
+    if (label) label.textContent = text;
+    const dot = $el('#modelLocalDot');
+    if (dot) dot.className = `dot ${tone}`;
+  }
+  function renderModelBars(values) {
+    const node = $el('#modelBars');
+    if (!node) return;
+    const list = values.slice(-8);
+    if (!list.length) { node.innerHTML = ''; return; }
+    const max = Math.max(...list, 1);
+    node.innerHTML = list.map((value) => `<i style="height:${Math.max(6, Math.round(value / max * 100))}%" title="${value} ms"></i>`).join('');
   }
   function fillPersonas(items) {
     personas.length = 0;
@@ -685,33 +962,61 @@
     const score = $el('#healthScore');
     if (score) score.textContent = payload?.score || `${health.filter((item) => item.state === 'ok').length} / ${health.length}`;
   }
+  function lastDayKeys(count) {
+    const keys = [];
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    for (let index = count - 1; index >= 0; index -= 1) {
+      const day = new Date(today);
+      day.setDate(day.getDate() - index);
+      keys.push(day.toDateString());
+    }
+    return keys;
+  }
+  function dayKeyOf(value) {
+    const time = Date.parse(value);
+    return Number.isFinite(time) ? new Date(time).toDateString() : '';
+  }
+  function trendSeries(items, count = 14) {
+    const keys = lastDayKeys(count);
+    const buckets = new Map(keys.map((key) => [key, 0]));
+    (items || []).forEach((item) => {
+      const key = item.date ? dayKeyOf(item.date + 'T00:00:00') : '';
+      if (buckets.has(key)) buckets.set(key, Number(item.count || 0));
+    });
+    return keys.map((key) => buckets.get(key));
+  }
+  function dateSeries(items, field, valueOf, count = 14) {
+    const keys = lastDayKeys(count);
+    const buckets = new Map(keys.map((key) => [key, 0]));
+    (items || []).forEach((item) => {
+      const key = dayKeyOf(item[field]);
+      if (buckets.has(key)) buckets.set(key, buckets.get(key) + Number(valueOf(item) || 0));
+    });
+    return keys.map((key) => buckets.get(key));
+  }
+  function computeKpiSeries() {
+    return {
+      chat: trendSeries(overview.trend || [], 14),
+      docs: dateSeries(docs, 'updatedAt', () => 1, 14),
+      chunks: dateSeries(docs, 'updatedAt', (doc) => Number(doc.chunkCount || 0), 14),
+      pending: dateSeries(approvals, 'createdAt', () => 1, 14),
+    };
+  }
   function fillOverview(statusData) {
     const kpi = overview.kpi || {};
     const pending = Number(kpi.pending || 0);
     state.kpi = { chat: Number(kpi.chatToday || 0), docs: Number(kpi.docs || 0), chunks: Number(kpi.chunks || 0), pending };
-    const trend = (overview.trend || []).map((item) => Number(item.count || 0));
-    const padded = trend.length ? trend : [0];
-    const tail = (count) => {
-      const values = padded.slice(-count);
-      while (values.length < count) values.unshift(0);
-      return values;
-    };
-    TREND_DATA[7] = tail(7);
-    TREND_DATA[14] = tail(14);
-    TREND_DATA[30] = tail(30);
+    const chat = trendSeries(overview.trend || [], 30);
+    TREND_DATA[7] = chat.slice(-7);
+    TREND_DATA[14] = chat.slice(-14);
+    TREND_DATA[30] = chat.slice(-30);
     donutData.length = 0;
     const palette = ['var(--teal)', 'var(--accent)', 'var(--amber)', 'var(--violet)'];
     (overview.spaces || []).forEach((item, index) => {
       donutData.push({ label: spaceName(item.id), value: Number(item.chunks || 0), color: palette[index % palette.length] });
     });
-    const storage = overview.storage || {};
-    const storageFoot = document.querySelector('.storage-foot');
-    if (storageFoot) {
-      const b = storageFoot.querySelector('b');
-      const meter = storageFoot.querySelector('.meter i');
-      if (b) b.textContent = `${fmtBytes(storage.usedBytes)} / ${fmtBytes(storage.totalBytes || 12 * 1024 * 1024 * 1024)}`;
-      if (meter) meter.style.width = `${Math.min(100, Math.round((storage.usedBytes || 0) / (storage.totalBytes || 1) * 100))}%`;
-    }
+    applyStorage(storageCache.usedBytes != null ? storageCache : (overview.storage || {}));
     renderKpis(true);
     renderTrendChart();
     renderDonut();
@@ -720,10 +1025,11 @@
   }
 
   renderKpis = function (animate = false) {
+    const series = computeKpiSeries();
     const pairs = [
-      ['#kpiChat', state.kpi?.chat || 0],
-      ['#kpiDocs', state.kpi?.docs || 0],
-      ['#kpiChunks', state.kpi?.chunks || 0],
+      ['#kpiChat', state?.kpi?.chat || 0],
+      ['#kpiDocs', state?.kpi?.docs || 0],
+      ['#kpiChunks', state?.kpi?.chunks || 0],
       ['#kpiPending', approvals.filter((item) => item.status === 'pending').length],
     ];
     pairs.forEach(([selector, value]) => {
@@ -731,11 +1037,101 @@
       if (!node) return;
       if (animate) animateNumber(node, value); else node.textContent = value.toLocaleString('en-US');
     });
-    sparkline($el('#sparkChat'), TREND_DATA[14].slice(-10), 'var(--accent)', 'chat');
-    sparkline($el('#sparkDocs'), TREND_DATA[14].slice(-10), 'var(--teal)', 'docs');
-    sparkline($el('#sparkChunks'), TREND_DATA[14].slice(-10), 'var(--violet)', 'chunks');
-    sparkline($el('#sparkPending'), TREND_DATA[14].slice(-10), 'var(--amber)', 'pending');
+    sparkline($el('#sparkChat'), series.chat.slice(-10), 'var(--accent)', 'chat');
+    sparkline($el('#sparkDocs'), series.docs.slice(-10), 'var(--teal)', 'docs');
+    sparkline($el('#sparkChunks'), series.chunks.slice(-10), 'var(--violet)', 'chunks');
+    sparkline($el('#sparkPending'), series.pending.slice(-10), 'var(--amber)', 'pending');
+    const setDelta = (selector, value, suffix, tone) => {
+      const node = $el(selector);
+      if (!node) return;
+      node.hidden = false;
+      node.textContent = `${value > 0 ? '+' : ''}${value.toLocaleString('en-US')}${suffix || ''}`;
+      node.className = `delta ${tone || (value > 0 ? 'up' : value < 0 ? 'down' : '')}`.trim();
+    };
+    const today = (values) => values[values.length - 1] || 0;
+    const yesterday = (values) => values[values.length - 2] || 0;
+    setDelta('#deltaChat', today(series.chat) - yesterday(series.chat), '', today(series.chat) > yesterday(series.chat) ? 'up' : 'down');
+    setDelta('#deltaDocs', today(series.docs), ' 更新', 'up');
+    setDelta('#deltaChunks', today(series.chunks), ' 更新', 'up');
+    const pending = approvals.filter((item) => item.status === 'pending').length;
+    const pendingNode = $el('#deltaPending');
+    if (pendingNode) {
+      pendingNode.hidden = false;
+      pendingNode.textContent = pending > 0 ? '需处理' : '已处理';
+      pendingNode.className = `delta ${pending > 0 ? 'warn' : ''}`.trim();
+    }
   };
+
+  function applyStorage(storage) {
+    if (!storage || storage.usedBytes == null) {
+      ['#homeMeter', '#docsMeter', '#settingsStorageMeter', '#sideMeter'].forEach((selector) => {
+        const node = $el(selector); if (node) node.style.width = '0%';
+      });
+      ['#homeStorageText', '#docsStorageText', '#settingsStorageText'].forEach((selector) => {
+        const node = $el(selector); if (node) node.textContent = '— / —';
+      });
+      return;
+    }
+    const used = Number(storage.usedBytes || 0);
+    const total = Number(storage?.totalBytes || 0) || Math.max(used, 1);
+    const percent = Math.min(100, Math.round(used / total * 100));
+    ['#homeMeter', '#docsMeter', '#settingsStorageMeter', '#sideMeter'].forEach((selector) => {
+      const node = $el(selector);
+      if (node) node.style.width = `${percent}%`;
+    });
+    const text = `${fmtBytes(used)} / ${fmtBytes(total)}`;
+    ['#homeStorageText', '#docsStorageText', '#settingsStorageText'].forEach((selector) => {
+      const node = $el(selector);
+      if (node) node.textContent = text;
+    });
+    const parts = storage?.parts || {};
+    const partText = (selector, value) => { const node = $el(selector); if (node) node.textContent = fmtBytes(value); };
+    partText('#storageContentText', parts.content);
+    partText('#storageIndexText', parts.index);
+    partText('#storageModelText', parts.model);
+  }
+
+  function applyDocStats(stats) {
+    const dot = $el('#indexHealthDot');
+    const text = $el('#indexHealthText');
+    if (!stats || stats.docs == null) {
+      if (dot) dot.className = 'dot warn';
+      if (text) text.textContent = '索引状态不可用';
+      return;
+    }
+    const total = Number(stats.docs || 0);
+    const indexed = Number(stats.indexed || 0);
+    const pending = Number(stats.pending || 0);
+    const failed = Number(stats.failed || 0);
+    let stateName = 'ok';
+    let label = total === 0 ? '暂无文档' : `索引健康 · ${indexed}/${total}`;
+    if (failed > 0) { stateName = 'danger'; label = `${failed} 篇索引失败`; }
+    else if (pending > 0) { stateName = 'warn'; label = `${pending} 篇待索引`; }
+    if (dot) dot.className = `dot ${stateName}`;
+    if (text) text.textContent = label;
+  }
+
+  function applySystemInfo(info) {
+    info = info || {};
+    const version = info.appVersion ? `v${String(info.appVersion).replace(/^v/, '')}` : 'v—';
+    ['#aboutVersion', '#settingsVersion', '#sbVersion'].forEach((selector) => {
+      const node = $el(selector);
+      if (node) node.textContent = version;
+    });
+    const build = $el('#aboutBuild'); if (build) build.textContent = info.buildTime || '—';
+    const runtime = $el('#aboutRuntime'); if (runtime) runtime.textContent = info.runtime || '—';
+    const root = $el('#aboutDataRoot'); if (root) root.textContent = info.dataRoot || '—';
+    const components = $el('#aboutComponents');
+    if (components) components.textContent = Array.isArray(info.components) ? info.components.map((item) => `${item.name} ${item.version}`).join(' · ') : '—';
+  }
+
+  function renderSyncStatus() {
+    const at = overview.syncAt || overview.latestCommit?.at;
+    const text = at ? `已同步 · ${relTime(at)}` : '尚无同步记录';
+    const status = $el('#syncStatus'); if (status) status.textContent = text;
+    const side = $el('#sideSync'); if (side) side.textContent = at ? '已同步' : '未同步';
+  }
+
   updateBadges = function () {
     const pending = approvals.filter((item) => item.status === 'pending').length;
     const nav = $el('#navApprovalBadge');
@@ -745,16 +1141,13 @@
       if (node) node.textContent = String(pending);
     });
     renderNotificationsBadge(pending);
-    const sideSync = document.querySelector('.statusbar .sb-item.muted');
-    if (sideSync && overview.latestCommit?.at) sideSync.textContent = `已同步 · ${relTime(overview.latestCommit.at)}`;
+    renderSyncStatus();
   };
   function renderNotificationsBadge(pendingCount) {
     const pending = pendingCount == null ? approvals.filter((item) => item.status === 'pending').length : pendingCount;
     const unread = notificationsCache.filter((item) => !item.read).length;
     const badge = $el('#notifBtn i');
-    if (badge) { badge.textContent = String(unread + (pending ? 0 : 0)); badge.style.display = unread ? '' : 'none'; }
-    const sideSync = document.querySelector('.statusbar .sb-item.muted');
-    if (sideSync && overview.latestCommit?.at) sideSync.textContent = `已同步 · ${relTime(overview.latestCommit.at)}`;
+    if (badge) { badge.textContent = String(unread); badge.style.display = unread ? '' : 'none'; }
   }
 
   /* ---------------- 问答 ---------------- */
@@ -781,6 +1174,7 @@
     const input = $el('#chatInput');
     const text = input?.value.trim();
     if (!text) { input?.focus(); return; }
+    lastQuery = text;
     let conv = conversations.find((item) => item.id === state.currentConv);
     if (!conv) conv = appendTempConversation(text);
     conv.messages.push({ role: 'user', text });
@@ -960,6 +1354,27 @@
   };
   openSourcesModal = function (initial = 'citations') {
     const conv = conversations.find((item) => item.id === state.currentConv);
+    if (initial === 'trace') {
+      const query = lastQuery || [...(conv?.messages || [])].reverse().find((message) => message.role === 'user')?.text || '';
+      if (!query) { toast('尚无可检索的问题', 'warn'); return; }
+      api.request('/v1/retrieve', { method: 'POST', body: { query, space: state.space || (spaces[0]?.id || 'personal'), topK: 5, mode: 'rrf' } })
+        .then((payload) => {
+          const chunks = payload.chunks || [];
+          const rows = chunks.map((chunk, index) => `<button type="button" class="source-item" data-source-doc="${esc(chunk.doc_id || '')}">
+            <span class="source-index">${index + 1}</span>
+            <span class="source-info"><b>${esc(chunk.doc_id || '文档')}</b><p>${esc(chunk.text || '')}</p><p style="color:var(--text-4);margin-top:3px">${esc(spaceName(chunk.space))} · ${esc((chunk.heading_path || []).join(' › '))} · 第 ${chunk.line_start || '?'} 行</p></span>
+            <span class="source-score">${chunk.score != null ? Number(chunk.score).toFixed(2) : '—'}</span>
+          </button>`).join('');
+          openModal({
+            title: '检索过程', sub: `${chunks.length} 个命中 · RRF`, size: 'lg',
+            body: `<div class="source-list">${rows || '<div class="empty-mini">没有检索命中</div>'}</div>`,
+            footer: `<span class="muted small" style="margin-right:auto">来自 /v1/retrieve 的真实检索结果</span><button type="button" class="btn ghost" data-close>关闭</button>`,
+            onMount(root) { root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal)); }
+          });
+        })
+        .catch((error) => toast(error.message || '检索失败', 'danger'));
+      return;
+    }
     const assistant = [...(conv?.messages || [])].reverse().find((message) => message.role === 'assistant');
     const citations = assistant?.citations || lastCitations || [];
     const rows = citations.map((citation, index) => `<button type="button" class="source-item" data-source-doc="${esc(citation.doc_id || '')}">
@@ -1157,6 +1572,7 @@
     try {
       const detail = await api.request(`/v1/documents/${encodeURIComponent(id)}`);
       const content = await api.request(`/v1/vault/document?space=${encodeURIComponent(doc.spaceId)}&path=${encodeURIComponent(detail.path)}`);
+      const contentText = content.content || '';
       openModal({
         title: esc(detail.title), sub: esc(`${doc.space} / ${detail.path}`), size: 'lg',
         body: `<div class="modal-meta-grid">
@@ -1169,7 +1585,7 @@
         <div class="reader-panel" id="readerPreview"><div class="doc-preview">${simpleMarkdown(content.content || '')}</div></div>
         <div class="reader-panel" id="readerVersions" hidden><div class="empty-mini">正在读取 Git 历史…</div></div>
         <div class="reader-panel" id="readerInfo" hidden><div class="doc-info-grid"><div><span>路径</span><b>${esc(detail.path)}</b></div><div><span>标签</span><b>${esc((detail.tags || []).join(' · ') || '无')}</b></div><div><span>内容摘要</span><b>${esc((detail.contentHash || '').slice(0, 12))}</b></div><div><span>提交</span><b>${esc(detail.commit || '—')}</b></div></div></div>`,
-        footer: `<button type="button" class="btn ghost reader-fav-btn ${detail.favorite ? 'is-on' : ''}" id="docFavModal">${icon('star', 'ic ic-14')}<span>${detail.favorite ? '已收藏' : '收藏'}</span></button><button type="button" class="btn ghost" id="docRebuild">${icon('refresh', 'ic ic-14')}重建索引</button><span class="spacer"></span><button type="button" class="btn ghost" data-close>关闭</button>`,
+        footer: `<button type="button" class="btn ghost reader-fav-btn ${detail.favorite ? 'is-on' : ''}" id="docFavModal">${icon('star', 'ic ic-14')}<span>${detail.favorite ? '已收藏' : '收藏'}</span></button><button type="button" class="btn ghost" id="docEdit">${icon('edit', 'ic ic-14')}编辑</button><button type="button" class="btn ghost danger-text" id="docDelete">${icon('trash', 'ic ic-14')}删除</button><button type="button" class="btn ghost" id="docRebuild">${icon('refresh', 'ic ic-14')}重建索引</button><span class="spacer"></span><button type="button" class="btn ghost" data-close>关闭</button>`,
         onMount(root) {
           root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
           const switchReader = (tab) => {
@@ -1189,6 +1605,8 @@
               toast(doc.fav ? '已收藏该文档' : '已取消收藏');
             } catch (error) { toast(error.message || '收藏失败', 'danger'); }
           });
+          root.querySelector('#docEdit')?.addEventListener('click', () => { closeModal(); openEditDocModal(doc, detail, contentText); });
+          root.querySelector('#docDelete')?.addEventListener('click', () => { closeModal(); deleteDoc(doc); });
           root.querySelector('#docRebuild')?.addEventListener('click', async () => {
             try { await api.request(`/v1/documents/${encodeURIComponent(id)}/reindex`, { method: 'POST', body: {} }); toast('已排队重建该文档索引'); closeModal(); }
             catch (error) { toast(error.message || '重建失败', 'danger'); }
@@ -1204,6 +1622,85 @@
       });
     } catch (error) { toast(error.message || '加载文档失败', 'danger'); }
   };
+  function openCreateDocModal() {
+    const today = new Date().toISOString().slice(0, 10);
+    const spaceOptions = spaces.map((space) => `<option value="${esc(space.id)}" ${space.id === (state.docFilter.space !== 'all' ? state.docFilter.space : spaces[0]?.id) ? 'selected' : ''}>${esc(space.name)}</option>`).join('');
+    const defaultFolder = state.docFilter.folder !== 'all' ? state.docFilter.folder : '';
+    openModal({
+      title: '新建文档', sub: '自动写入 summary / tags / last_updated 前端字段', size: 'md',
+      body: `<div class="form-modal">
+        <div class="form-row"><label class="field"><span>空间</span><select id="createDocSpace">${spaceOptions || '<option value="personal">个人</option>'}</select></label><label class="field"><span>目录</span><input type="text" id="createDocFolder" value="${esc(defaultFolder)}" placeholder="例如：规范（可留空）"></label></div>
+        <div class="form-row"><label class="field"><span>标题</span><input type="text" id="createDocTitle" placeholder="文档标题"></label><label class="field"><span>文件名</span><input type="text" id="createDocFile" placeholder="留空则用标题.md"></label></div>
+        <label class="field"><span>summary</span><input type="text" id="createDocSummary" placeholder="一句话摘要"></label>
+        <label class="field"><span>tags</span><input type="text" id="createDocTags" placeholder="例如：[规范, 导航]"></label>
+        <label class="field"><span>last_updated</span><input type="text" id="createDocUpdated" value="${today}" placeholder="YYYY-MM-DD"></label>
+        <div class="modal-note" style="margin-top:12px">${icon('info', 'ic ic-14')}<span>生成 Markdown 后通过 /v1/documents/import 直接提交 Git 并排队索引。</span></div>
+      </div>`,
+      footer: `<button type="button" class="btn ghost" data-close>取消</button><button type="button" class="btn primary" id="createDocConfirm">创建</button>`,
+      onMount(root) {
+        root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
+        const titleInput = root.querySelector('#createDocTitle');
+        const fileInput = root.querySelector('#createDocFile');
+        titleInput?.addEventListener('input', () => { if (!fileInput.value.trim()) fileInput.placeholder = `${titleInput.value.trim() || '标题'}.md`; });
+        root.querySelector('#createDocConfirm')?.addEventListener('click', async () => {
+          const space = root.querySelector('#createDocSpace').value;
+          const title = titleInput.value.trim();
+          if (!title) { toast('请填写标题', 'warn'); return; }
+          const folder = root.querySelector('#createDocFolder').value.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+          let file = fileInput.value.trim().replace(/\\/g, '/');
+          if (!file) file = `${title}.md`;
+          if (!file.toLowerCase().endsWith('.md')) file += '.md';
+          const path = folder ? `${folder}/${file}` : file;
+          const summary = root.querySelector('#createDocSummary').value.trim() || '（待补充）';
+          const tagsRaw = root.querySelector('#createDocTags').value.trim();
+          const tags = tagsRaw ? (tagsRaw.startsWith('[') ? tagsRaw : `[${tagsRaw}]`) : '[]';
+          const updated = root.querySelector('#createDocUpdated').value.trim() || today;
+          const content = `---\nsummary: ${summary}\ntags: ${tags}\nlast_updated: ${updated}\n---\n\n# ${title}\n`;
+          try {
+            await api.request('/v1/documents/import', { method: 'POST', body: { space, path, content, message: '人工新建文档' } });
+            closeModal();
+            toast(`已创建 ${path}`);
+            await loadAll();
+            navigate('docs');
+          } catch (error) { toast(error.message || '创建文档失败', 'danger'); }
+        });
+      }
+    });
+  }
+
+  function openEditDocModal(doc, detail, contentText) {
+    openModal({
+      title: '编辑文档', sub: `${doc.space} / ${detail.path}`, size: 'lg',
+      body: `<div class="form-modal"><label class="field"><span>Markdown 正文（含 frontmatter）</span><textarea id="editDocContent" rows="18" spellcheck="false">${esc(contentText)}</textarea></label></div>`,
+      footer: `<button type="button" class="btn ghost" data-close>取消</button><button type="button" class="btn primary" id="editDocConfirm">保存更改</button>`,
+      onMount(root) {
+        root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
+        root.querySelector('#editDocConfirm')?.addEventListener('click', async () => {
+          const content = root.querySelector('#editDocContent').value;
+          if (!content.trim()) { toast('正文不能为空', 'warn'); return; }
+          try {
+            await api.request('/v1/documents/import', { method: 'POST', body: { space: doc.spaceId, path: detail.path, content, message: '人工编辑文档' } });
+            closeModal();
+            toast('文档已保存并提交');
+            await loadAll();
+            navigate('docs');
+          } catch (error) { toast(error.message || '保存文档失败', 'danger'); }
+        });
+      }
+    });
+  }
+
+  function deleteDoc(doc) {
+    if (!confirm(`删除「${doc.title || doc.path}」？会提交一次删除 Git 记录，索引随后增量重建。`)) return;
+    api.request(`/v1/documents/${encodeURIComponent(doc.id)}`, { method: 'DELETE' })
+      .then(async (result) => {
+        toast(`已删除 ${doc.path || doc.title}${result.commitHash ? ' · ' + String(result.commitHash).slice(0, 8) : ''}`);
+        await loadAll();
+        navigate('docs');
+      })
+      .catch((error) => toast(error.message || '删除文档失败', 'danger'));
+  }
+
   function openVersionDiff(doc, commit) {
     api.request(`/v1/documents/${encodeURIComponent(doc.id)}/diff?commit=${encodeURIComponent(commit)}`).then((detail) => {
       openModal({
@@ -1397,8 +1894,7 @@
     });
   };
   openLogModal = function (id) {
-    const log = logs.find((item) => String(item.id) === String(id));
-    if (!log) return;
+    const log = logs.find((item) => String(item.id) === String(id)) || { id: String(id), target: '', commit: '', commitFull: '' };
     api.request(`/v1/changes/${encodeURIComponent(id)}`).then((detail) => {
       openModal({
         title: '变更详情', sub: `${detail.action} · ${detail.target}`, size: 'lg',
@@ -1408,15 +1904,21 @@
         footer: `${detail.commit && ['写入', '审批'].includes(changeType(detail.type)) ? `<button type="button" class="btn ghost danger-text" id="rollbackBtn">${icon('history', 'ic ic-14')}回滚此提交</button>` : ''}<span class="spacer"></span><button type="button" class="btn ghost" data-close>关闭</button>`,
         onMount(root) {
           root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
-          root.querySelector('#rollbackBtn')?.addEventListener('click', () => { closeModal(); rollbackCommit({ ...log, commit: detail.commit || log.commit, commitFull: detail.commit || log.commitFull }); });
+          root.querySelector('#rollbackBtn')?.addEventListener('click', () => { closeModal(); rollbackCommit({ target: detail.target, commit: detail.commit || log.commit, commitFull: detail.commit || log.commitFull }); });
         }
       });
     }).catch((error) => toast(error.message || '加载变更详情失败', 'danger'));
   };
   fillModelForm = function () {
     const model = models[state.selectedModel];
-    if (!model) return;
+    if (!model) {
+      const name = $el('#modelFormName'); if (name) name.textContent = '未选择模型';
+      const provider = $el('#modelFormProvider'); if (provider) provider.textContent = '—';
+      applyModelLocalState(null);
+      return;
+    }
     $el('#modelFormName').textContent = model.name;
+    if (modelSamplesId !== model.id) { modelSamplesId = model.id; modelLatencySamples = []; }
     $el('#modelFormProvider').textContent = `${model.provider} · ${model.base || '未配置'}`;
     $el('#modelBase').value = model.base;
     $el('#modelKey').value = model.key;
@@ -1428,6 +1930,7 @@
     $el('#modelTimeout').value = model.timeout;
     $el('#modelUse').value = model.use;
     $el('#modelEnabled').checked = model.enabled;
+    applyModelLocalState(model);
     const pill = $el('#modelFormName')?.parentElement?.querySelector('.pill');
     if (pill) { pill.className = `pill ${model.status === 'ok' ? 'ok' : 'subtle'} tiny`; pill.innerHTML = `<i></i>${model.statusText}`; }
     const defaultButton = $el('#setDefaultModel');
@@ -1436,14 +1939,30 @@
       defaultButton.disabled = isDefault;
       defaultButton.innerHTML = `${icon('star', 'ic ic-12')}<span>${isDefault ? '当前默认' : '设为默认'}</span>`;
     }
+    const last = $el('#modelLastTest');
+    if (last) last.textContent = model.lastTestedAt ? `上次检测 ${relTime(model.lastTestedAt)}` : '尚未检测';
+    const result = $el('#testResult');
+    if (result) {
+      result.className = 'test-result';
+      result.innerHTML = model.lastTestedAt ? `<i></i>上次检测 ${relTime(model.lastTestedAt)}` : '<i></i>尚未测试';
+    }
     const hint = $el('#modelTabHint');
     if (hint) hint.textContent = `默认问答模型 · ${models.find((item) => item.id === state.defaultModelId)?.name || '未设置'}`;
     api.request(`/v1/models/${encodeURIComponent(model.id)}/stats`).then((stats) => {
       if ($el('#modelStatCalls')) $el('#modelStatCalls').textContent = String(stats.calls || 0);
       if ($el('#modelStatLatency')) $el('#modelStatLatency').textContent = String(stats.avgLatencyMs || 0);
       if ($el('#modelStatFail')) $el('#modelStatFail').textContent = String(stats.errorRate || 0);
-      if ($el('#modelGpuText')) $el('#modelGpuText').textContent = stats.gpuTemp == null ? '本地推理 · GPU 不可用' : `本地推理 · GPU ${stats.gpuTemp}°C`;
-    }).catch(() => { /* 统计不可用不影响配置表单 */ });
+      modelLatencySamples.push(Number(stats.avgLatencyMs || 0));
+      if (modelLatencySamples.length > 8) modelLatencySamples.shift();
+      renderModelBars(modelLatencySamples);
+      const gpu = stats.gpuTemp == null ? 'GPU 状态不可用' : `GPU ${stats.gpuTemp}°C`;
+      if ($el('#modelGpuText')) $el('#modelGpuText').textContent = gpu;
+      const gpuDot = $el('#modelLocalDotText');
+      if (gpuDot) gpuDot.className = `dot ${stats.gpuTemp == null ? 'warn' : 'ok'}`;
+    }).catch(() => {
+      renderModelBars(modelLatencySamples);
+      if ($el('#modelGpuText')) $el('#modelGpuText').textContent = '统计不可用';
+    });
   };
   openAddModelModal = function () {
     openModal({
@@ -1538,11 +2057,13 @@
       accent: state.accent,
       density: state.density,
       reduceMotion: String(state.motion === 'reduced'),
-      language: $el('.settings-section[data-panel="general"] select')?.value || 'zh-CN',
+      language: $el('#settingLanguage')?.value === '简体中文' ? 'zh-CN' : 'zh-CN',
+      startPage: $el('#settingStartPage')?.value || 'home',
     };
     const service = {
       logLevel: ($el('#settingLogLevel')?.value || 'info').toLowerCase(),
       autoRestart: String(Boolean($el('#settingAutoRestart')?.checked)),
+      idleTimeout: String(Number($el('#settingIdleTimeout')?.value || 0)),
     };
     const ttlText = $el('#settingJwtTtl')?.value || '1 小时';
     const jwtTtl = ttlText.includes('24') ? '86400' : ttlText.includes('8') ? '28800' : '3600';
@@ -1560,10 +2081,17 @@
     }
     try {
       state.remoteSettings = await api.request('/v1/settings', { method: 'PUT', body: { general, service, security } });
+      applyRemoteSettings(state.remoteSettings);
       const saveButton = $el('#saveSettingsBtn');
       if (saveButton) { saveButton.textContent = '保存更改'; saveButton.dataset.dirty = '0'; saveButton.classList.remove('is-dirty'); }
       toast('设置已保存');
     } catch (error) { toast(error.message || '保存设置失败', 'danger'); }
+  }
+  function applyJwtText(value) {
+    const seconds = Number(value || 3600);
+    const label = seconds >= 86400 ? '24 小时' : seconds >= 28800 ? '8 小时' : `${Math.max(1, Math.round(seconds / 3600))} 小时`;
+    const node = $el('#svcJwt');
+    if (node) node.textContent = `JWT ${label}`;
   }
   function applyRemoteSettings(settings) {
     const general = settings?.general || {};
@@ -1579,8 +2107,15 @@
     if (logLevel) logLevel.value = String(service.logLevel || 'info').toUpperCase();
     const autoRestart = $el('#settingAutoRestart');
     if (autoRestart) autoRestart.checked = String(service.autoRestart) === 'true';
+    const idle = $el('#settingIdleTimeout');
+    if (idle) idle.value = String(Number(service.idleTimeout || 0));
+    const startPage = $el('#settingStartPage');
+    if (startPage) startPage.value = String(general.startPage || 'home');
+    const language = $el('#settingLanguage');
+    if (language) language.value = '简体中文';
     const ttl = $el('#settingJwtTtl');
     if (ttl) ttl.value = String(security.jwtTtl) === '86400' ? '24 小时' : String(security.jwtTtl) === '28800' ? '8 小时' : '1 小时';
+    applyJwtText(security.jwtTtl);
     const retention = $el('#settingAuditRetention');
     if (retention) retention.value = String(security.auditRetention) === '0' ? '永久' : String(security.auditRetention) === '90' ? '90 天' : '180 天';
     const requireApproval = $el('#settingRequireApproval');
@@ -1602,8 +2137,21 @@
       catch (error) { toast(error.message || '备份失败', 'danger'); }
     });
     rebind('#rebuildBtn', 'click', async () => {
-      try { await api.request('/v1/ops/reindex', { method: 'POST', body: { space: spaces[0]?.id || 'personal', full: true } }); toast('索引重建已开始'); }
-      catch (error) { toast(error.message || '重建失败', 'danger'); }
+      try {
+        const task = await api.request('/v1/ops/reindex', { method: 'POST', body: { space: spaces[0]?.id || 'personal', full: true } });
+        toast('索引重建已开始');
+        if (task?.id) {
+          for (let attempt = 0; attempt < 120; attempt += 1) {
+            await new Promise((resolve) => setTimeout(resolve, 1000));
+            try {
+              const current = await api.request(`/v1/ops/tasks/${encodeURIComponent(task.id)}`);
+              if (current.status === 'done') { toast('索引重建完成'); await loadAll(); return; }
+              if (current.status === 'error') { toast(`索引重建失败：${current.error || '未知错误'}`, 'danger'); return; }
+            } catch (error) { /* 单次轮询失败继续等待 */ }
+          }
+          toast('索引重建仍在进行，可稍后查看日志', 'warn');
+        }
+      } catch (error) { toast(error.message || '重建失败', 'danger'); }
     });
     rebind('#setDefaultModel', 'click', async () => {
       const model = models[state.selectedModel];
@@ -1620,6 +2168,46 @@
         const tested = await api.request(`/v1/models/${encodeURIComponent(model.id)}/test`, { method: 'POST', body: {} });
         if (result) { result.className = `test-result ${tested.ok ? 'ok' : 'danger'}`; result.innerHTML = `<i></i>${esc(tested.message)} · ${tested.latencyMs} ms`; }
       } catch (error) { if (result) { result.className = 'test-result danger'; result.innerHTML = `<i></i>${esc(error.message || '测试失败')}`; } }
+    });
+    rebind('#probeModelBtn', 'click', async () => {
+      const model = models[state.selectedModel];
+      const result = $el('#probeResult');
+      if (result) { result.className = 'test-result'; result.innerHTML = '<i style="background:var(--text-3)"></i>正在识别…'; }
+      try {
+        const payload = await api.request('/v1/models/probe', {
+          method: 'POST',
+          body: {
+            id: model?.id || '',
+            baseUrl: $el('#modelBase')?.value.trim() || '',
+            apiKey: (() => { const key = $el('#modelKey')?.value || ''; return key.includes('••') ? '' : key; })(),
+          },
+        });
+        const list = payload?.models || [];
+        if (result) {
+          result.className = 'test-result ok';
+          result.innerHTML = `<i></i>识别到 ${list.length} 个模型`;
+        }
+        if (!list.length) { toast('上游没有返回可用模型', 'warn'); return; }
+        const use = (name) => {
+          const input = $el('#modelName');
+          if (input) input.value = name;
+          closeModal();
+          toast(`已填入 ${name}，请保存并应用`);
+        };
+        if (list.length === 1) { use(list[0]); return; }
+        openModal({
+          title: '识别上游模型', sub: `${payload.baseUrl || ''} · ${list.length} 个`, size: 'md',
+          body: `<div class="source-list">${list.map((name) => `<button type="button" class="source-item" data-probe-model="${esc(name)}"><span class="source-index">${icon('cpu', 'ic ic-12')}</span><span class="source-info"><b>${esc(name)}</b><p>OpenAI 兼容模型编号</p></span><span class="source-score">使用</span></button>`).join('')}</div>`,
+          footer: `<span class="spacer"></span><button type="button" class="btn ghost" data-close>关闭</button>`,
+          onMount(root) {
+            root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
+            root.querySelectorAll('[data-probe-model]').forEach((button) => button.addEventListener('click', () => use(button.dataset.probeModel)));
+          }
+        });
+      } catch (error) {
+        if (result) { result.className = 'test-result danger'; result.innerHTML = `<i></i>${esc(error.message || '识别失败')}`; }
+        toast(error.message || '识别上游模型失败', 'danger');
+      }
     });
     rebind('#saveModelBtn', 'click', async () => {
       const model = models[state.selectedModel];
@@ -1645,6 +2233,52 @@
       try { await api.request('/v1/conversations', { method: 'DELETE' }); state.currentConv = null; toast('会话已清空', 'warn'); await loadAll(); }
       catch (error) { toast(error.message || '清空会话失败', 'danger'); }
     });
+    rebind('#createDocBtn', 'click', openCreateDocModal);
+    rebind('#healthRefresh', 'click', async () => {
+      try {
+        const payload = await api.request('/v1/system/health');
+        fillHealth(payload);
+        renderHealth();
+        toast(`环境检查完成 · ${payload?.score || '—'}`);
+      } catch (error) { toast(error.message || '环境检查失败', 'danger'); }
+    });
+    rebind('#refreshApprovals', 'click', async () => {
+      try {
+        const [pending, stats] = await Promise.all([api.request('/v1/pending'), api.request('/v1/pending/stats')]);
+        fillApprovals(pending || []);
+        state.pendingStats = stats || state.pendingStats;
+        renderApprovals();
+        toast('审批队列已刷新');
+      } catch (error) { toast(error.message || '刷新审批失败', 'danger'); }
+    });
+    rebind('#settingRestartBtn', 'click', async () => {
+      if (!native) { toast('浏览器预览无法重启服务', 'warn'); return; }
+      try { state.service.starting = true; renderService(); await api.invoke('restart_local'); await refreshService(); toast('服务已重启'); }
+      catch (error) { state.service.starting = false; renderService(); toast(error.message || '重启失败', 'danger'); }
+    });
+    rebind('#settingAutostart', 'change', async (event) => {
+      if (!native) { event.target.checked = false; toast('浏览器预览无法修改开机自启', 'warn'); return; }
+      try { await api.invoke('set_autostart', { enabled: event.target.checked }); toast(event.target.checked ? '已开启开机自启' : '已关闭开机自启'); }
+      catch (error) { event.target.checked = !event.target.checked; toast(error.message || '修改开机自启失败', 'danger'); }
+    });
+    [['#openDataPath', 'data'], ['#openDbPath', 'db'], ['#openIndexPath', 'index']].forEach(([selector, target]) => {
+      rebind(selector, 'click', async () => {
+        if (!native) { toast('浏览器预览无法打开目录', 'warn'); return; }
+        try { await api.invoke('open_path', { target }); } catch (error) { toast(error.message || '无法打开目录', 'danger'); }
+      });
+    });
+    rebind('#latestCommitBtn', 'click', openLatestCommit);
+    rebind('#wsSwitch', 'click', openWorkspaceModal);
+    rebind('#chatMoreBtn', 'click', openChatMoreModal);
+    rebind('#refreshSpacesBtn', 'click', async () => {
+      try {
+        const items = await api.request('/v1/spaces');
+        spaces = (items || []).map((item) => ({ id: item.id, name: item.name }));
+        syncSpaces();
+        updateWorkspaceMeta();
+        toast('空间列表已刷新');
+      } catch (error) { toast(error.message || '刷新空间失败', 'danger'); }
+    });
   }
 
   /* ---------------- 通知与提示 ---------------- */
@@ -1662,10 +2296,22 @@
       }
     });
   };
+  function renderPager(container, totalPages, current, attribute) {
+    if (!container) return;
+    if (totalPages <= 1) { container.innerHTML = ''; return; }
+    const pageButton = (page, label, active) => `<button type="button" class="pager-btn ${active ? 'is-active' : ''}" data-${attribute}="${page}" ${active ? 'aria-current="page"' : ''}>${label}</button>`;
+    const numbers = [];
+    const start = Math.max(1, current - 2);
+    const end = Math.min(totalPages, start + 4);
+    for (let page = start; page <= end; page += 1) numbers.push(pageButton(page, String(page), page === current));
+    container.innerHTML = `${pageButton(Math.max(1, current - 1), icon('chev-l', 'ic ic-12'), false)}${numbers.join('')}${pageButton(Math.min(totalPages, current + 1), icon('chev-r', 'ic ic-12'), false)}`;
+  }
   renderDocs = function () {
     const body = $el('#docRows');
     if (!body) return;
     const filter = state.docFilter;
+    const key = JSON.stringify(filter);
+    if (key !== docFilterKey) { docFilterKey = key; docPage = 1; }
     let list = docs.filter((doc) => {
       if (filter.space !== 'all' && doc.spaceId !== filter.space) return false;
       if (filter.folder !== 'all' && doc.folder !== filter.folder) return false;
@@ -1679,7 +2325,10 @@
     });
     if (filter.sort === 'name') list = list.slice().sort((a, b) => a.title.localeCompare(b.title, 'zh'));
     if (filter.sort === 'size') list = list.slice().sort((a, b) => Number(b.sizeBytes || 0) - Number(a.sizeBytes || 0));
-    body.innerHTML = list.length ? list.map((doc) => `<tr data-doc="${doc.id}">
+    const totalPages = Math.max(1, Math.ceil(list.length / DOC_PAGE_SIZE));
+    docPage = Math.min(Math.max(1, docPage), totalPages);
+    const pageItems = list.slice((docPage - 1) * DOC_PAGE_SIZE, docPage * DOC_PAGE_SIZE);
+    body.innerHTML = pageItems.length ? pageItems.map((doc) => `<tr data-doc="${doc.id}">
       <td><div class="doc-name-row">
         <button type="button" class="doc-fav ${doc.fav ? 'is-on' : ''}" data-fav-doc="${doc.id}" title="${doc.fav ? '取消收藏' : '收藏'}">${icon('star', 'ic ic-12')}</button>
         <span class="doc-ico">${icon('file')}</span>
@@ -1697,6 +2346,7 @@
     if (favCount) favCount.textContent = String(docs.filter((doc) => doc.fav).length);
     const favButton = $el('#docFavBtn');
     if (favButton) favButton.classList.toggle('is-active', Boolean(filter.fav));
+    renderPager($el('#docPager'), totalPages, docPage, 'doc-page');
     syncSpaces();
   };
   newChat = function () {
@@ -1750,11 +2400,11 @@
     const donutSub = donutCard ? donutCard.querySelector('.ch-left p') : null;
     if (donutSub) donutSub.textContent = `${chunks.toLocaleString('en-US')} 个检索块`;
     const commitButton = $el('#latestCommitBtn');
-    if (commitButton && overview.latestCommit) {
+    if (commitButton) {
       const code = commitButton.querySelector('code');
       const span = commitButton.querySelector('span');
-      if (code) code.textContent = overview.latestCommit.shortHash || '—';
-      if (span) span.textContent = overview.latestCommit.at ? relTime(overview.latestCommit.at) : '尚未提交';
+      if (code) code.textContent = overview.latestCommit?.shortHash || '—';
+      if (span) span.textContent = overview.latestCommit?.at ? relTime(overview.latestCommit.at) : '尚无提交';
     }
     const chips = $all('#portChips button');
     if (chips.length >= 2) {
@@ -1770,16 +2420,8 @@
     if (strip && state.account) {
       strip.innerHTML = `<span class="avatar">${esc(state.account.username.slice(0, 1))}</span><span class="acct-info"><b>${esc(state.account.username)}</b><small>管理员 · ${esc(state.account.username)}</small></span><span class="pill ok tiny"><i></i>已登录</span><span class="spacer"></span>${icon('chev-r', 'ic ic-12')}`;
     }
-    const deltas = $all('.kpi-head .delta');
-    deltas.forEach((node, index) => {
-      if (index < 3) { node.hidden = true; return; }
-      const pending = approvals.filter((item) => item.status === 'pending').length;
-      node.hidden = false;
-      node.textContent = pending > 0 ? '需处理' : '已处理';
-      node.className = 'delta' + (pending > 0 ? ' warn' : '');
-    });
-    const docCount = $el('#docCount');
-    if (docCount) docCount.textContent = `${docsCount} 篇文档 · ${chunks.toLocaleString('en-US')} 个检索块`;
+    renderSyncStatus();
+    updateWorkspaceMeta();
   }
   const baseRenderDonut = renderDonut;
   renderDonut = function () {
@@ -1819,6 +2461,21 @@
     if (hint && service.pending) hint.textContent = `当前 ${service.appliedPort} · 待应用 ${service.port}`;
     const copy = document.querySelector('[data-copy^="http://127.0.0.1"]');
     if (copy) copy.dataset.copy = `http://127.0.0.1:${service.appliedPort || service.port}`;
+    const loginPort = $el('#loginFootPort');
+    if (loginPort) loginPort.textContent = `127.0.0.1:${service.appliedPort || service.port || '—'}`;
+    const gateway = $el('#gatewayDot');
+    if (gateway) gateway.className = `dot ${service.running ? 'ok' : 'warn'}`;
+    const now = Date.now();
+    if (service.running && now - lastRpmSampleAt > 5000) {
+      lastRpmSampleAt = now;
+      rpmSamples.push(Number(service.rpm || 0));
+      if (rpmSamples.length > 14) rpmSamples.shift();
+    }
+    const spark = $el('#svcSpark');
+    if (spark) {
+      if (rpmSamples.length >= 2) sparkline(spark, rpmSamples, 'var(--accent)', 'svc');
+      else spark.innerHTML = '<div class="empty-mini">采样中…</div>';
+    }
   };
   openBootLog = function () {
     api.request('/v1/system/logs?lines=40').then((payload) => {
@@ -1871,7 +2528,51 @@
         if (button.dataset.mode === 'mix') toast('混合检索需要向量模型；未就绪时会拒答', 'warn');
       });
     }
-    document.querySelectorAll('.table-foot .pager').forEach((pager) => { pager.hidden = true; });
+    const docPager = $el('#docPager');
+    if (docPager) {
+      docPager.addEventListener('click', (event) => {
+        const button = event.target.closest('[data-doc-page]');
+        if (!button) return;
+        docPage = Number(button.dataset.docPage);
+        renderDocs();
+      });
+    }
+    const logPager = $el('#logPager');
+    if (logPager) {
+      logPager.addEventListener('click', (event) => {
+        const button = event.target.closest('[data-log-page]');
+        if (!button) return;
+        logPage = Number(button.dataset.logPage);
+        loadLogs();
+      });
+    }
+    const logSearch = $el('#logSearch');
+    if (logSearch) {
+      logSearch.addEventListener('input', () => {
+        clearTimeout(logSearchTimer);
+        logSearchTimer = setTimeout(loadLogs, 250);
+      });
+    }
+    ['#logActor', '#logType'].forEach((selector) => {
+      $el(selector)?.addEventListener('change', loadLogs);
+    });
+    const logRange = $el('#logRange');
+    if (logRange) {
+      logRange.addEventListener('click', (event) => {
+        const button = event.target.closest('button');
+        if (!button) return;
+        state.logFilter.range = button.dataset.range;
+        logPage = 1;
+        loadLogs();
+      });
+    }
+    const toolsGridClick = $el('#toolsGrid');
+    if (toolsGridClick) {
+      toolsGridClick.addEventListener('click', (event) => {
+        const rotate = event.target.closest('[data-tool-rotate]');
+        if (rotate) { rotateToolToken(rotate.dataset.toolRotate); return; }
+      });
+    }
     const settingsPanel = document.querySelector('.settings-panel');
     if (settingsPanel) {
       const markDirty = () => {
@@ -1889,7 +2590,299 @@
     }
   }
 
-  /* ---------------- 初始化 ---------------- */
+  /* ---------------- 真实数据补充：日志分页、工具轮换、账户、空间、会话操作 ---------------- */
+  function logRangeFrom() {
+    const range = state.logFilter.range;
+    if (range === 'today') { const start = new Date(); start.setHours(0, 0, 0, 0); return start.toISOString(); }
+    return new Date(Date.now() - Number(range || 7) * 86400000).toISOString();
+  }
+  async function loadLogs() {
+    const filter = state.logFilter;
+    const key = JSON.stringify(filter);
+    if (key !== logFilterKey) { logFilterKey = key; logPage = 1; }
+    const params = new URLSearchParams({ page: String(logPage), size: String(LOG_PAGE_SIZE) });
+    if (filter.actor !== 'all') params.set('actor', ({ 人工: 'HUMAN', AI: 'AI', 系统: 'SYSTEM' })[filter.actor] || filter.actor);
+    if (filter.type !== 'all') params.set('type', ({ 写入: 'WRITE', 审批: 'APPROVE', 索引: 'INDEX', 配置: 'CONFIG', 工具: 'TOOL', 安全: 'SECURITY' })[filter.type] || filter.type);
+    if (filter.q) params.set('q', filter.q);
+    params.set('from', logRangeFrom());
+    try {
+      const [payload, stats] = await Promise.all([
+        api.request(`/v1/changes?${params.toString()}`),
+        api.request(`/v1/changes/stats?from=${encodeURIComponent(logRangeFrom())}`),
+      ]);
+      fillLogs(payload || { items: [], total: 0 });
+      changeStatsCache = stats || changeStatsCache;
+      renderLogs();
+    } catch (error) { toast(error.message || '加载变更日志失败', 'danger'); }
+  }
+  renderLogs = function () {
+    const tbody = $el('#logRows');
+    if (!tbody) return;
+    let lastDay = '';
+    tbody.innerHTML = logs.length ? logs.map((log) => {
+      const created = Date.parse(log.createdAt);
+      const day = Number.isFinite(created) ? new Date(created).toLocaleDateString('zh-CN') : '';
+      let group = '';
+      if (day && day !== lastDay) { lastDay = day; group = `<tr class="log-day-row"><td colspan="7"><span>${esc(day)}</span><i></i></td></tr>`; }
+      return `${group}<tr data-log="${log.id}">
+        <td><span class="log-time">${esc(log.time)}</span></td>
+        <td><span class="log-actor"><span class="actor-mark ${log.actorType}">${log.actorType === 'ai' ? 'AI' : log.actorType === 'human' ? '人' : 'S'}</span>${esc(log.actor)}</span></td>
+        <td><span class="log-action">${esc(log.action)}</span></td>
+        <td><span class="log-target">${esc(log.target)}</span></td>
+        <td><span class="result-pill ${log.result === 'success' ? 'success' : log.result === 'fail' ? 'fail' : 'pending'}">${log.result === 'success' ? '成功' : log.result === 'fail' ? '失败' : '待处理'}</span></td>
+        <td>${log.commit !== '—' ? `<span class="commit-pill">${esc(log.commit)}</span>` : '<span class="muted" style="font-size:9px">—</span>'}</td>
+        <td><span class="row-go">${icon('chev-r', 'ic ic-12')}</span></td>
+      </tr>`;
+    }).join('') : `<tr><td colspan="7"><div class="empty-mini">没有匹配的记录</div></td></tr>`;
+    const totalPages = Math.max(1, Math.ceil(logTotal / LOG_PAGE_SIZE));
+    renderPager($el('#logPager'), totalPages, logPage, 'log-page');
+    const rangeLabel = state.logFilter.range === 'today' ? '今天' : state.logFilter.range === '7' ? '近 7 天' : '近 30 天';
+    const count = $el('#logCount'); if (count) count.textContent = `${rangeLabel} · ${logTotal} 条记录`;
+    const summary = changeStatsCache || {};
+    const set = (selector, value) => { const node = $el(selector); if (node) node.textContent = String(value || 0); };
+    set('#logSumTotal', summary.total != null ? summary.total : logTotal);
+    set('#logSumAuto', summary.system);
+    set('#logSumHuman', summary.human);
+    set('#logSumFail', summary.fail);
+  };
+
+  function updateWorkspaceMeta() {
+    const active = spaces.find((item) => item.id === state.docFilter.space) || spaces[0] || null;
+    const name = active ? active.name : '本地空间';
+    const nameNode = $el('#wsName'); if (nameNode) nameNode.textContent = name;
+    const meta = $el('#wsMeta'); if (meta) meta.textContent = active ? `${active.id} · 本地` : '本地';
+    const avatar = $el('#wsAvatar'); if (avatar) avatar.textContent = name.slice(0, 1);
+  }
+  function openWorkspaceModal() {
+    const rows = spaces.map((space) => {
+      const docsCount = docs.filter((doc) => doc.spaceId === space.id).length;
+      return `<button type="button" class="space-pick ${state.docFilter.space === space.id ? 'is-active' : ''}" data-workspace="${esc(space.id)}"><span class="space-mark blue">${esc(space.name.slice(0, 1))}</span><span><b>${esc(space.name)}</b><small>${space.id} · ${docsCount} 篇文档</small></span>${state.docFilter.space === space.id ? icon('check', 'ic ic-14') : ''}</button>`;
+    }).join('');
+    openModal({
+      title: '切换空间', sub: '来自 /v1/spaces 的真实空间', size: 'sm',
+      body: `<div class="space-picker">${rows || '<div class="empty-mini">尚未配置空间</div>'}</div>`,
+      footer: `<span class="spacer"></span><button type="button" class="btn ghost" data-close>关闭</button>`,
+      onMount(root) {
+        root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
+        root.querySelectorAll('[data-workspace]').forEach((button) => button.addEventListener('click', () => {
+          state.docFilter.space = button.dataset.workspace;
+          state.docFilter.folder = 'all';
+          docPage = 1;
+          closeModal();
+          updateWorkspaceMeta();
+          navigate('docs');
+          renderDocs();
+        }));
+      }
+    });
+  }
+
+  function openChatMoreModal() {
+    const conv = conversations.find((item) => item.id === state.currentConv);
+    if (!conv) { toast('请先选择会话', 'warn'); return; }
+    openModal({
+      title: '会话操作', sub: conv.title || '当前会话', size: 'sm',
+      body: `<div class="menu-list-modal">
+        <button type="button" class="menu-row" data-chat-rename>${icon('edit', 'ic ic-14')}重命名会话</button>
+        <button type="button" class="menu-row" data-chat-export>${icon('download', 'ic ic-14')}导出为 Markdown</button>
+        <button type="button" class="menu-row danger-text" data-chat-delete>${icon('trash', 'ic ic-14')}删除会话</button>
+      </div>`,
+      footer: `<span class="spacer"></span><button type="button" class="btn ghost" data-close>关闭</button>`,
+      onMount(root) {
+        root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
+        root.querySelector('[data-chat-rename]')?.addEventListener('click', () => {
+          closeModal();
+          openModal({
+            title: '重命名会话', sub: conv.title || '', size: 'sm',
+            body: `<label class="field"><span>标题</span><input type="text" id="renameTitle" value="${esc(conv.title || '')}"></label>`,
+            footer: `<button type="button" class="btn ghost" data-close>取消</button><button type="button" class="btn primary" id="renameConfirm">保存</button>`,
+            onMount(inner) {
+              inner.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
+              inner.querySelector('#renameConfirm')?.addEventListener('click', async () => {
+                const title = inner.querySelector('#renameTitle').value.trim();
+                if (!title) { toast('标题不能为空', 'warn'); return; }
+                try {
+                  await api.request(`/v1/conversations/${encodeURIComponent(conv.id)}`, { method: 'PATCH', body: { title } });
+                  conv.title = title; closeModal(); renderConversations(); renderChat(); toast('会话已重命名');
+                } catch (error) { toast(error.message || '重命名失败', 'danger'); }
+              });
+            }
+          });
+        });
+        root.querySelector('[data-chat-export]')?.addEventListener('click', () => {
+          const lines = [`# ${conv.title || '会话'}`, ''];
+          (conv.messages || []).forEach((message) => {
+            lines.push(message.role === 'user' ? `**我**：${message.text || ''}` : `**Aice**：${message.plain || ''}`);
+            lines.push('');
+          });
+          const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+          const link = document.createElement('a');
+          link.href = URL.createObjectURL(blob);
+          link.download = `aice-${conv.id}.md`;
+          document.body.appendChild(link); link.click(); link.remove();
+          closeModal(); toast('会话已导出');
+        });
+        root.querySelector('[data-chat-delete]')?.addEventListener('click', async () => {
+          if (!confirm('删除当前会话？记忆树与文档不受影响。')) return;
+          try {
+            await api.request(`/v1/conversations/${encodeURIComponent(conv.id)}`, { method: 'DELETE' });
+            closeModal(); state.currentConv = null; toast('会话已删除', 'warn');
+            const items = await api.request('/v1/conversations');
+            fillConversations(items || []); renderConversations(); renderChat();
+          } catch (error) { toast(error.message || '删除会话失败', 'danger'); }
+        });
+      }
+    });
+  }
+
+  openAccountModal = async function () {
+    try {
+      const [me, settings] = await Promise.all([api.request('/v1/auth/me'), api.request('/v1/settings')]);
+      const security = settings?.security || {};
+      const ttl = Number(security.jwtTtl || 3600);
+      const ttlText = ttl >= 86400 ? '24 小时' : ttl >= 28800 ? '8 小时' : `${Math.max(1, Math.round(ttl / 3600))} 小时`;
+      openModal({
+        title: '账户', sub: '本机管理员账户', size: 'sm',
+        body: `<div style="display:flex;align-items:center;gap:12px;padding:2px 0 16px;border-bottom:1px solid var(--line-soft)">
+          <span class="avatar" style="width:44px;height:44px;border-radius:11px;font-size:16px">${esc((me?.username || 'A').slice(0, 1))}</span>
+          <div style="display:flex;flex-direction:column;gap:2px"><b style="font-size:14px">${esc(me?.username || '—')}</b><span style="font-size:10px;color:var(--text-3)">${esc(me?.role || '管理员')}</span><span class="pill ok tiny" style="width:max-content;margin-top:3px"><i></i>已登录</span></div>
+        </div>
+        <div class="modal-section-title">会话</div>
+        <div style="display:flex;flex-direction:column;gap:4px;font-size:10.5px;color:var(--text-2)">
+          <div style="display:flex;justify-content:space-between"><span>创建时间</span><b style="font-weight:500">${esc(relTime(me?.createdAt))}</b></div>
+          <div style="display:flex;justify-content:space-between"><span>会话有效期</span><b style="font-weight:500">${esc(ttlText)}</b></div>
+          <div style="display:flex;justify-content:space-between"><span>未读通知</span><b style="font-weight:500">${notificationsCache.filter((item) => !item.read).length} 条</b></div>
+        </div>`,
+        footer: `<button type="button" class="btn ghost" id="accountPwd">修改密码</button><span class="spacer"></span><button type="button" class="btn ghost" id="accountLock">${icon('lock', 'ic ic-14')}锁定</button><button type="button" class="btn primary" data-close>完成</button>`,
+        onMount(root) {
+          root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
+          root.querySelector('#accountPwd')?.addEventListener('click', openPasswordModal);
+          root.querySelector('#accountLock')?.addEventListener('click', () => { closeModal(); logoutToLogin(); });
+        }
+      });
+    } catch (error) { toast(error.message || '读取账户失败', 'danger'); }
+  };
+
+  openAbout = async function () {
+    try {
+      const info = await api.request('/v1/system/info');
+      applySystemInfo(info);
+      const components = Array.isArray(info?.components) ? info.components.map((item) => `${esc(item.name)} ${esc(item.version)}`).join(' · ') : '—';
+      openModal({
+        title: '关于 Aice', sub: '本地优先的个人 AI 记忆库', size: 'sm',
+        body: `<div style="display:flex;align-items:center;gap:14px;padding:2px 0 16px;border-bottom:1px solid var(--line-soft)">
+          <span class="logo lg"><svg viewBox="0 0 24 24"><path d="M12 3.2 19.6 21h-3.9l-1.6-3.9H9.9L8.3 21H4.4L12 3.2zm0 6.2-1.7 4.4h3.4L12 9.4z"/></svg></span>
+          <div><b style="font-size:15px">Aice</b><div style="font-size:10px;color:var(--text-3)">${esc(info?.appVersion ? 'v' + String(info.appVersion).replace(/^v/, '') : 'v—')} · ${esc(info?.buildTime || '—')}</div></div>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;padding-top:14px;font-size:10px;color:var(--text-3)"><span>组件<br><b style="color:var(--text-2);font-weight:550">${components}</b></span><span>运行环境<br><b style="color:var(--text-2);font-weight:550">${esc(info?.runtime || '—')}</b></span><span>数据根目录<br><b style="color:var(--text-2);font-weight:550">${esc(info?.dataRoot || '—')}</b></span></div>`,
+        footer: `<span class="spacer"></span><button type="button" class="btn ghost" data-close>关闭</button>`,
+        onMount(root) { root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal)); }
+      });
+    } catch (error) { toast(error.message || '读取版本信息失败', 'danger'); }
+  };
+
+  async function openLatestCommit() {
+    const latest = overview.latestCommit;
+    if (!latest?.shortHash && !latest?.hash) { toast('尚无提交记录', 'warn'); return; }
+    const hash = latest.shortHash || String(latest.hash).slice(0, 8);
+    try {
+      const payload = await api.request(`/v1/changes?q=${encodeURIComponent(hash)}&size=20`);
+      const item = (payload?.items || []).find((row) => String(row.commit || '').startsWith(String(latest.hash || hash)));
+      if (item) { openLogModal(item.id); return; }
+    } catch (error) { /* 查询失败时回退到日志页 */ }
+    navigate('logs');
+    toast(`最近提交 ${hash}，可在变更日志中查看`);
+  }
+
+  renderTools = function () {
+    const grid = $el('#toolsGrid');
+    if (!grid) return;
+    grid.innerHTML = tools.map((tool) => {
+      const statusMap = { connected: ['ok', '已连接'], paused: ['warn', '已暂停'], disconnected: ['subtle', '未连接'] };
+      const [cls, text] = statusMap[tool.status];
+      return `<section class="card tool-card">
+        <div class="tool-top">
+          <span class="tool-icon" style="background:${tool.color}">${esc(tool.icon)}</span>
+          <div class="tool-info"><h3>${esc(tool.name)}<span class="pill ${cls} tiny"><i></i>${text}</span></h3><p>${esc(tool.kind)}</p></div>
+          <label class="switch" title="${tool.status === 'connected' ? '停用' : '启用'}"><input type="checkbox" data-tool-toggle="${esc(tool.id)}" ${tool.status === 'connected' ? 'checked' : ''}><i></i></label>
+        </div>
+        <div class="tool-cap-row">${tool.caps.map((cap) => `<span class="cap ${['删除', 'SQL', '脚本'].includes(cap) ? 'high' : ''}">${esc(cap)}</span>`).join('')}<span class="cap">${esc(tool.endpoint)}</span></div>
+        <div class="tool-foot"><div class="tool-meta"><b>${esc(tool.calls)} 次调用</b><span>最近 ${esc(tool.last)}</span></div><button type="button" class="tool-test" data-tool-test="${esc(tool.id)}">${icon('flask', 'ic ic-12')}测试</button><button type="button" class="link-btn" data-tool-rotate="${esc(tool.id)}">轮换令牌</button><button type="button" class="link-btn" data-tool-config="${esc(tool.id)}">权限配置</button></div>
+      </section>`;
+    }).join('');
+  };
+
+  function rotateToolToken(id) {
+    const tool = tools.find((item) => item.id === id);
+    if (!tool) return;
+    if (!confirm(`轮换「${tool.name}」的令牌？旧令牌会立即失效。`)) return;
+    api.request(`/v1/tools/${encodeURIComponent(id)}/rotate-token`, { method: 'POST', body: {} }).then((result) => {
+      openModal({
+        title: '令牌已轮换', sub: '明文只显示这一次', size: 'sm',
+        body: `<div class="modal-note">${icon('key', 'ic ic-14')}<span>新令牌：</span></div><div class="boot-log" style="margin-top:10px"><div>${esc(result.key || '')}</div></div>`,
+        footer: `<button type="button" class="btn primary" id="copyRotated">复制令牌</button><button type="button" class="btn ghost" data-close>完成</button>`,
+        onMount(root) {
+          root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
+          root.querySelector('#copyRotated')?.addEventListener('click', () => copyText(result.key || ''));
+        }
+      });
+      loadAll();
+    }).catch((error) => toast(error.message || '轮换令牌失败', 'danger'));
+  }
+
+  renderPersonas = function () {
+    const grid = $el('#personaGrid');
+    if (!grid) return;
+    grid.innerHTML = personas.map((persona) => `
+      <section class="card persona-card">
+        <div class="persona-top">
+          <span class="persona-avatar ${persona.avatar}">${esc(persona.name.slice(0, 1))}</span>
+          <div class="persona-title"><h4>${esc(persona.name)}</h4><span>${esc(persona.tone)}</span></div>
+          ${persona.isDefault ? '<span class="pill blue tiny">默认</span>' : ''}
+        </div>
+        <p class="persona-desc">${esc(persona.desc)}</p>
+        <div class="persona-prompt">${esc(persona.prompt)}</div>
+        <div class="persona-meta"><span class="cap">${esc(persona.model)}</span><span class="cap">温度 ${esc(persona.temp)}</span><span class="cap">${esc(persona.citation)}</span></div>
+        <div class="persona-foot">
+          <button type="button" class="btn ghost persona-test-btn" data-test-persona="${esc(persona.id)}">${icon('flask', 'ic ic-12')}试聊</button>
+          <button type="button" class="btn ghost" data-edit-persona="${esc(persona.id)}">${icon('edit', 'ic ic-12')}编辑</button>
+          <button type="button" class="link-btn" data-history-persona="${esc(persona.id)}">历史</button>
+          <button type="button" class="link-btn danger-text" data-delete-persona="${esc(persona.id)}">删除</button>
+          <span class="spacer"></span>${persona.isDefault ? '' : `<button type="button" class="link-btn" data-default-persona="${esc(persona.id)}">设为默认</button>`}
+        </div>
+      </section>`).join('') + `<button type="button" class="card add-persona" id="addPersonaCard">${icon('plus')}<span>新建人设</span></button>`;
+    grid.querySelectorAll('[data-test-persona]').forEach((button) => button.addEventListener('click', () => openPersonaPreview(button.dataset.testPersona)));
+    grid.querySelectorAll('[data-edit-persona]').forEach((button) => button.addEventListener('click', () => openPersonaModal(button.dataset.editPersona)));
+    grid.querySelectorAll('[data-default-persona]').forEach((button) => button.addEventListener('click', async () => {
+      try {
+        await api.request(`/v1/personas/${encodeURIComponent(button.dataset.defaultPersona)}/default`, { method: 'POST', body: {} });
+        const items = await api.request('/v1/personas'); fillPersonas(items || []); renderPersonas(); toast('默认人设已更新');
+      } catch (error) { toast(error.message || '设置默认人设失败', 'danger'); }
+    }));
+    grid.querySelectorAll('[data-delete-persona]').forEach((button) => button.addEventListener('click', async () => {
+      const persona = personas.find((item) => item.id === button.dataset.deletePersona);
+      if (!confirm(`删除人设「${persona?.name || ''}」？`)) return;
+      try {
+        await api.request(`/v1/personas/${encodeURIComponent(persona.rawId)}`, { method: 'DELETE' });
+        const items = await api.request('/v1/personas'); fillPersonas(items || []); renderPersonas(); toast('人设已删除', 'warn');
+      } catch (error) { toast(error.message || '删除人设失败', 'danger'); }
+    }));
+    grid.querySelectorAll('[data-history-persona]').forEach((button) => button.addEventListener('click', async () => {
+      const persona = personas.find((item) => item.id === button.dataset.historyPersona);
+      try {
+        const history = await api.request(`/v1/personas/${encodeURIComponent(persona.rawId)}/history`);
+        openModal({
+          title: `历史 · ${persona.name}`, sub: '变更前快照', size: 'md',
+          body: `<div class="version-list">${(history || []).map((item) => `<div class="version-item"><span class="version-dot"></span><div><b>v${esc(item.version)}</b><div><span>${esc(relTime(item.updatedAt || item.createdAt))}</span><span> · ${esc(item.tone || '')}</span></div></div></div>`).join('') || '<div class="empty-mini">尚无历史版本</div>'}</div>`,
+          footer: `<span class="spacer"></span><button type="button" class="btn ghost" data-close>关闭</button>`,
+          onMount(root) { root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal)); }
+        });
+      } catch (error) { toast(error.message || '读取人设历史失败', 'danger'); }
+    }));
+    grid.querySelector('#addPersonaCard')?.addEventListener('click', () => openPersonaModal(null));
+  };
+
+
   let modalTrigger = null;
   let modalKeyHandler = null;
   const baseOpenModal = openModal;
@@ -1927,6 +2920,7 @@
     try { sessionStorage.removeItem('aice-authed'); } catch (error) { /* 清除原型演示登录态 */ }
     try { sessionStorage.removeItem('aice.token'); } catch (error) { /* 会话令牌由 api 层管理 */ }
     state.loggedIn = false;
+    state.loginShown = false; // 每次页面加载都从启动页重新进入登录
     state.currentConv = null;
     conversations.length = 0; // 清除原型会话，避免登录前请求 mock id
     docs.length = 0; // 清除原型文档
@@ -1941,25 +2935,24 @@
     favoriteDocs.clear();
     const win = $el('.win-controls'); // 保留原型自绘窗口按钮；内嵌窗口无系统边框。
     if (native) {
+      showBoot({ phase: 'starting', port: api.currentPort(), message: '正在检查本地服务状态' }); // 首屏先呈现启动过程，避免服务启动中露出登录输入框
       try {
         const status = await api.invoke('local_status');
         api.setPort(status.port || 1008);
         applyService(status, null);
-        if (!status.configured) { showSetupWizard(status); return; }
+        if (!status.configured) { clearInterval(bootTimer); showSetupWizard(status); return; }
         if (status.phase !== 'ready') {
-          showLogin(status.message || '服务未启动，正在尝试启动…', false, status.username);
-          setServiceButton(true);
-          try { await api.invoke('start_local'); } catch (error) { /* 启动失败由等待结果提示 */ }
-          const ready = await waitForReady();
-          if (ready) { showLogin('本地服务已就绪', true, ready.username); }
-          else {
-            setLoginStatus('本地服务启动失败，请点击“启动本地服务”重试', false);
-            setServiceButton(true);
+          const ready = await bootUntilReady(status, status.phase !== 'starting');
+          if (!ready) {
+            setServiceButton(false);
+            return;
           }
           return;
         }
+        clearInterval(bootTimer);
         showLogin('本地服务已就绪', true, status.username);
       } catch (error) {
+        clearInterval(bootTimer);
         showLogin(error.message || '无法读取本机服务状态', false);
         setServiceButton(true);
         return;
@@ -1976,6 +2969,25 @@
       } catch (error) { api.clearToken(); }
     }
   }
+  function wireBootActions() {
+    const retry = $el('#bootRetry');
+    if (retry) retry.addEventListener('click', async () => {
+      retry.hidden = true;
+      let status;
+      try { status = await api.invoke('local_status'); } catch (error) { status = { phase: 'stopped', port: api.currentPort() }; }
+      if (status.phase === 'starting') { showBoot(status); }
+      const ready = await bootUntilReady(status, true);
+      if (!ready) setServiceButton(false);
+    });
+    const later = $el('#bootLater');
+    if (later) later.addEventListener('click', () => {
+      bootCancelled = true; // 停止后台自动跳转，避免登录页在用户输入时被重置
+      clearInterval(bootTimer);
+      showLogin('本地服务尚未就绪，登录入口已锁定', false);
+      setServiceButton(true);
+    });
+  }
+
   function wireWindowControls() {
     const controls = $el('.win-controls');
     if (!native) { controls?.remove(); return; }
@@ -2007,6 +3019,7 @@
   }
 
   document.addEventListener('DOMContentLoaded', () => {
+    wireBootActions();
     wireStaticButtons();
     wireExtraDelegates();
     wireWindowControls();
