@@ -58,6 +58,8 @@ def chunk_sections(sections: list[dict], size: int = 800, overlap: int = 100) ->
         previous = -1  # 下一次匹配必须越过上一个片段起点。
         for expected, end in _window_ranges(text, size, overlap):  # 精确偏移同时解决重复文本歧义。
             piece = text[expected:end]  # 根据实际窗口提取内容。
+            if not piece.strip():  # 纯空白窗口没有语义，也不能进入嵌入后端。
+                continue  # 跳过空切片避免污染全文与向量索引。
             begin = text.find(piece, max(previous + 1, expected))  # 从上个起点之后查找且不回退到重复旧内容。
             previous = begin  # 保存本次片段起点供下一片使用。
             line_start = section["line_start"] + text[:begin].count("\n")  # 累计片段之前的源换行。

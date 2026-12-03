@@ -32,7 +32,7 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter; // 使�
 
 @Component // 不修改既有CapabilityClient的端点白名单
 public class ChatProxy { // 代理只转发受控事件并在合法完成时提交会话
-    private static final Set<String> EVENTS = Set.of("token", "citations", "error", "done"); // 上游任意其他事件均不能扩大公共协议
+    private static final Set<String> EVENTS = Set.of("token", "reasoning", "citations", "error", "done"); // 上游思考过程与正文都按白名单实时透传
     private static final long MAX_BYTES = 2L * 1024 * 1024; // 单次上游流最多读取二MiB
     private final ObjectMapper json; // 保存共享JSON配置
     private final ConversationService conversations; // 保存成功历史追加和租约释放入口

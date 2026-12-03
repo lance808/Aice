@@ -1,6 +1,7 @@
 from contextlib import contextmanager  # 确保每次操作都关闭 SQLite 短连接。
 import json  # 编码标题路径及扩展元数据。
 from pathlib import Path  # 接收索引数据库路径。
+import re  # 把自然语言问题切分为可检索短语。
 import sqlite3  # 仅使用标准库实现持久化全文检索。
 from threading import RLock  # 同一实例的方法通过可重入锁同步。
 
@@ -91,15 +92,62 @@ class FTSIndex:  # 封装分块、全文表和独立文档清单。
     def list_chunks(self, space: str) -> list[dict]:  # 提供契约允许的增量分块清单别名。
         return self.chunks(space)  # 复用加锁及短连接实现。
 
+    @staticmethod  # 短语切分不依赖索引状态。
+    def _phrases(query: str) -> tuple[str, list[str]]:  # 完整短语失败时可退化为滑窗片段。
+        whole = query.strip()  # 先保留整句精确检索机会。
+        if len(whole) < 3 or re.search(r"\s", whole):  # 太短或含空白的整句不适合短语匹配。
+            whole = ""  # 交给片段检索处理。
+        segments = []  # 保存按中英文边界切出的候选片段。
+        for part in re.findall(r"[\u3400-\u4dbf\u4e00-\u9fff]+|[A-Za-z0-9_]+", query):  # 只在中文连续串与英文数字词边界切分。
+            if re.fullmatch(r"[\u3400-\u4dbf\u4e00-\u9fff]+", part):  # 中文没有空格，需要自行生成可匹配窗口。
+                if len(part) <= 4:  # 短中文串整体保留。
+                    segments.append(part)  # 直接作为候选短语。
+                else:  # 长中文串切成重叠四字窗口。
+                    for index in range(0, len(part) - 3, 2):  # 步长二保留足够上下文同时控制数量。
+                        segments.append(part[index:index + 4])  # 四字窗口能被 trigram 索引命中。
+                    segments.append(part[-4:])  # 补上末尾窗口避免丢掉句尾信息。
+            elif len(part) >= 2:  # 英文数字词至少两个字符才有检索意义。
+                segments.append(part)  # 保留完整词。
+        seen, ordered = set(), []  # 去重且保持原顺序便于稳定复现。
+        for segment in segments:  # 只保留有检索价值的唯一片段。
+            if segment and segment not in seen:  # 重复窗口不重复查询。
+                seen.add(segment)  # 记录已使用片段。
+                ordered.append(segment)  # 保留首次出现顺序。
+        return whole, ordered[:12]  # 限制片段数避免生成过长的 FTS 表达式。
+
     def query_keyword(self, query: str, space: str, top_k: int = 5) -> list[dict]:  # 在指定空间执行安全精确字符串检索。
         query = query.strip()  # 去掉没有检索意义的首尾空白。
         if not query or top_k <= 0:  # 空查询或零条结果无需打开连接。
             return []  # 明确返回空结果。
+        whole, segments = self._phrases(query)  # 生成整句与可退化的检索片段。
         with self._connection() as connection:  # 检索期间持有实例同步锁。
-            if len(query) < 3:  # 三元组索引不支持一两个字符的 MATCH。
-                escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")  # 把 LIKE 通配符转为普通字符。
-                rows = connection.execute("SELECT chunks.*, 0.0 AS score FROM chunks WHERE space = ? AND text LIKE ? ESCAPE '\\' ORDER BY chunk_id LIMIT ?", (space, "%" + escaped + "%", top_k)).fetchall()  # 短查询明确回退到同空间 LIKE。
-            else:  # 三字符及以上使用真正的 FTS5 三元组索引。
-                quoted = '"' + query.replace('"', '""') + '"'  # 将整段查询引用为字面短语以屏蔽 FTS 语法。
-                rows = connection.execute("SELECT chunks.*, -bm25(fts) AS score FROM fts JOIN chunks ON chunks.chunk_id = fts.chunk_id WHERE fts MATCH ? AND chunks.space = ? ORDER BY bm25(fts), chunks.chunk_id LIMIT ?", (quoted, space, top_k)).fetchall()  # 参数化搜索且结果严格按空间隔离。
-            return [self._item(row) for row in rows]  # 保证所有结果都包含统一公共字段。
+            rows, seen = [], set()  # 逐层补充结果并保持首次命中顺序。
+
+            def collect(items) -> None:  # 同一分块只保留优先级最高的一次命中。
+                for row in items:  # 每行都包含统一公共字段。
+                    chunk_id = row["chunk_id"]  # 稳定主键用于去重。
+                    if chunk_id in seen:  # 已由更高优先级检索命中。
+                        continue  # 不重复输出。
+                    seen.add(chunk_id)  # 记录已收集分块。
+                    rows.append(row)  # 保留原始数据库行。
+
+            def match(expression: str, limit: int):  # 统一参数化 FTS5 短语查询。
+                return connection.execute("SELECT chunks.*, -bm25(fts) AS score FROM fts JOIN chunks ON chunks.chunk_id = fts.chunk_id WHERE fts MATCH ? AND chunks.space = ? ORDER BY bm25(fts), chunks.chunk_id LIMIT ?", (expression, space, limit)).fetchall()  # 参数化搜索且结果严格按空间隔离。
+
+            def like(term: str, limit: int):  # 两字符片段使用同空间 LIKE 回退。
+                escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")  # 把 LIKE 通配符转为普通字符。
+                return connection.execute("SELECT chunks.*, 0.0 AS score FROM chunks WHERE space = ? AND text LIKE ? ESCAPE '\\' ORDER BY chunk_id LIMIT ?", (space, "%" + escaped + "%", limit)).fetchall()  # 短词明确回退到同空间模糊匹配。
+
+            if whole:  # 第一层优先整句精确命中，精度最高。
+                collect(match('"' + whole.replace('"', '""') + '"', top_k))  # 将整段查询引用为字面短语以屏蔽 FTS 语法。
+            if not rows:  # 整句未命中时才放宽到四字窗口。
+                long_segments = [segment for segment in segments if len(segment) >= 3][:8]  # 三元组索引只接受三字符及以上短语。
+                if long_segments:  # 没有可匹配长片段时不构造空表达式。
+                    expression = " OR ".join('"' + segment.replace('"', '""') + '"' for segment in long_segments)  # 片段之间按任意命中放宽召回。
+                    collect(match(expression, top_k * 2))  # 多取一些候选再按 bm25 排序截断。
+            if not rows:  # 长片段仍未命中时使用短词模糊匹配。
+                for term in [segment for segment in segments if len(segment) < 3][:6]:  # 只接受有意义的短词。
+                    collect(like(term, top_k))  # 逐词补充结果。
+            if not rows:  # 所有片段都未命中时保留整句模糊匹配。
+                collect(like(query, top_k))  # 兼容含标点或极少字符的问题。
+            return [self._item(row) for row in rows[:top_k]]  # 保证所有结果都包含统一公共字段。

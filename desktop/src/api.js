@@ -65,8 +65,12 @@
     if (!response.ok) {
       const text = await response.text();
       let message = '请求失败：HTTP ' + response.status;
-      try { const parsed = JSON.parse(text); if (parsed && parsed.message) message = parsed.message; } catch (error) { /* 保留默认错误 */ }
-      throw new Error(message);
+      let code = null;
+      try { const parsed = JSON.parse(text); if (parsed && parsed.message) message = parsed.message; if (parsed && parsed.code) code = parsed.code; } catch (error) { /* 保留默认错误 */ }
+      const failure = new Error(message);
+      failure.status = response.status; // 供界面区分会话失效与网络失败
+      failure.code = code;
+      throw failure;
     }
     const reader = response.body.getReader();
     const decoder = new TextDecoder('utf-8', { fatal: true });

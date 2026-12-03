@@ -77,7 +77,7 @@ class Retriever:  # 统一全文、向量和倒数排名融合的公共检索入
         with self._lock:  # 同一实例同步整体串行执行。
             for selected in spaces:  # 逐空间对账以保持查询边界明确。
                 documents = self.index.all_docs(selected)  # 独立清单包含完全空的文档。
-                chunks = self.index.chunks(selected)  # 从既有索引读取全部公共字段。
+                chunks = [item for item in self.index.chunks(selected) if str(item.get("text", "")).strip()]  # 纯空白切片不能进入嵌入后端。
                 model_id = str(self.embedder.model_id)  # 模型变化也使文档成为待更新项。
                 previous = self.store.all_docs(selected, model_id=model_id)  # 只信任同一真实模型已同步的哈希。
                 existing = self.store.list_chunks(selected)  # 向量分块清单用于删除消失及缩短文档的旧窗口。

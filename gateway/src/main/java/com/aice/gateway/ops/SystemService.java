@@ -83,13 +83,19 @@ public class SystemService {
         if (pending > 0) {
             items.add(notification("approval", "还有 " + pending + " 条待审批", "外部写入需要人工确认", "approvals"));
         }
-        long unconfigured = count("SELECT COUNT(*) FROM model_config WHERE user_id=? AND (base_url IS NULL OR base_url='')", userId);
-        if (unconfigured > 0) {
+        long usableModels = count("SELECT COUNT(*) FROM model_config WHERE user_id=? AND enabled=1 AND base_url IS NOT NULL AND base_url<>''", userId); // 只有至少一个可用模型才算配置完成
+        if (usableModels == 0) { // 只有完全没有任何可用模型时才提示
             items.add(notification("model", "模型尚未配置", "在模型设置中填写 API 地址后才能生成回答", "models"));
         }
-        long failed = count("SELECT COUNT(*) FROM index_task WHERE user_id=? AND status='error'", userId);
+        long failed = count("SELECT COUNT(*) FROM index_task WHERE user_id=? AND status='error' AND julianday(created_at)>=julianday('now','-1 day')", userId); // 只提示最近的失败
         if (failed > 0) {
             items.add(notification("index", "有 " + failed + " 个索引任务失败", "可在设置或日志中查看并重试", "settings"));
+        }
+        Map<String, Object> stats = documents.stats(userId, "all"); // 文档存在但尚未建立索引时给出可操作提示
+        long docs = stats.get("docs") instanceof Number value ? value.longValue() : 0; // 统计结果由文档服务提供
+        long chunks = stats.get("chunks") instanceof Number value ? value.longValue() : 0; // 检索块数量为零表示索引未建立
+        if (docs > 0 && chunks == 0) { // 索引为空无法检索
+            items.add(notification("index", "知识库尚未建立索引", "在设置中重建索引后才能检索文档", "settings"));
         }
         return items;
     }

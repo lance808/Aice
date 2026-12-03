@@ -243,6 +243,50 @@ def free_port(port):  # 未知占用一律拒绝连接或接管。
         except OSError:  # 占用或权限错误都拒绝启动。
             return False  # 不尝试终止占用者。
 
+def probe_process_alive(pid):  # 只查询进程是否存在，绝不终止任何进程。
+    try:  # 使用受限查询句柄避免权限要求过高。
+        import ctypes  # 仅在需要时加载系统绑定。
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION。
+        if not handle:  # 无法打开说明进程不存在或已退出。
+            return False  # 保守视为已退出。
+        ctypes.windll.kernel32.CloseHandle(handle)  # 立即释放查询句柄。
+        return True  # 进程仍存在。
+    except (OSError, AttributeError, ValueError):  # 非 Windows 或参数异常时按未知处理。
+        return True  # 无法确认时保留记录，不冒险删除。
+
+
+def clear_stale_record(home):  # 只有记录中的进程全部退出才清理失效运行记录。
+    path = checked(home, "runtime/run.json")  # 只处理固定运行记录。
+    if not path.exists():  # 没有记录时无需清理。
+        return True  # 视为可继续。
+    try:  # 记录损坏时必须保留给人工核实。
+        records = json.loads(path.read_text(encoding="utf-8-sig"))  # 仅按数据解析。
+    except (OSError, ValueError):  # 无法读取或格式错误。
+        return False  # 不删除可能仍有归属的记录。
+    if not isinstance(records, list) or not records:  # 结构异常时保留。
+        return False  # 交由启动脚本人工核实。
+    pids = set()  # 收集主进程与启动器子进程编号。
+    for record in records:  # 兼容网关与能力服务记录。
+        if not isinstance(record, dict):  # 单条记录必须是对象。
+            return False  # 不猜测损坏记录的含义。
+        try:  # 编号只接受正整数。
+            pids.add(int(record.get("pid", 0)))  # 主进程编号。
+            for child in record.get("children", []) or []:  # 启动器可能派生真实解释器。
+                pids.add(int(child.get("pid", 0)))  # 子进程编号。
+        except (TypeError, ValueError):  # 非法编号视为损坏。
+            return False  # 保留记录等待人工处理。
+    pids.discard(0)  # 忽略缺省编号。
+    if not pids:  # 没有任何可核验进程。
+        return False  # 不自动删除空记录。
+    if any(probe_process_alive(pid) for pid in pids):  # 任一记录进程仍存在就必须人工核实。
+        return False  # 不覆盖仍可能运行的记录。
+    try:  # 全部进程已退出才允许清理。
+        path.unlink()  # 删除失效记录，下一次启动重新写入。
+    except OSError:  # 文件被占用时保持原状。
+        return False  # 状态查询仍报告需要停止操作。
+    return True  # 已清理失效记录。
+
+
 def status(home):  # 对外只暴露无秘密的固定状态对象。
     result = {"native": True, "configured": False, "username": "", "port": DEFAULT_PORT, "phase": "unconfigured", "message": "请完成首次账号与端口配置。"}  # 保持前后端契约固定。
     if not checked(home, ".env").exists():  # 未配置时仍须检查原库是否已有用户。
@@ -270,7 +314,7 @@ def status(home):  # 对外只暴露无秘密的固定状态对象。
     if owned_running(home):  # 健康响应前必须先确认进程归属。
         ready = healthy(result["port"], "/v1/health") and healthy(8000, "/health")  # 两服务都必须健康。
         result.update(phase="ready" if ready else "error", message="本地服务已就绪。" if ready else "本项目服务进程存在但健康检查未通过，请先停止后重试。")  # 不把未知服务当作本应用。
-    elif checked(home, "runtime/run.json").exists():  # 旧记录保留并由启动脚本核验停止。
+    elif checked(home, "runtime/run.json").exists() and not clear_stale_record(home):  # 只有确认全部进程退出才自动清理
         result.update(phase="error", message="存在过期或未能核实的运行记录，请先使用停止操作。")  # 不自动删除原进程记录。
     elif not free_port(result["port"]) or not free_port(8000):  # 没有归属证据的监听不能连接。
         result.update(phase="error", message="网关或内部端口已被未知服务占用，桌面不会接管，请更换端口或人工核实。")  # 不按端口杀进程。
@@ -342,6 +386,13 @@ def write_control(home, phase):  # 控制文件只记录非秘密阶段与时间
 
 def service(home, stop=False):  # 使用固定启动脚本同步完成启停。
     with operation_lock(home):  # 与初始化和端口变更互斥。
+        try:  # 诊断记录失败不能阻断启停。
+            log_path = home / "runtime" / "logs" / "desktop-helper.log"  # 只写应用根日志。
+            log_path.parent.mkdir(parents=True, exist_ok=True)  # 日志目录与启动脚本共用。
+            with log_path.open("ab") as diagnostic:
+                diagnostic.write((json.dumps({"python": sys.executable, "stop": stop, "time": time.strftime("%Y-%m-%dT%H:%M:%S")}, ensure_ascii=False) + "\n").encode("utf-8"))  # 记录实际解释器便于定位权限差异。
+        except OSError:  # 日志不可写不影响正式启停。
+            pass  # 继续执行固定启动流程。
         if not (CODE_ROOT / "start.ps1").is_file():  # 单独复制 exe 不能凭空启动缺失后端。
             raise SafeError("服务不可用：需要包含 scripts、start.ps1 和 .venv 的完整项目。")  # 不自动下载任何代码。
         if not stop:  # 启动前验证配置、用户和端口。

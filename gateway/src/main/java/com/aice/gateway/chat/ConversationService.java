@@ -23,6 +23,7 @@ public class ConversationService { // 通过内存租约与数据库版本比较
     private record Stored(long id, String role, String content) {} // 保留消息主键供压缩时精确删除
     private static final int MAX_HISTORY_CHARS = 24000; // 限制每次传给上游的原始历史字符预算
     private static final int MAX_SUMMARY_CHARS = 6000; // 为确定性历史摘录设置固定上限
+    private static final java.util.regex.Pattern CONVERSATION_ID = java.util.regex.Pattern.compile("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"); // 只接受标准 UUID 作为可重建的会话编号
     private final JdbcTemplate jdbc; // 保存共享参数化数据库入口
     private final TransactionTemplate transactions; // 仅用于追加和历史压缩的短事务
     private final int messageLimit; // 最近轮数转换成消息数后保持有界
@@ -38,11 +39,13 @@ public class ConversationService { // 通过内存租约与数据库版本比较
         private final List<Message> history; // 固定准备时的历史快照
         private final Slot slot; // 保存当前持有的独占许可
         private final AtomicBoolean closed = new AtomicBoolean(); // 避免多个清理路径重复释放
+        private final boolean created; // 标记本轮是否新建会话，失败时用于回收空记录
         private boolean appended; // 同一租约至多追加一个成功回合
-        private Prepared(State state, List<Message> history, Slot slot) { // 只允许会话服务创建合法租约
+        private Prepared(State state, List<Message> history, Slot slot, boolean created) { // 只允许会话服务创建合法租约
             this.state = state; // 记录已验证的数据库状态
             this.history = List.copyOf(history); // 禁止代理改变历史快照
             this.slot = slot; // 保留完整请求期的许可
+            this.created = created; // 新建会话在失败时不能残留在列表
         } // 准备结果构造结束
         public String id() { // 向代理提供会话标识用于元事件
             return state.id(); // 不暴露数据库内部身份字段
@@ -53,6 +56,15 @@ public class ConversationService { // 通过内存租约与数据库版本比较
         @Override // 允许所有代理出口统一使用资源清理语义
         public void close() { // 可以在任意线程释放准备时取得的许可
             if (closed.compareAndSet(false, true)) { // 完成、失败和取消竞争时只释放一次
+                boolean appended; // 在同步块内读取追加结果
+                synchronized (this) { appended = this.appended; } // 与append使用同一把锁保证可见性
+                if (created && !appended) { // 本轮新建且没有任何成功回合时删除空会话
+                    try { // 清理失败不能影响租约释放
+                        jdbc.update("DELETE FROM conversation WHERE id=? AND user_id=? AND message_count=0 AND key_id IS ?", state.id(), state.userId(), state.keyId()); // 只删除仍为空的本人会话
+                    } catch (RuntimeException ignored) { // 数据库瞬时错误保留会话不影响后续请求
+                        // 列表最多保留一条空记录，不阻断对话
+                    } // 空会话清理结束
+                } // 失败轮次清理判断结束
                 slot.permit.release(); // 下一请求只能在上一完整任务退出后进入
                 releaseReference(state.id(), slot); // 最后一个请求离开时回收映射
             } // 单次释放检查结束
@@ -85,9 +97,18 @@ public class ConversationService { // 通过内存租约与数据库版本比较
             if (!acquired) { // 已有同会话长请求时要求调用方稍后重试
                 throw new HttpException(409, 40902, "会话正在处理中，请稍后重试"); // 竞争失败发生在流开始之前
             } // 租约获取检查结束
+            boolean created = false; // 记录本轮是否新建会话，失败轮次需要在关闭时清理空记录
             if (optionalId == null) { // 新会话首先以可信身份建立空记录
-                String title = title(firstQuery); // 用首个问题生成可读标题
-                jdbc.update("INSERT INTO conversation(id,user_id,space,key_id,title,preview,message_count,last_message_at) VALUES(?,?,?,?,?,?,?,?)", id, userId, space, keyId, title, "", 0, java.time.Instant.now().toString()); // 不接受客户端指定其他用户或密钥
+                insertConversation(id, userId, space, keyId, firstQuery); // 用首个问题生成可读标题
+                created = true; // 标记为本次新建
+            } else if (conversationExists(id)) { // 已有会话继续沿用原记录
+                // 归属校验统一交给 owned()，这里只区分是否需要创建
+            } else { // 客户端重试失败轮次的编号时允许重建同一会话
+                if (!CONVERSATION_ID.matcher(id).matches()) { // 客户端只能使用标准 UUID 作为重建编号
+                    throw new HttpException(400, 40001, "会话编号不合法"); // 拒绝任意编号探测
+                } // 编号格式检查结束
+                insertConversation(id, userId, space, keyId, firstQuery); // 使用客户端持有的编号重建空会话
+                created = true; // 同样按新建记录处理
             } // 新会话创建结束
             State state = owned(userId, keyId, space, id); // 用户、空间及可空密钥必须全部匹配
             List<Message> history = new ArrayList<>(); // 按确定性记忆提示与真实历史顺序组装
@@ -97,7 +118,7 @@ public class ConversationService { // 通过内存租约与数据库版本比较
             for (Stored item : messages(id)) { // 数据库只保留压缩后的最近有界消息
                 history.add(new Message(item.role(), clip(item.content(), 16000))); // 防止单条过长答案违反Python历史字段上限
             } // 原始消息组装结束
-            return new Prepared(state, history, slot); // 将独占许可明确转交给完整代理任务
+            return new Prepared(state, history, slot, created); // 将独占许可与新建标记明确转交给完整代理任务
         } catch (InterruptedException error) { // 准备等待被容器取消时保留中断语义
             Thread.currentThread().interrupt(); // 不能清除上层取消信号
             throw new HttpException(409, 40902, "会话准备已取消"); // 尚未开始SSE时仍返回统一错误
@@ -181,6 +202,15 @@ public class ConversationService { // 通过内存租约与数据库版本比较
         }
         return detail(userId, id);
     } // 会话重命名结束
+
+    private boolean conversationExists(String id) { // 只判断编号是否已被任何用户占用，不泄露归属
+        return !jdbc.queryForList("SELECT 1 FROM conversation WHERE id=?", id).isEmpty(); // 不存在时允许按客户端编号重建
+    } // 会话存在性检查结束
+
+    private void insertConversation(String id, long userId, String space, Long keyId, String firstQuery) { // 新会话只记录可信身份与标题
+        String title = title(firstQuery); // 用首个问题生成可读标题
+        jdbc.update("INSERT INTO conversation(id,user_id,space,key_id,title,preview,message_count,last_message_at) VALUES(?,?,?,?,?,?,?,?)", id, userId, space, keyId, title, "", 0, java.time.Instant.now().toString()); // 不接受客户端指定其他用户或密钥
+    } // 会话插入结束
 
     private State owned(long userId, Long keyId, String space, String id) { // 所有聊天重用都要求三项归属完全相同
         List<State> rows = jdbc.query("SELECT id,user_id,space,key_id,summary,version FROM conversation WHERE id=? AND user_id=? AND space=? AND key_id IS ?", (row, index) -> new State(row.getString("id"), row.getLong("user_id"), row.getString("space"), row.getObject("key_id") == null ? null : row.getLong("key_id"), row.getString("summary"), row.getLong("version")), id, userId, space, keyId); // 可空密钥也用SQLite的IS精确比较

@@ -22,23 +22,31 @@ import java.util.Comparator; // 使目录树的展示顺序保持确定
 import java.util.List; // 表达空间列表与树节点列表
 import java.util.Map; // 返回明确白名单字段
 import java.util.Set; // 指定安全打开选项
+import org.slf4j.Logger; // 记录受控目录创建失败的固定分类
+import org.slf4j.LoggerFactory; // 建立不输出用户路径的日志句柄
+import org.springframework.web.bind.annotation.DeleteMapping; // 开放受控目录删除
 import org.springframework.web.bind.annotation.GetMapping; // 开放只读管理路由
+import org.springframework.web.bind.annotation.PostMapping; // 开放受控目录创建
+import org.springframework.web.bind.annotation.RequestBody; // 绑定目录创建请求体
 import org.springframework.web.bind.annotation.RequestParam; // 显式接收逻辑空间和相对路径
 import org.springframework.web.bind.annotation.RestController; // 注册统一JSON控制器
 
 @RestController // 管理端点同时受既有JWT拦截器保护
 public class VaultController { // 只向登录用户展示授权空间内的Markdown
+    private static final Logger LOG = LoggerFactory.getLogger(VaultController.class); // 日志只记录异常类型便于排查
     private static final int MAX_DEPTH = 20; // 限制树的最大相对路径层级
     private static final int MAX_ENTRIES = 5000; // 限制一次遍历可检查的总目录项
     private static final int MAX_BYTES = 2 * 1024 * 1024; // 单次文档读取最多二MiB
     private final SpaceResolver resolver; // 保存唯一空间配置来源
     private final ScopeChecker scopes; // 保存既有空间权限入口
     private final IngestPaths paths; // 保存既有路径安全规则
+    private final DocumentCatalogService catalog; // 目录变化后让文档列表立即重新扫描
 
-    public VaultController(SpaceResolver resolver, ScopeChecker scopes, IngestPaths paths) { // 只注入现有共享组件
+    public VaultController(SpaceResolver resolver, ScopeChecker scopes, IngestPaths paths, DocumentCatalogService catalog) { // 只注入现有共享组件
         this.resolver = resolver; // 不复制或扩大空间白名单
         this.scopes = scopes; // 保持其他业务一致的授权语义
         this.paths = paths; // 共享所有路径片段的链接检查
+        this.catalog = catalog; // 复用同一文档目录服务
     } // 结束控制器初始化
 
     @GetMapping("/v1/spaces") // 列表只允许JWT管理身份
@@ -98,6 +106,98 @@ public class VaultController { // 只向登录用户展示授权空间内的Mark
             throw forbidden(); // 所有文件系统细节都留在服务端
         } // 结束正文读取异常处理
     } // 结束文档读取端点
+
+    @PostMapping("/v1/spaces") // 创建新的记忆空间
+    public ApiResponse<Map<String, Object>> createSpace(HttpServletRequest request, @RequestBody(required = false) SpaceRequest body) { // 空间名称直接成为记忆库一级目录
+        jwtOnly(request); // Key 不得创建空间
+        if (body == null || body.name() == null || body.name().isBlank() || body.name().length() > 100) { // 名称必填且有界
+            throw new HttpException(400, 40001, "name必填且最多100字"); // 明确参数错误
+        } // 请求字段检查结束
+        String name = body.name().trim(); // 去除首尾空白后再校验
+        String id = resolver.createSpace(name); // 白名单组件负责名称、重名与目录创建
+        try { // 索引文档写入失败单独报告
+            Path root = resolver.resolve(id); // 新空间目录已经通过边界检查
+            writeIndex(root, name); // 自动生成 index.md 方便直接浏览
+            catalog.invalidate(); // 新空间需要在下一次文档列表请求时立即扫描
+        } catch (IOException | SecurityException error) { // 目录已创建时保留现场不自动删除
+            LOG.warn("创建空间索引失败: {}: {}", error.getClass().getSimpleName(), error.getMessage()); // 只记录异常类型与系统消息
+            throw new HttpException(500, 50084, "空间已创建但索引文档写入失败，请检查记忆库权限"); // 明确可操作的错误
+        } // 索引写入异常处理结束
+        return ApiResponse.ok(Map.of("id", id, "name", name, "created", true)); // 只返回空间编号与展示名
+    } // 空间创建端点结束
+
+    @PostMapping("/v1/vault/folder") // 创建空间内的新目录，供文档页维护本地目录结构
+    public ApiResponse<Map<String, Object>> folder(HttpServletRequest request, @RequestBody(required = false) FolderRequest body) { // 目录路径同样只使用相对片段
+        jwtOnly(request); // Key 不得修改目录结构
+        if (body == null || body.space() == null || body.space().isBlank() || body.path() == null || body.path().isBlank()) { // 空间与目录都必填
+            throw new HttpException(400, 40001, "space与path必填"); // 明确参数错误
+        } // 请求字段检查结束
+        scopes.require(request, body.space(), "write"); // 新建目录属于写入操作
+        Path target = paths.directory(body.space(), body.path()); // 复用路径穿越与链接边界校验
+        try { // 文件系统异常不暴露绝对路径
+            Files.createDirectories(target); // 允许一次创建多级目录
+            checked(resolver.resolve(body.space()), target); // 创建后再次验证真实路径仍在空间内
+            writeIndex(target, target.getFileName().toString()); // 为新目录生成 index.md 入口文档
+            catalog.invalidate(); // 新目录需要在下一次文档列表请求时立即扫描
+            return ApiResponse.ok(Map.of("space", body.space(), "path", body.path().replace('\\', '/'), "created", true)); // 只返回空间内相对路径
+        } catch (IOException | SecurityException error) { // 权限或路径状态失败
+            LOG.warn("创建目录失败: {}: {}", error.getClass().getSimpleName(), error.getMessage()); // 只记录异常类型与系统消息用于定位
+            throw new HttpException(500, 50083, "创建目录失败，请检查记忆树目录权限"); // 保持脱敏错误
+        } // 创建异常处理结束
+    } // 目录创建端点结束
+
+    @DeleteMapping("/v1/vault/folder") // 删除空间内的空目录或仅含 index.md 的目录
+    public ApiResponse<Map<String, Object>> deleteFolder(HttpServletRequest request,
+            @RequestParam String space, @RequestParam String path) { // 空间与目录路径都必须是显式参数
+        jwtOnly(request); // Key 不得修改目录结构
+        scopes.require(request, space, "write"); // 删除目录属于写入操作
+        Path root = resolver.resolve(space); // 取得授权空间根目录
+        Path target = paths.directory(space, path); // 复用路径穿越与链接边界校验
+        try { // 文件系统异常不暴露绝对路径
+            checked(root, target); // 删除前再次验证真实路径仍在空间内
+            if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) { // 已不存在的目录明确报告
+                throw new HttpException(404, 40482, "目录不存在"); // 保持资源不存在语义
+            } // 存在性检查结束
+            if (!Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(target)) { // 只允许删除普通目录
+                throw forbidden(); // 文件与链接不可当作目录删除
+            } // 目录类型检查结束
+            if (target.equals(root)) { // 空间根目录只能通过删除空间处理
+                throw forbidden(); // 不允许直接删除整个空间
+            } // 根目录检查结束
+            Path index = target.resolve("index.md"); // 允许一并清理自动生成的目录索引
+            try (DirectoryStream<Path> entries = Files.newDirectoryStream(target)) { // 删除前检查目录内容
+                for (Path entry : entries) { // 逐个判断是否可安全删除
+                    if (!entry.equals(index) || Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)) { // 只允许唯一 index.md 文件
+                        throw new HttpException(409, 40984, "目录非空，请先删除其中的文档与子目录"); // 不递归删除用户内容
+                    } // 内容检查结束
+                } // 目录遍历结束
+            } // 目录句柄关闭
+            Files.deleteIfExists(index); // 先删除可再生的目录索引
+            Files.delete(target); // 最后删除已确认空的目录
+            catalog.invalidate(); // 文档列表下一次请求立即重新扫描
+            return ApiResponse.ok(Map.of("space", space, "path", path.replace('\\', '/'), "deleted", true)); // 只返回空间内相对路径
+        } catch (IOException | SecurityException error) { // 权限或路径状态失败
+            LOG.warn("删除目录失败: {}: {}", error.getClass().getSimpleName(), error.getMessage()); // 只记录异常类型与系统消息用于定位
+            throw new HttpException(500, 50085, "删除目录失败，请检查记忆树目录权限"); // 保持脱敏错误
+        } // 删除异常处理结束
+    } // 目录删除端点结束
+
+    private static void writeIndex(Path directory, String title) throws IOException { // 目录入口统一使用 index.md
+        Path index = directory.resolve("index.md"); // 不使用带下划线的旧命名
+        if (Files.exists(index, LinkOption.NOFOLLOW_LINKS)) { // 已有索引文档不覆盖用户内容
+            return; // 保持原文件不变
+        } // 存在性检查结束
+        String safe = title == null ? "" : title.replaceAll("[\\r\\n]+", " ").trim(); // 标题只保留单行文本
+        if (safe.isEmpty()) { // 空标题使用固定占位
+            safe = "未命名"; // 不生成不可读标题
+        } // 标题兜底结束
+        String content = "---\nsummary: " + safe + " 目录索引\ntags: []\nlast_updated: " + java.time.LocalDate.now() + "\n---\n\n# " + safe + "\n\n> 由 Aice 创建的目录索引。\n"; // 写入可解析的最小导航文档
+        Files.writeString(index, content, StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE); // 只创建新文件
+    } // 目录索引写入结束
+
+    public record FolderRequest(String space, String path) {} // 目录创建请求只包含空间与相对路径
+
+    public record SpaceRequest(String name) {} // 空间创建请求只包含展示名称
 
     private List<Map<String, Object>> children(Path root, Path directory, int depth, int[] visited) throws IOException { // 深度与数量上限覆盖所有可见和不可见目录项
         List<Map<String, Object>> nodes = new ArrayList<>(); // 当前目录只收集有限节点

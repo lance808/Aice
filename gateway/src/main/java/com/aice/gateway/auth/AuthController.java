@@ -36,7 +36,9 @@ public class AuthController { // 提供登录与当前用户查询能力
         if (!matched || user == null) { // 统一处理未知用户与密码错误
             throw new HttpException(401, 40101, "用户名或密码错误"); // 不暴露账号是否存在
         } // 账号密码验证结束
-        return ApiResponse.ok(new LoginResponse(jwtUtil.createToken(user.id()), "Bearer", jwtUtil.ttlSeconds())); // 返回签名令牌及有效期而不包含密码散列
+        boolean remember = Boolean.TRUE.equals(input.remember()); // 勾选保持登录时签发较长有效期令牌
+        long ttl = remember ? jwtUtil.rememberTtlSeconds() : jwtUtil.ttlSeconds(); // 两种登录都返回实际签发的有效期
+        return ApiResponse.ok(new LoginResponse(jwtUtil.createToken(user.id(), ttl), "Bearer", ttl, remember)); // 返回签名令牌及有效期而不包含密码散列
     } // 登录接口结束
 
     @GetMapping("/me") // 暴露受令牌保护的当前用户查询接口
@@ -64,13 +66,13 @@ public class AuthController { // 提供登录与当前用户查询能力
         return ApiResponse.ok(null);
     } // 修改密码结束
 
-    public record LoginRequest(String username, String password) { // 定义仅包含账号密码的不可变请求结构
+    public record LoginRequest(String username, String password, Boolean remember) { // 定义仅包含账号密码与保持登录的不可变请求结构
     } // 登录请求结构结束
 
     public record PasswordRequest(String currentPassword, String newPassword, String confirmPassword) { // 修改密码请求
     } // 修改密码请求结束
 
-    public record LoginResponse(String token, String tokenType, long expiresIn) { // 定义访问令牌、认证方案及秒数有效期
+    public record LoginResponse(String token, String tokenType, long expiresIn, boolean remember) { // 定义访问令牌、认证方案、秒数有效期与保持登录标记
     } // 登录响应结构结束
 
     public record UserResponse(long id, String username, String role, String lastLoginAt, String createdAt, String updatedAt) { // 定义绝不包含密码散列的用户响应结构

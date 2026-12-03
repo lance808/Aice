@@ -11,9 +11,12 @@ from .retrieve import Retriever  # 复用既有统一检索入口且不修改其
 
 
 class ChatError(Exception):  # 只携带可公开的错误分类与固定文案。
-    def __init__(self, code, message):  # 不存储包含凭证或路径的底层异常。
-        self.code, self.message = code, message  # 用 HTTP 语义整数表示 SSE 错误码。
+    def __init__(self, code, message, retryable=False):  # 不存储包含凭证或路径的底层异常。
+        self.code, self.message, self.retryable = code, message, retryable  # 用 HTTP 语义整数表示 SSE 错误码并标记是否可安全重试。
         super().__init__(message)  # 异常消息本身同样可安全公开。
+
+
+REASONING_LIMIT = 20000  # 单轮思考过程最多展示的字符数，避免长推理占满前端。
 
 
 def _event(name, payload):  # 每个事件严格以空行终止。
@@ -63,6 +66,79 @@ def _validate(body):  # 路由直接调用字典接口时同样校验输入契�
     return query, space, top_k, mode, persona, history, model, config  # 返回规范化的完整调用参数。
 
 
+def _upstream_failure(status):  # 将上游 HTTP 状态映射为可公开且可操作的错误分类。
+    if status in (401, 403):  # 密钥或账号权限问题不应被当成临时故障重试。
+        return ChatError(502, "模型服务认证失败，请检查 API Key 与账号权限", retryable=False)  # 明确指向配置而不是笼统失败。
+    if status == 404:  # 接口路径或模型名不存在通常来自配置错误。
+        return ChatError(502, "模型服务地址或模型名称不存在，请检查模型配置", retryable=False)  # 不回显上游地址。
+    if status == 429:  # 限流或额度不足允许短暂等待后重试。
+        return ChatError(503, "模型服务请求过于频繁或额度不足，请稍后重试", retryable=True)  # 保留可重试语义。
+    if status >= 500:  # 上游临时故障可重试一次。
+        return ChatError(503, "模型服务暂时不可用，请稍后重试", retryable=True)  # 不暴露供应商堆栈。
+    return ChatError(502, f"模型服务返回错误（HTTP {status}）", retryable=False)  # 其他 4xx 属于确定失败。
+
+
+async def _single_stream(endpoint, headers, payload, timeout):  # 单次真实上游请求，异常由外层决定是否重试。
+    async with asyncio.timeout(timeout):  # 限制整轮生成总时长，推理型模型持续输出思考过程也不会让网关无限等待。
+        async for kind, text in _stream_once(endpoint, headers, payload, timeout):  # 复用唯一网络读取实现。
+            yield kind, text  # 保留思考过程与正文两种增量。
+
+
+async def _stream_once(endpoint, headers, payload, timeout):  # 单次真实上游请求实现。
+    async with httpx.AsyncClient(timeout=httpx.Timeout(timeout), follow_redirects=False) as client:  # 客户端由生成器关闭路径负责释放。
+        async with client.stream("POST", endpoint, headers=headers, json=payload) as response:  # 保持响应流直到完成或取消。
+            if response.status_code >= 400:  # 不能将上游错误正文或凭证透传。
+                raise _upstream_failure(response.status_code)  # 统一错误避免暴露供应商详情。
+            content_type = (response.headers.get("content-type") or "").lower()  # 兼容部分网关省略媒体类型的情况。
+            if content_type and not content_type.startswith("text/event-stream") and "json" in content_type:  # 200 下的 JSON 通常是错误说明而不是流。
+                raise ChatError(502, "模型服务未返回流式数据，请检查接口地址与模型配置", retryable=False)  # 明确指向接口而不是重试同样请求。
+            finished = False  # 只有显式完成标记才认可正常终止。
+            async for line in response.aiter_lines():  # 按 SSE 行处理真实增量事件。
+                if len(line) > 1_000_000:  # 单个错误上游数据行也需要保护。
+                    raise ChatError(502, "模型服务流式数据不合法")  # 拒绝异常大的协议载荷。
+                if not line.startswith("data:"):  # 跳过注释、空行与事件名称。
+                    continue  # 标准上游控制行不属于回答。
+                data = line[5:].strip()  # 兼容冒号后有无空格。
+                if data == "[DONE]":  # OpenAI 标准终止事件。
+                    finished = True  # 标记完整回答已结束。
+                    break  # 不再读取后续无关数据。
+                try:  # 错误协议不泄露原始响应内容。
+                    item = json.loads(data)  # 只解码有效 JSON 数据行。
+                    if not isinstance(item, dict):  # 上游数据行必须是对象。
+                        raise ValueError("invalid stream")  # 转换为统一协议错误。
+                    if item.get("error") is not None:  # 部分兼容服务在 200 流内返回错误对象。
+                        raise ChatError(502, "模型服务返回错误，请检查模型配置或稍后重试", retryable=True)  # 保留可重试语义而不泄露错误正文。
+                    choices = item.get("choices") or []  # 用量事件可以没有选项。
+                    if not isinstance(choices, list):  # 协议字段类型必须严格。
+                        raise ValueError("invalid choices")  # 交给统一协议错误处理。
+                    if not choices:  # 正常允许独立用量事件。
+                        continue  # 用量与回答文本分离。
+                    choice = choices[0]  # 请求只生成一个候选回答。
+                    if not isinstance(choice, dict):  # 候选必须是对象。
+                        raise ValueError("invalid choice")  # 交给统一协议错误处理。
+                    if choice.get("finish_reason") is not None:  # 部分兼容服务仅通过结束原因终止。
+                        if choice["finish_reason"] != "stop":  # 长度截断与内容过滤不能假装回答完整。
+                            raise ChatError(422, "模型回答未完整生成，请缩短问题或增大最大输出", retryable=False)  # 明确可操作的配置建议。
+                        finished = True  # 接受正常完成原因。
+                    delta = choice.get("delta") or {}  # 推理型模型在同一增量对象中区分思考与正文。
+                    if not isinstance(delta, dict):  # 增量必须是对象。
+                        raise ValueError("invalid delta")  # 交给协议错误路径处理。
+                    reasoning = delta.get("reasoning_content")  # 兼容 DeepSeek 风格思考过程字段。
+                    text = delta.get("content")  # 只取标准正文增量。
+                    if text is not None and not isinstance(text, str):  # 禁止隐式转换非文本响应。
+                        raise ValueError("invalid content")  # 交给协议错误路径处理。
+                    if reasoning is not None and not isinstance(reasoning, str):  # 思考过程同样必须是文本。
+                        raise ValueError("invalid reasoning")  # 交给协议错误路径处理。
+                except (ValueError, TypeError, KeyError, IndexError, AttributeError):  # 严格约束上游数据形状。
+                    raise ChatError(502, "模型服务流式数据不合法", retryable=True) from None  # 不回显异常载荷。
+                if reasoning:  # 思考过程先于正文输出时立即透传。
+                    yield "reasoning", reasoning  # 前端可展示真实思考过程。
+                if text:  # 空增量无需产生额外 token 事件。
+                    yield "content", text  # 立即交给调用方而不缓存后再模拟流式。
+            if not finished:  # 突然 EOF 不能作为成功生成。
+                raise ChatError(502, "模型服务流意外中断", retryable=True)  # 保留完整性失败的明确语义。
+
+
 async def _openai_stream(prompt, model, config=None):  # 生产路径始终请求真实上游而不提供假模型。
     config = config or {}  # 兼容旧测试与无配置调用。
     base = str(config.get("baseUrl") or "").strip().rstrip("/") or os.environ.get("AICE_LLM_BASE_URL", "").strip().rstrip("/")  # 数据库配置优先于部署环境。
@@ -82,41 +158,27 @@ async def _openai_stream(prompt, model, config=None):  # 生产路径始终请�
     payload = {"model": model_id, "messages": prompt["messages"], "stream": True, "max_tokens": maximum}  # 使用 OpenAI 兼容真实流式参数。
     if config.get("temperature") is not None:  # 温度由模型配置真实驱动。
         payload["temperature"] = float(config["temperature"])  # 已在校验阶段约束为 0 到 2。
-    async with httpx.AsyncClient(timeout=httpx.Timeout(timeout), follow_redirects=False) as client:  # 客户端由生成器关闭路径负责释放。
-        async with client.stream("POST", endpoint, headers=headers, json=payload) as response:  # 保持响应流直到完成或取消。
-            if response.status_code >= 400:  # 不能将上游错误正文或凭证透传。
-                raise ChatError(502, "模型服务返回错误")  # 统一错误避免暴露供应商详情。
-            finished = False  # 只有显式完成标记才认可正常终止。
-            async for line in response.aiter_lines():  # 按 SSE 行处理真实增量事件。
-                if len(line) > 1_000_000:  # 单个错误上游数据行也需要保护。
-                    raise ChatError(502, "模型服务流式数据不合法")  # 拒绝异常大的协议载荷。
-                if not line.startswith("data:"):  # 跳过注释、空行与事件名称。
-                    continue  # 标准上游控制行不属于回答。
-                data = line[5:].strip()  # 兼容冒号后有无空格。
-                if data == "[DONE]":  # OpenAI 标准终止事件。
-                    finished = True  # 标记完整回答已结束。
-                    break  # 不再读取后续无关数据。
-                try:  # 错误协议不泄露原始响应内容。
-                    item = json.loads(data)  # 只解码有效 JSON 数据行。
-                    if not isinstance(item, dict) or "error" in item:  # 上游也可能通过流内字段报告错误。
-                        raise ValueError("invalid stream")  # 转换为统一协议错误。
-                    choices = item.get("choices", [])  # 用量事件可以没有选项。
-                    if not choices:  # 正常允许独立用量事件。
-                        continue  # 用量与回答文本分离。
-                    choice = choices[0]  # 请求只生成一个候选回答。
-                    if choice.get("finish_reason") is not None:  # 部分兼容服务仅通过结束原因终止。
-                        if choice["finish_reason"] != "stop":  # 长度截断与内容过滤不能假装回答完整。
-                            raise ChatError(502, "模型回答未完整生成")  # 最终不提交部分答案。
-                        finished = True  # 接受正常完成原因。
-                    text = choice.get("delta", {}).get("content")  # 只取标准文本增量。
-                    if text is not None and not isinstance(text, str):  # 禁止隐式转换非文本响应。
-                        raise ValueError("invalid content")  # 交给协议错误路径处理。
-                except (ValueError, TypeError, KeyError, IndexError, AttributeError):  # 严格约束上游数据形状。
-                    raise ChatError(502, "模型服务流式数据不合法") from None  # 不回显异常载荷。
-                if text:  # 空增量无需产生额外 token 事件。
-                    yield text  # 立即交给调用方而不缓存后再模拟流式。
-            if not finished:  # 突然 EOF 不能作为成功生成。
-                raise ChatError(502, "模型服务流意外中断")  # 保留完整性失败的明确语义。
+    for attempt in (1, 2):  # 首包前遇到临时故障时自动重试一次，避免偶发抖动变成拒答。
+        streamed = False  # 只有已输出 token 才禁止重试，防止重复回答。
+        try:  # 区分协议错误与网络错误以决定是否重试。
+            async for kind, text in _single_stream(endpoint, headers, payload, timeout):  # 复用唯一真实上游实现。
+                streamed = True  # 记录已经向客户端发送过内容。
+                yield kind, text  # 保持思考过程与正文的真实流式增量。
+            return  # 完整结束时不进入重试分支。
+        except ChatError as error:  # 仅对标记为可重试且尚未输出内容的首包失败重试。
+            if attempt == 1 and not streamed and error.retryable:  # 第二次失败或已输出内容立即结束。
+                await asyncio.sleep(0.6)  # 短暂退避避免瞬时拥塞。
+                continue  # 使用同一请求参数重新连接。
+            raise  # 保持已分类的公开错误。
+        except httpx.ConnectError:  # 连接阶段失败通常来自瞬时网络问题。
+            if attempt == 1 and not streamed:  # 尚未输出任何内容才允许重试。
+                await asyncio.sleep(0.6)  # 短暂退避后重连。
+                continue  # 重新建立连接。
+            raise  # 第二次仍失败交由外层统一脱敏。
+        except httpx.TimeoutException:  # 读取超时已经消耗完整时限，不再叠加重试。
+            raise  # 由调用方映射为 504。
+        except httpx.HTTPError:  # 其他协议级错误不再重试。
+            raise  # 由调用方统一脱敏为 502。
 
 
 async def _watch_disconnect(request):  # 即使上游读取阻塞也持续检查客户端状态。
@@ -163,6 +225,7 @@ async def stream_chat(body, request=None, retriever=None, upstream=None):  # 主
             source = await source  # 工厂只在有真实资料时调用。
         stream = (source if source is not None else _openai_stream(prompt, model, config)).__aiter__()  # 没有注入时固定使用数据库模型配置。
         parts, length = [], 0  # 仅为最终校验保留已实时发送的有界回答。
+        reasoning_length = 0  # 思考过程只展示不参与答案校验。
         while True:  # 对上游每个真实增量立即输出一个 token 事件。
             pending = asyncio.create_task(anext(stream))  # 使等待上游的操作可以被断连抢占。
             waiting = {pending, watcher} if watcher is not None else {pending}  # 无请求时省去断连监测任务。
@@ -170,11 +233,16 @@ async def stream_chat(body, request=None, retriever=None, upstream=None):  # 主
             if watcher is not None and watcher in done:  # 无论上游是否有数据都优先终止断连请求。
                 return  # finally 会取消未完成读取并关闭上游。
             try:  # 获取本次增量或正常结束状态。
-                text = pending.result()  # 此时任务已经完成不会额外阻塞。
+                kind, text = pending.result()  # 此时任务已经完成不会额外阻塞。
             except StopAsyncIteration:  # 上游完整迭代结束才进入最终引用校验。
                 break  # 不提前把临时 token 标记为成功。
-            if not isinstance(text, str):  # 注入流也必须满足文本增量契约。
+            if kind not in ("reasoning", "content") or not isinstance(text, str):  # 注入流也必须满足文本增量契约。
                 raise ChatError(502, "模型服务流式数据不合法")  # 不通过隐式转换掩盖协议错误。
+            if kind == "reasoning":  # 思考过程单独作为实时事件，不进入最终答案。
+                reasoning_length += len(text)  # 记录思考过程总长度。
+                if reasoning_length <= REASONING_LIMIT:  # 超过展示上限后静默忽略但仍等待正文。
+                    yield _event("reasoning", {"text": text})  # 前端实时展示真实思考过程。
+                continue  # 思考过程不计入答案长度与引用校验。
             length += len(text)  # 按实际生成字符累计限制。
             if length > limit:  # 在输出超限增量前终止生成。
                 raise ChatError(502, "模型回答超过文本上限")  # 后续 done 明确拒绝已输出的部分答案。
@@ -184,13 +252,13 @@ async def stream_chat(body, request=None, retriever=None, upstream=None):  # 主
         answer = "".join(parts)  # 聚合的答案与前面实际 token 完全一致。
         numbers = [int(value) for value in re.findall(r"\[(\d+)\]", answer)]  # 可正确识别跨 token 边界的引用。
         allowed = {item["number"]: item for item in prompt["citations"]}  # 可引用范围只来自实际上下文。
-        required = str(persona.get("citationPolicy", "REQUIRED")).upper() != "OPTIONAL"  # 与系统提示的规则一致。
-        if not answer.strip() or any(number not in allowed for number in numbers) or (required and not numbers):  # 无效编号及缺失必需引用均拒绝。
-            raise ChatError(422, "回答引用校验失败，已撤销本次回答")  # 前端必须用最终拒答替换已展示的暂态 token。
-        citations = [allowed[number] for number in dict.fromkeys(numbers)]  # 仅返回回答实际使用的合法引用且去重。
+        if not answer.strip():  # 推理型模型可能只输出思考过程而没有正文
+            raise ChatError(502, "模型未生成回答正文，请更换模型或增大最大输出")  # 明确指向模型配置而不是引用校验
+        valid = [number for number in dict.fromkeys(numbers) if number in allowed]  # 只保留真实存在的引用编号。
+        citations = [allowed[number] for number in valid]  # 无效编号不进入引用面板，但保留模型给出的答案。
         by_id = {item.get("chunk_id"): item for item in prompt.get("selected_chunks", []) if item.get("chunk_id")}  # 用真实切片补可展示摘录。
         enriched = []  # 引用顺序保持回答出现顺序。
-        for citation in citations:  # 只增强已通过引用终验的条目。
+        for citation in citations:  # 只增强有效引用条目。
             chunk = by_id.get(citation.get("chunk_id")) or {}  # 定位不到时保持原字段。
             text = str(chunk.get("text", ""))[:400]  # 摘录有界，避免大段正文进入事件。
             item = dict(citation)  # 不修改 prompt 内部共享对象。
@@ -200,7 +268,7 @@ async def stream_chat(body, request=None, retriever=None, upstream=None):  # 主
             item["tokens"] = max(1, len(text) // 2)  # 有界估算，仅用于检索过程展示。
             enriched.append(item)  # 保存增强后的公开引用。
         yield _event("citations", {"citations": enriched})  # 不泄露未引用的召回来源。
-        yield _event("done", {"answer": answer, "refused": False})  # 只有此事件允许网关保存成功历史。
+        yield _event("done", {"answer": answer, "refused": False, "citationMissing": not enriched})  # 没有引用时保留答案并显式标记，避免整体拒答。
     except asyncio.CancelledError:  # ASGI 或调用方取消时保持取消传播。
         raise  # finally 确保真实上游连接随之关闭。
     except Exception as error:  # 任何失败都不能留下缺少终止事件的业务流。
@@ -208,6 +276,8 @@ async def stream_chat(body, request=None, retriever=None, upstream=None):  # 主
             return  # 清理由 finally 完成。
         if isinstance(error, ChatError):  # 业务错误已经具有公开安全文案。
             code, message = error.code, error.message  # 不重新暴露底层内容。
+        elif isinstance(error, (TimeoutError, asyncio.TimeoutError)):  # 整轮生成超过配置时限。
+            code, message = 504, "模型服务响应超过时限，请增大模型超时或缩短问题"  # 指向可调整的模型配置。
         elif isinstance(error, httpx.TimeoutException):  # 网络超时与连接失败分开报告。
             code, message = 504, "模型服务请求超时"  # 不包含上游地址。
         elif isinstance(error, httpx.HTTPError):  # 连接、协议等底层网络错误统一脱敏。

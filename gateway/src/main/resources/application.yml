@@ -17,7 +17,7 @@ aice: # 项目专属运行配置
   spaces: # 对外空间编号到记忆树相对目录的白名单
     personal: 个人 # 个人记忆空间，未知编号一律拒绝
   chat: # 流式问答的总时限与历史预算
-    timeout-seconds: ${AICE_CHAT_TIMEOUT:120} # SSE 整轮最长两分钟，结束或断连释放上游
+    timeout-seconds: ${AICE_CHAT_TIMEOUT:240} # SSE 整轮最长四分钟，覆盖推理模型思考阶段并始终长于模型自身超时
     history-rounds: ${AICE_HISTORY_ROUNDS:6} # 默认保留最近六轮，旧轮次使用确定性摘录
   capability: # Python 内部能力层连接配置
     base-url: ${AICE_CAPABILITY_URL:http://127.0.0.1:8000} # Java 唯一对外，Python 默认只监听本机
@@ -32,6 +32,7 @@ aice: # 项目专属运行配置
   jwt: # 登录会话签名配置
     secret: ${AICE_JWT_SECRET:} # 必须提供至少 32 字节的签名密钥，禁止提交到 Git
     ttl-seconds: ${AICE_JWT_TTL_SECONDS:3600} # 默认一小时后强制重新登录
+    remember-ttl-seconds: ${AICE_JWT_REMEMBER_TTL_SECONDS:2592000} # 勾选保持登录时沿用三十天有效期
   bootstrap: # 首次运行时预置用户
     username: ${AICE_ADMIN_USERNAME:admin} # 默认管理员用户名
     password: ${AICE_ADMIN_PASSWORD:} # 首次建用户必须提供密码，已存在时不重置

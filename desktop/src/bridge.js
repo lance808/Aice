@@ -25,6 +25,7 @@
   let toolTokenCache = null;
   let systemInfoCache = {};
   let vaultFolders = [];
+  let treeOpen = null; // 目录树展开状态；null 表示按首次渲染自动展开全部
   let allDocsTotal = 0;
   let docPage = 1;
   let logPage = 1;
@@ -124,7 +125,8 @@
     const hint = $el('#loginLayer .login-hint');
     if (hint) hint.textContent = ok ? '使用本机管理员账户登录' : '本地服务未就绪，请先启动服务或重置密码';
     const user = $el('#loginUser');
-    if (user && (!user.value || !already)) user.value = username || 'admin'; // 已输入账户不被状态刷新覆盖。
+    const remembered = (() => { try { return localStorage.getItem('aice.username') || ''; } catch (error) { return ''; } })(); // 保持登录时记住上次账号
+    if (user && (!user.value || !already)) user.value = username || remembered || 'admin'; // 已输入账户不被状态刷新覆盖。
     const pass = $el('#loginPass');
     /* 服务状态刷新不重置密码输入，避免用户输入过程中被清空。 */
     state.loginShown = true;
@@ -432,9 +434,10 @@
         }
       }
       api.clearToken();
-      const data = await api.request('/v1/auth/login', { method: 'POST', body: { username, password } });
+      const data = await api.request('/v1/auth/login', { method: 'POST', body: { username, password, remember: keep } }); // 勾选保持登录时请求更长有效期的令牌
       if (!data?.token) throw new Error('登录结果不完整');
       api.setToken(data.token, keep);
+      if (keep) { try { localStorage.setItem('aice.username', username); } catch (error) { /* 记住账号失败不影响登录 */ } }
       const me = await api.request('/v1/auth/me');
       await enterApp(me);
       setServiceButton(false);
@@ -588,11 +591,18 @@
     const statusData = value(2);
     const rawSpaces = value(3) || [];
     spaces = rawSpaces.map((item) => ({ id: item.id, name: item.name }));
-    if (spaces.length) {
+    vaultFolders = [];
+    for (const space of spaces) {
       try {
-        const tree = await api.request(`/v1/vault/tree?space=${encodeURIComponent(spaces[0].id)}`);
-        vaultFolders = (tree || []).filter((node) => node.type === 'directory').map((node) => node.name);
-      } catch (error) { vaultFolders = []; }
+        const tree = await api.request(`/v1/vault/tree?space=${encodeURIComponent(space.id)}`); // 读取每个空间真实目录树
+        const collect = (nodes) => (nodes || []).forEach((node) => { // 递归收集全部层级目录
+          if (node.type !== 'directory') return; // 文件不进入目录树
+          const path = node.path || node.name; // 目录使用空间内完整相对路径
+          vaultFolders.push({ space: space.id, spaceName: space.name, folder: path, path }); // 保留空间归属避免同名目录混淆
+          collect(node.children); // 继续收集子目录
+        });
+        collect(tree);
+      } catch (error) { /* 单个空间目录不可读时继续使用其他空间 */ }
     }
     fillConversations(value(4) || []);
     fillDocs(value(5) || { items: [], total: 0 });
@@ -642,6 +652,54 @@
     }
   }
 
+  function folderTreeData() { // 汇总空间内真实目录的层级结构
+    const map = new Map(); // spaceId -> { name, dirs: Set<相对路径> }
+    const ensure = (spaceId, name) => {
+      if (!map.has(spaceId)) map.set(spaceId, { name: name || spaceId, dirs: new Set() });
+      return map.get(spaceId);
+    };
+    (spaces || []).forEach((space) => ensure(space.id, space.name)); // 所有已知空间都先建立节点
+    const addPath = (spaceId, name, folder) => {
+      if (!folder || folder === '根目录') return;
+      const node = ensure(spaceId, name);
+      const parts = String(folder).split('/').filter(Boolean);
+      for (let index = 1; index <= parts.length; index += 1) node.dirs.add(parts.slice(0, index).join('/')); // 补全每一级父目录
+    };
+    (vaultFolders || []).forEach((item) => addPath(item.space, item.spaceName || item.space, item.folder));
+    docs.forEach((doc) => addPath(doc.spaceId, doc.space, doc.folder)); // 文档所在目录也纳入树
+    return map;
+  }
+
+  function renderFolderNodes(spaceId, node) { // 按层级渲染可折叠目录
+    const byParent = new Map(); // 父路径 -> 直接子路径
+    [...node.dirs].sort().forEach((path) => {
+      const cut = path.lastIndexOf('/');
+      const parent = cut < 0 ? '' : path.slice(0, cut);
+      if (!byParent.has(parent)) byParent.set(parent, []);
+      byParent.get(parent).push(path);
+    });
+    if (byParent.size === 0) return ''; // 没有目录时由调用方显示空态
+    const rows = [];
+    const walk = (parent, depth) => {
+      (byParent.get(parent) || []).forEach((path) => {
+        const name = path.slice(path.lastIndexOf('/') + 1);
+        const key = `${spaceId}::${path}`;
+        const children = byParent.get(path) || [];
+        const open = treeOpen.has(key);
+        const count = docs.filter((doc) => doc.spaceId === spaceId && doc.folder === path).length;
+        const active = state.docFilter.folder === key;
+        rows.push(`<div class="tree-row${active ? ' is-active' : ''}" style="--tree-depth:${depth}">
+          <button type="button" class="tree-arrow${children.length ? '' : ' is-leaf'}" data-tree-toggle="${esc(key)}" title="${children.length ? (open ? '折叠' : '展开') : ''}">${children.length ? (open ? '▾' : '▸') : ''}</button>
+          <button type="button" class="tree-item" data-folder="${esc(key)}">${icon('folder', 'ic ic-12')}<span>${esc(name)}</span>${count ? `<em>${count}</em>` : ''}</button>
+          <button type="button" class="tree-del" data-tree-del="${esc(key)}" title="删除目录">${icon('trash', 'ic ic-12')}</button>
+        </div>`);
+        if (open && children.length) walk(path, depth + 1); // 只渲染已展开的子级
+      });
+    };
+    walk('', 0);
+    return rows.join('');
+  }
+
   function syncSpaces() {
     const list = $el('#spaceList');
     if (!list) return;
@@ -651,11 +709,21 @@
     list.innerHTML = items.map((item) => `<button type="button" class="space-item ${item.id === state.docFilter.space ? 'is-active' : ''}" data-space="${esc(item.id)}"><span class="space-mark ${item.cls}">${esc(item.mark)}</span><span>${esc(item.name)}</span><b>${item.count}</b></button>`).join('');
     const tree = $el('.tree-block');
     if (tree) {
-      const folders = Array.from(new Set(vaultFolders.concat(docs.map((doc) => doc.folder).filter(Boolean)))).slice(0, 12);
-      tree.innerHTML = `<div class="tree-title">常用目录</div>` + [{ name: '全部', id: 'all', count: total }].concat(folders.map((folder) => ({ name: folder, id: folder, count: docs.filter((doc) => doc.folder === folder).length }))).map((item) => {
-        const active = item.id === 'all' ? state.docFilter.folder === 'all' : state.docFilter.folder === item.id;
-        return `<button type="button" class="tree-item ${active ? 'is-active' : ''}" data-folder="${esc(item.id)}">${icon('folder', 'ic ic-14')}<span>${esc(item.name)}</span>${item.id === 'all' ? '' : `<em>${item.count}</em>`}</button>`;
+      const data = folderTreeData();
+      if (treeOpen === null) { // 首次渲染默认展开全部空间的所有目录，之后沿用用户操作
+        treeOpen = new Set();
+        data.forEach((node, spaceId) => node.dirs.forEach((path) => treeOpen.add(`${spaceId}::${path}`)));
+      }
+      const allActive = state.docFilter.folder === 'all';
+      const allRow = `<div class="tree-row${allActive ? ' is-active' : ''}" style="--tree-depth:0">
+        <button type="button" class="tree-arrow is-leaf"></button>
+        <button type="button" class="tree-item" data-folder="all">${icon('folder', 'ic ic-14')}<span>全部</span></button>
+      </div>`;
+      const groups = [...data.entries()].filter(([, node]) => node.dirs.size > 0).map(([spaceId, node]) => {
+        const rows = renderFolderNodes(spaceId, node);
+        return `<div class="tree-group"><div class="tree-space">${esc(node.name)}</div>${rows}</div>`;
       }).join('');
+      tree.innerHTML = `<div class="tree-title">目录</div>${allRow}${groups || '<div class="tree-empty">还没有目录</div>'}`;
     }
     updateWorkspaceMeta();
   }
@@ -743,7 +811,7 @@
     const items = payload.items || [];
     allDocsTotal = Number(payload.total || items.length);
     items.forEach((item) => {
-      const folder = item.path && item.path.includes('/') ? item.path.split('/')[0] : '根目录';
+      const folder = item.path && item.path.includes('/') ? item.path.slice(0, item.path.lastIndexOf('/')) : '根目录'; // 使用完整目录相对路径以便多级目录筛选
       docs.push({
         id: item.id,
         spaceId: item.space,
@@ -1064,7 +1132,7 @@
 
   function applyStorage(storage) {
     if (!storage || storage.usedBytes == null) {
-      ['#homeMeter', '#docsMeter', '#settingsStorageMeter', '#sideMeter'].forEach((selector) => {
+      ['#homeMeter', '#docsMeter', '#settingsStorageMeter'].forEach((selector) => {
         const node = $el(selector); if (node) node.style.width = '0%';
       });
       ['#homeStorageText', '#docsStorageText', '#settingsStorageText'].forEach((selector) => {
@@ -1075,7 +1143,7 @@
     const used = Number(storage.usedBytes || 0);
     const total = Number(storage?.totalBytes || 0) || Math.max(used, 1);
     const percent = Math.min(100, Math.round(used / total * 100));
-    ['#homeMeter', '#docsMeter', '#settingsStorageMeter', '#sideMeter'].forEach((selector) => {
+    ['#homeMeter', '#docsMeter', '#settingsStorageMeter'].forEach((selector) => {
       const node = $el(selector);
       if (node) node.style.width = `${percent}%`;
     });
@@ -1167,6 +1235,7 @@
     });
     let html = `<p>${text}</p>`;
     if (message.refused) html += `<p style="font-size:9px;color:var(--text-4);margin-top:6px">本次未找到足够证据，已明确拒答</p>`;
+    if (message.error) html += `<p class="answer-error">${esc(message.error)}</p>`; // 保留真实失败原因，避免用户只看到固定拒答文案
     return html;
   }
   sendChat = function () {
@@ -1178,7 +1247,7 @@
     let conv = conversations.find((item) => item.id === state.currentConv);
     if (!conv) conv = appendTempConversation(text);
     conv.messages.push({ role: 'user', text });
-    const reply = { role: 'assistant', streaming: true, plain: '', html: '', sources: 0, citations: [], meta: '', followUps: [] };
+    const reply = { role: 'assistant', streaming: true, plain: '', html: '', reasoning: '', sources: 0, citations: [], meta: '', followUps: [] };
     conv.messages.push(reply);
     conv.preview = '正在生成回答…';
     conv.time = '刚刚';
@@ -1189,11 +1258,14 @@
     syncComposerState();
     const started = performance.now();
     abortController = new AbortController();
-    const payload = { query: text, space: state.space || (spaces[0]?.id || 'personal'), topK: 5, mode: state.chatMode === 'mix' ? 'rrf' : 'fts', model: models.find((item) => item.id === state.defaultModelId)?.id || models[0]?.id };
+    const payload = { query: text, space: state.space || (spaces[0]?.id || 'personal'), topK: 5, mode: 'rrf', model: models.find((item) => item.id === state.defaultModelId)?.id || models[0]?.id }; // 固定使用融合检索以获得语义召回
+    if (conv.id && !String(conv.id).startsWith('temp-')) payload.conversationId = conv.id; // 同一会话的后续问题必须复用已有会话编号
     let streamed = '';
+    let reasoning = '';
     let throttled = null;
     const paint = () => {
       reply.plain = streamed;
+      reply.reasoning = reasoning;
       reply.html = `<p>${esc(streamed).replace(/\n/g, '<br>')}${reply.streaming ? '<span class="stream-caret"></span>' : ''}</p>`;
       renderChat();
     };
@@ -1213,6 +1285,9 @@
             conv._loaded = true;
             state.currentConv = realId;
           }
+        } else if (event === 'reasoning' && typeof parsed.text === 'string') {
+          reasoning += parsed.text; // 思考过程与正文共享同一流式连接
+          schedule();
         } else if (event === 'token' && typeof parsed.text === 'string') {
           streamed += parsed.text;
           schedule();
@@ -1221,11 +1296,14 @@
           reply.sources = parsed.citations.length;
           lastCitations = parsed.citations;
         } else if (event === 'error') {
-          toast(parsed.message || '生成失败', 'danger');
+          reply.error = parsed.message || '生成失败'; // 保留失败原因供最终答复与历史展示
+          toast(reply.error, 'danger');
         } else if (event === 'done') {
           streamed = typeof parsed.answer === 'string' ? parsed.answer : streamed;
           reply.streaming = false;
           reply.plain = streamed;
+          reply.reasoning = reasoning; // 完成后保留思考过程供回看
+          reply.citationMissing = parsed.citationMissing === true;
           reply.refused = parsed.refused === true;
           reply.html = renderAnswer(reply);
           reply.sources = (reply.citations || []).length;
@@ -1258,6 +1336,10 @@
       reply.streaming = false;
       reply.plain = streamed;
       reply.html = `<p>${esc(streamed || '生成失败')}</p><p style="font-size:9px;color:var(--danger);margin-top:6px">${esc(error.message || '生成失败')}</p>`;
+      if (error.status === 404 && payload.conversationId) { // 会话已被清理时下一次提问重新建立
+        conv.id = 'temp-' + Date.now();
+        state.currentConv = conv.id;
+      }
       state.chatGenerating = false;
       abortController = null;
       clearTimeout(throttled); throttled = null;
@@ -1329,13 +1411,21 @@
       const sourceBar = message.meta && !message.streaming
         ? `<div class="source-bar">${icon('quote', 'ic ic-12')}<b>${message.sources || 0} 条引用</b><span>${esc(message.meta)}</span><button type="button" data-open-sources>查看来源</button><span class="dot-sep"></span><button type="button" data-open-trace>检索过程</button></div>`
         : '';
+      const thinking = message.reasoning
+        ? `<details class="thinking" ${message.streaming ? 'open' : ''}><summary>思考过程</summary><div class="thinking-body">${esc(message.reasoning).replace(/\n/g, '<br>')}${message.streaming ? '<span class="stream-caret"></span>' : ''}</div></details>`
+        : '';
+      const noCite = !message.streaming && !message.refused && message.citationMissing
+        ? `<p class="no-cite">本次回答未包含资料引用，请谨慎核对</p>`
+        : '';
       return `<div class="msg assistant ${message.streaming ? 'streaming' : ''}" data-msg="${index}">
         <span class="msg-avatar">A</span>
         <div class="msg-body">
           <div class="msg-name"><b>Aice</b><span>${esc(modelName)}</span></div>
+          ${thinking}
           ${message.streaming
             ? `<div class="answer streaming"><span class="stream-text">${esc(message.plain || '')}</span><span class="stream-cursor"></span></div>`
             : `<div class="answer">${message.html || ''}</div>`}
+          ${noCite}
           ${tools}
           ${sourceBar}
         </div>
@@ -1401,12 +1491,15 @@
     try {
       const items = await api.request('/v1/conversations');
       const current = state.currentConv;
+      const existing = current ? conversations.find((conv) => conv.id === current) : null; // 保留当前会话已加载的消息与流式状态
       conversations.length = 0;
       items.forEach((item) => {
-        const existing = current === item.id ? null : null;
-        conversations.push({ id: item.id, group: dayGroup(item.updated_at), title: item.title || '新对话', preview: item.preview || '尚无消息', time: relTime(item.updated_at), messages: [], _loaded: false, _loading: false });
+        const same = existing && existing.id === item.id; // 只有当前会话沿用内存中的消息
+        conversations.push({ id: item.id, group: dayGroup(item.updated_at), title: item.title || '新对话', preview: item.preview || '尚无消息', time: relTime(item.updated_at), messages: same ? existing.messages : [], _loaded: same ? existing._loaded : false, _loading: false });
       });
-      state.currentConv = current;
+      if (state.currentConv && !conversations.some((conv) => conv.id === state.currentConv)) { // 列表刷新后当前会话仍存在才保持选中
+        state.currentConv = conversations[0]?.id || null;
+      }
       renderConversations();
     } catch (error) { /* 静默，主链路不受影响 */ }
   }
@@ -1620,16 +1713,26 @@
           }).catch(() => { const panel = root.querySelector('#readerVersions'); if (panel) panel.innerHTML = '<div class="empty-mini">Git 历史不可用</div>'; });
         }
       });
-    } catch (error) { toast(error.message || '加载文档失败', 'danger'); }
+    } catch (error) {
+      if (error.status === 404) { // 元数据残留或文件已被外部删除
+        const index = docs.findIndex((item) => item.id === id); // 原数组由原型脚本声明为常量
+        if (index >= 0) docs.splice(index, 1); // 原地移除无效条目
+        renderDocs();
+        toast('文档已不存在，已从列表移除', 'warn');
+        try { await loadAll(); } catch (refreshError) { /* 刷新失败时保留本地移除结果 */ }
+        return;
+      }
+      toast(error.message || '加载文档失败', 'danger');
+    }
   };
   function openCreateDocModal() {
     const today = new Date().toISOString().slice(0, 10);
     const spaceOptions = spaces.map((space) => `<option value="${esc(space.id)}" ${space.id === (state.docFilter.space !== 'all' ? state.docFilter.space : spaces[0]?.id) ? 'selected' : ''}>${esc(space.name)}</option>`).join('');
-    const defaultFolder = state.docFilter.folder !== 'all' ? state.docFilter.folder : '';
+    const defaultFolder = state.docFilter.folder !== 'all' ? String(state.docFilter.folder).split('::').pop() : '';
     openModal({
       title: '新建文档', sub: '自动写入 summary / tags / last_updated 前端字段', size: 'md',
       body: `<div class="form-modal">
-        <div class="form-row"><label class="field"><span>空间</span><select id="createDocSpace">${spaceOptions || '<option value="personal">个人</option>'}</select></label><label class="field"><span>目录</span><input type="text" id="createDocFolder" value="${esc(defaultFolder)}" placeholder="例如：规范（可留空）"></label></div>
+        <div class="form-row"><label class="field"><span>空间</span><select id="createDocSpace">${spaceOptions || '<option value="personal">个人</option>'}</select></label><label class="field"><span>目录</span><input type="text" id="createDocFolder" value="${esc(defaultFolder)}" placeholder="留空写入空间根目录，例如：规范/指南" autocomplete="off"></label></div>
         <div class="form-row"><label class="field"><span>标题</span><input type="text" id="createDocTitle" placeholder="文档标题"></label><label class="field"><span>文件名</span><input type="text" id="createDocFile" placeholder="留空则用标题.md"></label></div>
         <label class="field"><span>summary</span><input type="text" id="createDocSummary" placeholder="一句话摘要"></label>
         <label class="field"><span>tags</span><input type="text" id="createDocTags" placeholder="例如：[规范, 导航]"></label>
@@ -1646,9 +1749,11 @@
           const space = root.querySelector('#createDocSpace').value;
           const title = titleInput.value.trim();
           if (!title) { toast('请填写标题', 'warn'); return; }
-          const folder = root.querySelector('#createDocFolder').value.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-          let file = fileInput.value.trim().replace(/\\/g, '/');
-          if (!file) file = `${title}.md`;
+          const sanitize = (value) => String(value || '').replace(/[<>:"|?*\u0000-\u001f]/g, '').replace(/^[\s.]+|[\s.]+$/g, ''); // 目录与文件名不能包含 Windows 保留字符
+          const folder = root.querySelector('#createDocFolder').value.trim().replace(/\\/g, '/').split('/').map(sanitize).filter(Boolean).join('/');
+          let file = sanitize((fileInput.value.trim().replace(/\\/g, '/').split('/').pop()) || '');
+          if (!file) file = sanitize(title.replace(/[\\/]/g, ' '));
+          if (!file) { toast('请填写有效标题或文件名', 'warn'); return; }
           if (!file.toLowerCase().endsWith('.md')) file += '.md';
           const path = folder ? `${folder}/${file}` : file;
           const summary = root.querySelector('#createDocSummary').value.trim() || '（待补充）';
@@ -1656,6 +1761,8 @@
           const tags = tagsRaw ? (tagsRaw.startsWith('[') ? tagsRaw : `[${tagsRaw}]`) : '[]';
           const updated = root.querySelector('#createDocUpdated').value.trim() || today;
           const content = `---\nsummary: ${summary}\ntags: ${tags}\nlast_updated: ${updated}\n---\n\n# ${title}\n`;
+          const confirm = root.querySelector('#createDocConfirm');
+          confirm.disabled = true; confirm.textContent = '创建中…';
           try {
             await api.request('/v1/documents/import', { method: 'POST', body: { space, path, content, message: '人工新建文档' } });
             closeModal();
@@ -1663,6 +1770,192 @@
             await loadAll();
             navigate('docs');
           } catch (error) { toast(error.message || '创建文档失败', 'danger'); }
+          finally { confirm.disabled = false; confirm.textContent = '创建'; }
+        });
+      }
+    });
+  }
+
+  function openCreateFolderModal() {
+    const spaceOptions = spaces.map((space) => `<option value="${esc(space.id)}" ${space.id === (state.docFilter.space !== 'all' ? state.docFilter.space : spaces[0]?.id) ? 'selected' : ''}>${esc(space.name)}</option>`).join(''); // 目录必须落在已授权空间内
+    openModal({
+      title: '新建目录', sub: '在记忆树中创建目录，随后可把文档写入该目录', size: 'sm',
+      body: `<div class="form-modal">
+        <label class="field"><span>空间</span><select id="createFolderSpace">${spaceOptions || '<option value="personal">个人</option>'}</select></label>
+        <label class="field"><span>目录路径</span><input type="text" id="createFolderPath" placeholder="例如：规范/指南，支持多级目录"></label>
+        <div class="modal-note" style="margin-top:12px">${icon('info', 'ic ic-14')}<span>会创建目录并在其中生成 index.md 入口文档。</span></div>
+      </div>`,
+      footer: `<button type="button" class="btn ghost" data-close>取消</button><button type="button" class="btn primary" id="createFolderConfirm">创建</button>`,
+      onMount(root) {
+        root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
+        root.querySelector('#createFolderPath')?.focus?.();
+        root.querySelector('#createFolderConfirm')?.addEventListener('click', async () => {
+          const space = root.querySelector('#createFolderSpace').value;
+          const raw = root.querySelector('#createFolderPath').value.trim().replace(/\\/g, '/');
+          const path = raw.split('/').map((part) => part.trim()).filter(Boolean).join('/'); // 去掉多余分隔符但保留多级结构
+          if (!path) { toast('请填写目录路径', 'warn'); return; }
+          const confirm = root.querySelector('#createFolderConfirm');
+          confirm.disabled = true; confirm.textContent = '创建中…';
+          try {
+            await api.request('/v1/vault/folder', { method: 'POST', body: { space, path } });
+            closeModal();
+            toast(`已创建目录 ${path}`);
+            await loadAll(); // 立即刷新目录树与文档列表
+            navigate('docs');
+          } catch (error) { toast(error.message || '创建目录失败', 'danger'); }
+          finally { confirm.disabled = false; confirm.textContent = '创建'; }
+        });
+      }
+    });
+  }
+
+  function openCreateSpaceModal() {
+    openModal({
+      title: '新建空间', sub: '在记忆库根目录创建新的知识空间', size: 'sm',
+      body: `<div class="form-modal">
+        <label class="field"><span>空间名称</span><input type="text" id="createSpaceName" placeholder="例如：工作、学习、规范" maxlength="100"></label>
+        <div class="modal-note" style="margin-top:12px">${icon('info', 'ic ic-14')}<span>会创建同名目录，并自动生成 index.md 入口文档。</span></div>
+      </div>`,
+      footer: `<button type="button" class="btn ghost" data-close>取消</button><button type="button" class="btn primary" id="createSpaceConfirm">创建</button>`,
+      onMount(root) {
+        root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
+        root.querySelector('#createSpaceName')?.focus?.();
+        root.querySelector('#createSpaceConfirm')?.addEventListener('click', async () => {
+          const name = root.querySelector('#createSpaceName').value.trim();
+          if (!name) { toast('请填写空间名称', 'warn'); return; }
+          const confirm = root.querySelector('#createSpaceConfirm');
+          confirm.disabled = true; confirm.textContent = '创建中…';
+          try {
+            const result = await api.request('/v1/spaces', { method: 'POST', body: { name } });
+            closeModal();
+            toast(`已创建空间 ${result.name}`);
+            await loadAll(); // 刷新空间列表与使用统计
+            state.docFilter.space = result.id;
+            state.docFilter.folder = 'all';
+            state.space = result.id;
+            docPage = 1;
+            navigate('docs');
+            renderDocs();
+          } catch (error) { toast(error.message || '创建空间失败', 'danger'); }
+          finally { confirm.disabled = false; confirm.textContent = '创建'; }
+        });
+      }
+    });
+  }
+
+  function reindexPhaseLabel(task) { // 任务阶段统一中文展示
+    const map = { queued: '排队中', reindex: '重建全文', vector: '同步向量', incremental: '增量处理', done: '已完成', failed: '失败', cancelled: '已取消' };
+    return map[task.phase] || (task.status === 'done' ? '已完成' : '处理中');
+  }
+  function reindexTaskRow(task) { // 单个索引任务行
+    const actions = [];
+    if (task.status === 'error') actions.push(`<button type="button" class="link-btn" data-reindex-retry="${esc(task.id)}">重试</button>`);
+    if (task.status === 'running' && task.phase === 'queued') actions.push(`<button type="button" class="link-btn" data-reindex-cancel="${esc(task.id)}">取消</button>`);
+    const pill = task.status === 'done'
+      ? '<span class="pill tiny ok"><i></i>完成</span>'
+      : task.status === 'error'
+        ? (task.phase === 'cancelled' ? '<span class="pill tiny warn"><i></i>已取消</span>' : '<span class="pill tiny danger"><i></i>失败</span>')
+        : `<span class="pill tiny"><i></i>${esc(reindexPhaseLabel(task))} ${Number(task.progress || 0)}%</span>`;
+    return `<div class="reindex-task">
+      <div class="reindex-task-main"><b>${esc(spaceName(task.space))}</b><small>${task.mode === 'full' ? '全量重建' : '增量'}${task.vector ? ' · 含向量' : ''} · ${esc(relTime(task.createdAt))}</small></div>
+      <div class="reindex-task-state">${pill}${task.error ? `<small class="danger-text">${esc(task.error)}</small>` : ''}</div>
+      <div class="reindex-task-actions">${actions.join('')}</div>
+    </div>`;
+  }
+  function openReindexModal() {
+    const spaceOptions = spaces.map((space) => `<option value="${esc(space.id)}">${esc(space.name)}</option>`).join(''); // 只允许真实空间
+    openModal({
+      title: '新建索引', sub: '选择范围与方式，任务在后台串行执行', size: 'lg',
+      body: `<div class="form-modal">
+        <div class="form-row">
+          <label class="field"><span>空间</span><select id="reindexSpace"><option value="all">全部空间</option>${spaceOptions}</select></label>
+          <label class="field"><span>方式</span><select id="reindexMode"><option value="incremental">增量（只处理变更）</option><option value="full">全量重建</option></select></label>
+        </div>
+        <label class="check" style="margin:6px 0 10px"><input type="checkbox" id="reindexVector" checked><i></i><span>同时同步向量索引</span></label>
+        <label class="field"><span>备注</span><input type="text" id="reindexNote" maxlength="200" placeholder="可选，例如：更新知识库后重建"></label>
+        <div class="modal-section-title" style="margin-top:14px">最近任务</div>
+        <div id="reindexTaskList" class="reindex-task-list"><div class="empty-mini">加载中…</div></div>
+      </div>`,
+      footer: `<span class="muted small" style="margin-right:auto" id="reindexHint">任务串行执行，不会同时重建</span><button type="button" class="btn ghost" data-close>关闭</button><button type="button" class="btn primary" id="reindexSubmit">开始索引</button>`,
+      onMount(root) {
+        root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
+        const list = root.querySelector('#reindexTaskList');
+        let timer = null;
+        let lastRunning = 0;
+        const renderTasks = (items) => {
+          if (!list || !list.isConnected) return; // 弹窗关闭后停止渲染
+          list.innerHTML = items.length ? items.slice(0, 8).map(reindexTaskRow).join('') : '<div class="empty-mini">还没有索引任务</div>';
+          const running = items.filter((task) => task.status === 'running').length;
+          if (running !== lastRunning) { // 任务完成或新增时刷新文档与概览
+            lastRunning = running;
+            if (running === 0) loadAll();
+          }
+        };
+        const refreshTasks = async () => {
+          if (!list || !list.isConnected) { if (timer) clearInterval(timer); timer = null; return; }
+          try { renderTasks(await api.request('/v1/ops/tasks') || []); } catch (error) { /* 轮询失败继续 */ }
+        };
+        list.addEventListener('click', async (event) => {
+          const retry = event.target.closest('[data-reindex-retry]');
+          const cancel = event.target.closest('[data-reindex-cancel]');
+          if (!retry && !cancel) return;
+          const button = retry || cancel;
+          button.disabled = true;
+          try {
+            await api.request(`/v1/ops/tasks/${encodeURIComponent(button.dataset.reindexRetry || button.dataset.reindexCancel)}/${retry ? 'retry' : 'cancel'}`, { method: 'POST', body: {} });
+            toast(retry ? '已重新排队索引任务' : '已取消排队任务');
+            await refreshTasks();
+          } catch (error) { toast(error.message || '操作失败', 'danger'); }
+          finally { button.disabled = false; }
+        });
+        refreshTasks();
+        timer = setInterval(refreshTasks, 1500);
+        root.querySelector('#reindexSubmit')?.addEventListener('click', async () => {
+          const target = root.querySelector('#reindexSpace').value;
+          const full = root.querySelector('#reindexMode').value === 'full';
+          const vector = root.querySelector('#reindexVector').checked;
+          const note = root.querySelector('#reindexNote').value.trim();
+          const targets = target === 'all' ? spaces.map((space) => space.id) : [target];
+          if (!targets.length) { toast('没有可用的空间', 'warn'); return; }
+          const submit = root.querySelector('#reindexSubmit');
+          submit.disabled = true; submit.textContent = '提交中…';
+          try {
+            for (const space of targets) {
+              await api.request('/v1/ops/reindex', { method: 'POST', body: { space, full, vector, note } }); // 逐空间排队，后端串行执行
+            }
+            toast(targets.length > 1 ? `已提交 ${targets.length} 个索引任务` : '索引任务已提交');
+            await refreshTasks();
+          } catch (error) { toast(error.message || '提交索引任务失败', 'danger'); }
+          finally { submit.disabled = false; submit.textContent = '开始索引'; }
+        });
+      }
+    });
+  }
+
+  function confirmDeleteFolder(key) { // 删除目录前明确提示可删除范围
+    const [spaceId, ...rest] = String(key).split('::');
+    const path = rest.join('::');
+    if (!spaceId || !path) return;
+    openModal({
+      title: '删除目录', sub: `${spaceName(spaceId)} / ${path}`, size: 'sm',
+      body: `<div class="modal-note">${icon('info', 'ic ic-14')}<span>只能删除空目录，或只包含自动生成 index.md 的目录。目录中的文档请先单独删除。</span></div>`,
+      footer: `<button type="button" class="btn ghost" data-close>取消</button><button type="button" class="btn danger" id="confirmDelFolder">删除</button>`,
+      onMount(root) {
+        root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
+        root.querySelector('#confirmDelFolder')?.addEventListener('click', async () => {
+          const button = root.querySelector('#confirmDelFolder');
+          button.disabled = true; button.textContent = '删除中…';
+          try {
+            await api.request(`/v1/vault/folder?space=${encodeURIComponent(spaceId)}&path=${encodeURIComponent(path)}`, { method: 'DELETE' });
+            closeModal();
+            toast(`已删除目录 ${path}`);
+            if (state.docFilter.folder === key) state.docFilter.folder = 'all'; // 当前筛选指向被删目录时回到全部
+            if (treeOpen) { // 同时移除该节点及其后代的展开状态
+              [...treeOpen].forEach((item) => { if (item === key || item.startsWith(`${key}/`)) treeOpen.delete(item); });
+            }
+            await loadAll();
+          } catch (error) { toast(error.message || '删除目录失败', 'danger'); }
+          finally { button.disabled = false; button.textContent = '删除'; }
         });
       }
     });
@@ -2136,23 +2429,7 @@
       try { const result = await api.request('/v1/system/backup', { method: 'POST', body: {} }); toast(`备份完成 · ${fmtBytes(result.bytes)}`); await loadAll(); }
       catch (error) { toast(error.message || '备份失败', 'danger'); }
     });
-    rebind('#rebuildBtn', 'click', async () => {
-      try {
-        const task = await api.request('/v1/ops/reindex', { method: 'POST', body: { space: spaces[0]?.id || 'personal', full: true } });
-        toast('索引重建已开始');
-        if (task?.id) {
-          for (let attempt = 0; attempt < 120; attempt += 1) {
-            await new Promise((resolve) => setTimeout(resolve, 1000));
-            try {
-              const current = await api.request(`/v1/ops/tasks/${encodeURIComponent(task.id)}`);
-              if (current.status === 'done') { toast('索引重建完成'); await loadAll(); return; }
-              if (current.status === 'error') { toast(`索引重建失败：${current.error || '未知错误'}`, 'danger'); return; }
-            } catch (error) { /* 单次轮询失败继续等待 */ }
-          }
-          toast('索引重建仍在进行，可稍后查看日志', 'warn');
-        }
-      } catch (error) { toast(error.message || '重建失败', 'danger'); }
-    });
+    rebind('#rebuildBtn', 'click', openReindexModal); // 设置页与文档页共用同一索引任务入口
     rebind('#setDefaultModel', 'click', async () => {
       const model = models[state.selectedModel];
       if (!model) return;
@@ -2234,6 +2511,9 @@
       catch (error) { toast(error.message || '清空会话失败', 'danger'); }
     });
     rebind('#createDocBtn', 'click', openCreateDocModal);
+    rebind('#createFolderBtn', 'click', openCreateFolderModal);
+    rebind('#createSpaceBtn', 'click', openCreateSpaceModal);
+    rebind('#reindexBtn', 'click', openReindexModal);
     rebind('#healthRefresh', 'click', async () => {
       try {
         const payload = await api.request('/v1/system/health');
@@ -2268,7 +2548,6 @@
       });
     });
     rebind('#latestCommitBtn', 'click', openLatestCommit);
-    rebind('#wsSwitch', 'click', openWorkspaceModal);
     rebind('#chatMoreBtn', 'click', openChatMoreModal);
     rebind('#refreshSpacesBtn', 'click', async () => {
       try {
@@ -2314,7 +2593,10 @@
     if (key !== docFilterKey) { docFilterKey = key; docPage = 1; }
     let list = docs.filter((doc) => {
       if (filter.space !== 'all' && doc.spaceId !== filter.space) return false;
-      if (filter.folder !== 'all' && doc.folder !== filter.folder) return false;
+      if (filter.folder !== 'all') {
+        const [spaceId, folder] = String(filter.folder).split('::'); // 目录筛选同时匹配空间与目录名
+        if (doc.spaceId !== spaceId || doc.folder !== folder) return false;
+      }
       if (filter.status !== 'all' && doc.status !== filter.status) return false;
       if (filter.fav && !doc.fav) return false;
       if (filter.q) {
@@ -2370,10 +2652,59 @@
       .stream-caret { display:inline-block; width:6px; height:12px; margin-left:2px; background:var(--accent); animation: caret 1s steps(2) infinite; vertical-align: -2px; }
       @keyframes caret { 50% { opacity: 0; } }
       .answer-cites .cite { margin-left: 2px; }
+      .answer-error { font-size:10px; color:var(--danger); margin-top:8px; line-height:1.6; }
+      .thinking { margin:2px 0 10px; border-left:2px solid var(--border-2, #e3e6ee); padding:2px 0 2px 10px; }
+      .thinking summary { cursor:pointer; font-size:10px; color:var(--text-3); user-select:none; }
+      .thinking-body { margin-top:6px; font-size:11px; line-height:1.7; color:var(--text-3); white-space:pre-wrap; }
+      .no-cite { font-size:10px; color:var(--warn, #b7791f); margin-top:8px; }
+      .ws-switch.is-brand { cursor:default; }
+      .reindex-task-list { display:flex; flex-direction:column; gap:8px; max-height:260px; overflow:auto; }
+      .reindex-task { display:flex; align-items:center; gap:10px; padding:8px 10px; border:1px solid var(--border, #e8ebf2); border-radius:10px; }
+      .reindex-task-main { flex:1; display:flex; flex-direction:column; gap:2px; min-width:0; }
+      .reindex-task-main small { color:var(--text-3); font-size:10px; }
+      .reindex-task-state { display:flex; flex-direction:column; align-items:flex-end; gap:3px; max-width:40%; }
+      .reindex-task-state small { font-size:10px; }
+      .reindex-task-actions { min-width:40px; text-align:right; }
+      .tree-block { padding-bottom:10px; }
+      .tree-group { margin-top:6px; }
+      .tree-space { padding:8px 10px 3px; font-size:10px; letter-spacing:.04em; color:var(--text-4); }
+      .tree-row { display:flex; align-items:center; gap:1px; padding-left:calc(4px + var(--tree-depth, 0) * 13px); border-radius:6px; }
+      .tree-row:hover { background:var(--surface-2, rgba(15,23,42,.05)); }
+      .tree-row.is-active { background:var(--accent-soft, rgba(77,107,254,.1)); }
+      .tree-arrow { width:15px; height:22px; flex:0 0 auto; display:flex; align-items:center; justify-content:center; border:0; background:transparent; color:var(--text-4); font-size:9px; cursor:pointer; padding:0; }
+      .tree-arrow.is-leaf { cursor:default; }
+      .tree-row .tree-item { flex:1 1 auto; min-width:0; display:flex; align-items:center; gap:6px; padding:3px 4px; border:0; background:transparent; color:var(--text-2); font-size:11px; text-align:left; border-radius:4px; cursor:pointer; }
+      .tree-row .tree-item span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+      .tree-row .tree-item em { margin-left:auto; font-style:normal; font-size:10px; color:var(--text-4); }
+      .tree-row .tree-item svg { flex:0 0 auto; }
+      .tree-del { width:20px; height:20px; flex:0 0 auto; display:none; align-items:center; justify-content:center; border:0; background:transparent; color:var(--text-4); border-radius:4px; cursor:pointer; padding:0; }
+      .tree-row:hover .tree-del { display:flex; }
+      .tree-del:hover { color:var(--danger, #d64545); background:rgba(214,69,69,.12); }
+      .tree-empty { padding:10px 12px; font-size:11px; color:var(--text-4); }
       .test-result.danger { color: var(--danger); }
       #loginLayer .login-hint { color: var(--text-3); }
+      input::-webkit-contacts-auto-fill-button,
+      input::-webkit-credentials-auto-fill-button { visibility: hidden; display: none !important; pointer-events: none; }
     `;
     document.head.appendChild(style);
+    disableAutofill();
+  }
+
+  function disableAutofill() { // 关闭 WebView2 表单历史自动填充，避免输入框弹出旧值
+    const apply = (element) => {
+      if (!(element instanceof HTMLInputElement)) return; // 只处理输入框
+      const type = element.type;
+      if (type === 'checkbox' || type === 'radio' || type === 'range' || type === 'file') return; // 非文本控件不需要
+      element.setAttribute('autocomplete', type === 'password' ? 'new-password' : 'off'); // 密码用 new-password 更可靠地阻止历史
+      element.setAttribute('autocorrect', 'off');
+      element.setAttribute('autocapitalize', 'off');
+      element.setAttribute('spellcheck', 'false');
+    };
+    document.addEventListener('focusin', (event) => apply(event.target), true); // 覆盖动态创建的弹窗输入框
+    document.addEventListener('DOMContentLoaded', () => {
+      document.querySelectorAll('input').forEach(apply); // 首屏已有输入框
+    });
+    if (document.readyState !== 'loading') document.querySelectorAll('input').forEach(apply); // 脚本晚于 DOM 时立即生效
   }
 
   function applySystemStatus(extra) {
@@ -2451,6 +2782,20 @@
   };
 
   /* 修复 D-02：端点只显示已生效端口，待应用端口单独提示 */
+  function updateSideMeter() { // 左下网关活动条随请求吞吐与索引规模变化
+    const meter = $el('#sideMeter');
+    if (!meter) return;
+    const service = state.service || {};
+    const rpm = Number(service.rpm || 0);
+    const chunks = Number(state.kpi?.chunks || 0);
+    let percent = 8; // 服务停止时保持低水位
+    if (service.running) {
+      if (rpm > 0) percent = Math.min(100, 35 + Math.round(Math.min(rpm, 30) / 30 * 65)); // 有请求时随实际吞吐抬升
+      else percent = Math.min(45, Math.max(16, Math.round(Math.log10(chunks + 1) * 12))); // 空闲时体现已建索引规模
+    }
+    meter.style.width = `${percent}%`;
+  }
+
   const baseRenderService = renderService;
   renderService = function () {
     baseRenderService();
@@ -2476,6 +2821,7 @@
       if (rpmSamples.length >= 2) sparkline(spark, rpmSamples, 'var(--accent)', 'svc');
       else spark.innerHTML = '<div class="empty-mini">采样中…</div>';
     }
+    updateSideMeter(); // 每次服务状态刷新都推动左下活动条
   };
   openBootLog = function () {
     api.request('/v1/system/logs?lines=40').then((payload) => {
@@ -2516,16 +2862,43 @@
         if (event.target.closest('[data-cite-num]')) openSourcesModal('citations');
       });
     }
-    const chatMode = $el('#chatMode');
-    if (chatMode) {
-      state.chatMode = 'kb';
-      chatMode.querySelectorAll('button').forEach((button) => button.classList.toggle('is-active', button.dataset.mode === 'kb'));
-      chatMode.addEventListener('click', (event) => {
-        const button = event.target.closest('button');
+    const spaceList = $el('#spaceList');
+    if (spaceList) {
+      spaceList.addEventListener('click', (event) => {
+        const button = event.target.closest('[data-space]');
         if (!button) return;
-        state.chatMode = button.dataset.mode;
-        if (button.dataset.mode === 'web') toast('联网兜底暂未开放，本次使用知识库检索', 'warn');
-        if (button.dataset.mode === 'mix') toast('混合检索需要向量模型；未就绪时会拒答', 'warn');
+        const id = button.dataset.space;
+        state.space = id && id !== 'all' ? id : null; // 问答检索跟随文档页选择的真实空间
+        state.docFilter.space = id || 'all'; // 文档列表同步切换空间
+        if (state.docFilter.folder !== 'all') { // 切换空间后旧目录筛选不再适用
+          const [spaceId] = String(state.docFilter.folder).split('::');
+          if (id === 'all' || spaceId !== id) state.docFilter.folder = 'all';
+        }
+        docPage = 1;
+        renderDocs();
+      });
+    }
+    const docTree = $el('.tree-block');
+    if (docTree) {
+      docTree.addEventListener('click', (event) => {
+        const toggle = event.target.closest('[data-tree-toggle]'); // 折叠或展开目录
+        if (toggle && toggle.dataset.treeToggle) {
+          const key = toggle.dataset.treeToggle;
+          if (!treeOpen) treeOpen = new Set();
+          if (treeOpen.has(key)) treeOpen.delete(key); else treeOpen.add(key);
+          syncSpaces();
+          return;
+        }
+        const remove = event.target.closest('[data-tree-del]'); // 删除空目录
+        if (remove && remove.dataset.treeDel) {
+          confirmDeleteFolder(remove.dataset.treeDel);
+          return;
+        }
+        const button = event.target.closest('[data-folder]');
+        if (!button) return;
+        state.docFilter.folder = button.dataset.folder || 'all'; // 目录筛选同时记录空间与目录名
+        docPage = 1;
+        renderDocs();
       });
     }
     const docPager = $el('#docPager');
@@ -2915,10 +3288,25 @@
     }
   };
 
+  async function tryAutoLogin() { // 使用已持久化的登录令牌直接恢复工作台
+    if (!api.getToken()) return false; // 没有保存过令牌时直接进入登录卡
+    try {
+      const me = await api.request('/v1/auth/me'); // 令牌过期或签名变化会在这里失败
+      await enterApp(me); // 恢复账号、数据与工作台
+      setBootVisible(false); // 隐藏启动卡与登录卡
+      const layer = $el('#loginLayer');
+      if (layer) { layer.classList.add('is-hidden'); layer.style.display = 'none'; } // 双保险避免遮罩残留
+      return true; // 已进入工作台
+    } catch (error) {
+      api.clearToken(); // 失效令牌必须清除，避免反复请求 401
+      return false; // 交给调用方显示登录卡
+    }
+  }
+
   async function bootstrap() {
     injectStyles();
     try { sessionStorage.removeItem('aice-authed'); } catch (error) { /* 清除原型演示登录态 */ }
-    try { sessionStorage.removeItem('aice.token'); } catch (error) { /* 会话令牌由 api 层管理 */ }
+    try { sessionStorage.removeItem('aice.token'); } catch (error) { /* 会话令牌只由持久存储提供自动登录 */ }
     state.loggedIn = false;
     state.loginShown = false; // 每次页面加载都从启动页重新进入登录
     state.currentConv = null;
@@ -2934,6 +3322,7 @@
     donutData.length = 0;
     favoriteDocs.clear();
     const win = $el('.win-controls'); // 保留原型自绘窗口按钮；内嵌窗口无系统边框。
+    let readyStatus = null; // 记录服务就绪状态用于登录提示
     if (native) {
       showBoot({ phase: 'starting', port: api.currentPort(), message: '正在检查本地服务状态' }); // 首屏先呈现启动过程，避免服务启动中露出登录输入框
       try {
@@ -2942,15 +3331,16 @@
         applyService(status, null);
         if (!status.configured) { clearInterval(bootTimer); showSetupWizard(status); return; }
         if (status.phase !== 'ready') {
-          const ready = await bootUntilReady(status, status.phase !== 'starting');
+          const ready = await bootUntilReady(status, status.phase !== 'starting', { skipLogin: true }); // 启动完成后不立即显示登录卡
           if (!ready) {
             setServiceButton(false);
             return;
           }
-          return;
+          readyStatus = ready;
+        } else {
+          readyStatus = status;
+          clearInterval(bootTimer);
         }
-        clearInterval(bootTimer);
-        showLogin('本地服务已就绪', true, status.username);
       } catch (error) {
         clearInterval(bootTimer);
         showLogin(error.message || '无法读取本机服务状态', false);
@@ -2959,15 +3349,11 @@
       }
     } else {
       applyService({ phase: 'ready', port: api.currentPort() }, null);
-      showLogin('浏览器预览：请确认网关已启动', true);
+      readyStatus = { phase: 'ready', port: api.currentPort() };
     }
-    if (api.getToken()) {
-      try {
-        const me = await api.request('/v1/auth/me');
-        await enterApp(me);
-        return;
-      } catch (error) { api.clearToken(); }
-    }
+    if (await tryAutoLogin()) return; // 保存过有效令牌时直接恢复工作台，不再要求密码
+    setBootVisible(false);
+    showLogin(readyStatus?.phase === 'ready' ? '本地服务已就绪' : '浏览器预览：请确认网关已启动', true, readyStatus?.username);
   }
   function wireBootActions() {
     const retry = $el('#bootRetry');
