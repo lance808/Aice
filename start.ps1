@@ -13,6 +13,20 @@ $appHome = $projectRoot; $vaultRoot = ''; $runtimeRoot = ''; $statePath = '' # �
 $pythonExecutables = @() # 允许的解释器路径在本地启动或停止时从虚拟环境配置读取。
 $jarPath = Join-Path $projectRoot 'gateway/target/gateway-0.0.1-SNAPSHOT.jar' # 固定可执行网关产物路径。
 $venvPython = Join-Path $projectRoot '.venv/Scripts/python.exe' # Windows 项目虚拟环境解释器。
+$servicePython = $venvPython # 服务实际使用的解释器，优先选择不受目录完整性限制的基础解释器。
+$servicePythonWindowless = $venvPython # 无控制台入口默认回退到标准解释器，Windows 专用 pythonw 在下方解析。
+$venvConfigPath = Join-Path $projectRoot '.venv/pyvenv.cfg' # 只读取标准虚拟环境元数据，不执行文件内容。
+if (Test-Path -LiteralPath $venvConfigPath -PathType Leaf) { # 已创建虚拟环境时才有基础解释器记录。
+    foreach ($venvLine in [IO.File]::ReadAllLines($venvConfigPath)) { # 逐行识别标准字段。
+        if ($venvLine -match '^executable\s*=\s*(.+)$') { # 仅接受解释器路径字段。
+            $venvBasePython = $Matches[1].Trim() # 基础解释器通常是普通目录中的完整安装。
+            if (-not [string]::IsNullOrWhiteSpace($venvBasePython) -and (Test-Path -LiteralPath $venvBasePython -PathType Leaf)) { $servicePython = $venvBasePython } # 基础解释器避免继承 .venv 目录的完整性标签。
+            break # 第一个标准字段即可确定解释器。
+        }
+    }
+}
+$windowlessPython = Join-Path (Split-Path -Parent $servicePython) 'pythonw.exe' # pythonw 与基础解释器同目录且不创建控制台窗口。
+if (Test-Path -LiteralPath $windowlessPython -PathType Leaf) { $servicePythonWindowless = $windowlessPython } # 只有实际存在的无控制台入口才替换默认解释器。
 $savedEnvironment = @{} # 保存被脚本修改的调用者环境以便恢复。
 $started = [System.Collections.Generic.List[object]]::new() # 失败时只回收本次创建的进程对象。
 $gatewayPort = 1008 # 外部桌面默认端口统一为1008，内部Python仍使用8000。
@@ -81,6 +95,7 @@ function Initialize-LocalEnvironment { # 在任何本地依赖创建、安装或
     foreach ($folder in @('gateway', 'index', 'model-cache', 'logs', 'tmp', 'tmp/java', 'python-cache')) { $null = New-Item -ItemType Directory -Path (Join-Path $runtimeRoot $folder) -Force } # 提前创建应用专属运行目录。
     foreach ($name in @('TEMP', 'TMP', 'TMPDIR')) { Set-ChildEnvironment $name (Join-Path $runtimeRoot 'tmp') } # 所有子进程共享应用运行临时目录。
     Set-ChildEnvironment 'PYTHONPYCACHEPREFIX' (Join-Path $runtimeRoot 'python-cache') # 阻止基础解释器库目录写入字节码。
+    Set-ChildEnvironment 'PYTHONPATH' (Join-Path $projectRoot '.venv/Lib/site-packages') # 基础解释器仍从项目虚拟环境加载依赖，避免虚拟环境目录的完整性标签限制。
     Set-ChildEnvironment 'PYTHONNOUSERSITE' '1' # 子进程不加载用户级包目录。
     Set-ChildEnvironment 'FASTEMBED_CACHE_PATH' (Join-Path $runtimeRoot 'model-cache/fastembed') # 模型缓存始终属于应用运行目录。
     Set-ChildEnvironment 'HF_HOME' (Join-Path $runtimeRoot 'model-cache/huggingface') # 下载缓存与用户全局目录隔离。
@@ -119,9 +134,11 @@ function Import-LocalEnvironment { # 只解析受限键值语法，绝不执行�
 } # 结束受限环境加载。
 function Get-PythonExecutables { # Windows 虚拟环境启动器可能由基础解释器执行实际服务。
     $paths = @($venvPython) # 虚拟环境入口始终属于允许列表。
+    $venvWindowless = Join-Path (Split-Path -Parent $venvPython) 'pythonw.exe' # 无控制台入口与标准解释器共享同一虚拟环境。
+    if (Test-Path -LiteralPath $venvWindowless -PathType Leaf) { $paths += $venvWindowless } # 隐藏启动时实际可执行文件是 pythonw.exe。
     $config = Join-Path $projectRoot '.venv/pyvenv.cfg' # 不执行配置内容，仅提取明确的解释器路径。
     if (Test-Path -LiteralPath $config -PathType Leaf) { # 已有虚拟环境配置提供基础解释器身份。
-        foreach ($line in [IO.File]::ReadAllLines($config)) { if ($line -match '^executable\s*=\s*(.+)$') { $paths += Resolve-ProjectPath $Matches[1] } } # 仅识别标准路径字段。
+        foreach ($line in [IO.File]::ReadAllLines($config)) { if ($line -match '^executable\s*=\s*(.+)$') { $base = Resolve-ProjectPath $Matches[1]; $paths += $base; $baseWindowless = Join-Path (Split-Path -Parent $base) 'pythonw.exe'; if (Test-Path -LiteralPath $baseWindowless -PathType Leaf) { $paths += $baseWindowless } } } # 仅识别标准路径字段并同步纳入基础解释器的无控制台入口。
     } # 结束虚拟环境配置读取。
     return $paths # 实际路径仍须与系统命令、启动时间及父子关系同时匹配。
 } # 结束解释器路径列表读取。
@@ -143,7 +160,7 @@ function Resolve-OwnedProcess($Record) { # 停止前同时检查固定路径、�
     if ($null -eq $info -or [string]::IsNullOrWhiteSpace($info.CommandLine) -or [string]::IsNullOrWhiteSpace($info.ExecutablePath)) { throw '无法核实进程命令，拒绝停止。' } # 缺少证据时不猜测身份。
     if (-not [string]::Equals([string]$info.ExecutablePath, [string]$Record.executable, [StringComparison]::OrdinalIgnoreCase)) { throw '进程可执行路径不匹配，拒绝停止。' } # 记录路径必须与实际进程一致。
     if ($Record.kind -eq 'gateway') { # Java 命令必须指向当前项目的固定产物。
-        if ([IO.Path]::GetFileName($info.ExecutablePath) -ne 'java.exe' -or $info.CommandLine -notmatch ('(?i)-jar\s+"?' + [regex]::Escape($jarPath) + '"?(?:\s|$)')) { throw '网关命令不匹配，拒绝停止。' } # 限定可执行文件名与精确产物路径。
+        if ([IO.Path]::GetFileName($info.ExecutablePath) -notin @('java.exe', 'javaw.exe') -or $info.CommandLine -notmatch ('(?i)-jar\s+"?' + [regex]::Escape($jarPath) + '"?(?:\s|$)')) { throw '网关命令不匹配，拒绝停止。' } # 同时接受标准与无控制台入口，但仍限定精确产物路径。
     } elseif ($info.ExecutablePath -notin $pythonExecutables -or $info.CommandLine -notmatch '(?i)-m\s+uvicorn\s+aice\.main:app\s+--host\s+127\.0\.0\.1\s+--port\s+8000(?:\s|$)') { throw '能力服务命令不匹配，拒绝停止。' } # 允许虚拟环境入口或其已配置基础解释器，固定模块和监听参数。
     if (-not [string]::Equals([string]$info.CommandLine, [string]$Record.commandLine, [StringComparison]::Ordinal)) { throw '进程完整命令已变化，拒绝停止。' } # 命令必须与启动时的实际记录完全一致。
     return $candidate # 只返回已通过全部身份核验的进程。
@@ -151,7 +168,7 @@ function Resolve-OwnedProcess($Record) { # 停止前同时检查固定路径、�
 function Stop-ManagedProcess($Process) { # 回收已持有或已核验进程及其子进程，兼容 Windows 虚拟环境启动器。
     $Process.Refresh(); if ($Process.HasExited) { return } # 已自然退出时无需再次操作。
     foreach ($info in @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($Process.Id)")) { # 失败回收同样覆盖虚拟环境启动器创建的真实解释器。
-        if ($info.Name -ne 'python.exe') { continue } # 系统控制台宿主等其他子项不作为服务身份，也不对其执行终止。
+        if ($info.Name -notin @('python.exe', 'pythonw.exe')) { continue } # 系统控制台宿主等其他子项不作为服务身份，也不对其执行终止。
         if ($info.ExecutablePath -notin $pythonExecutables -or $info.CommandLine -notmatch '(?i)-m\s+uvicorn\s+aice\.main:app\s+--host\s+127\.0\.0\.1\s+--port\s+8000(?:\s|$)') { throw '发现未能核验的后代进程，拒绝整树终止。' } # 不使用不加区分的进程树强杀。
         $child = Get-Process -Id $info.ProcessId -ErrorAction Stop # 获取该直接子进程的系统句柄。
         if ($child.StartTime.ToUniversalTime() -lt $Process.StartTime.ToUniversalTime()) { throw '后代创建时间异常，拒绝停止。' } # 防止父编号被复用后错误关联。
@@ -238,6 +255,8 @@ try { # 无论成功失败，都恢复调用者环境。
         $javacExe = (Get-Command javac -ErrorAction Stop).Source; $jdkRoot = Split-Path (Split-Path $javacExe -Parent) -Parent # 避免 Maven 使用另一套运行时。
         $javaExe = Join-Path $jdkRoot 'bin/java.exe'; Set-ChildEnvironment 'JAVA_HOME' $jdkRoot # 仅为本次构建和子进程设置 JDK。
     } # 结束 JDK 选择。
+    $javaRunExe = Join-Path (Split-Path -Parent $javaExe) 'javaw.exe' # 无控制台入口用于后台启动，避免弹出命令行黑窗口。
+    if (-not (Test-Path -LiteralPath $javaRunExe -PathType Leaf)) { $javaRunExe = $javaExe } # 精简运行时缺少 javaw 时退回标准入口。
     $javaVersion = (& $javacExe -version | Out-String) # 通过编译器标准输出检查 JDK，避免旧版 PowerShell 把 Java 标准错误版本信息当异常。
     if ($LASTEXITCODE -ne 0 -or $javaVersion -notmatch 'javac\s+(\d+)(?:\.|\s|$)' -or [int]$Matches[1] -lt 21) { throw '本地启动需要 JDK 21 或更新版本，请调整 JAVA_HOME。' } # Maven 以二十一为编译目标，较新完整 JDK 同样可用。
     $maven = if (-not $SkipBuild) { (Get-Command mvn -ErrorAction Stop).Source } else { $null } # 已打包桌面启动无需再次安装Maven。
@@ -277,13 +296,13 @@ try { # 无论成功失败，都恢复调用者环境。
     Set-ChildEnvironment 'SERVER_ADDRESS' '127.0.0.1' # 本地 Java 也只监听本机。
     Set-ChildEnvironment 'SERVER_PORT' ([string]$gatewayPort) # Spring实际监听端口与桌面选择一致。
     $pythonExecutables = @(Get-PythonExecutables) # 首次创建虚拟环境后重新读取基础解释器身份。
-    $pythonProcess = Start-Process -FilePath $venvPython -ArgumentList @('-m', 'uvicorn', 'aice.main:app', '--host', '127.0.0.1', '--port', '8000') -WorkingDirectory (Join-Path $projectRoot 'capability') -RedirectStandardOutput (Join-Path $runtimeRoot 'logs/capability.stdout.log') -RedirectStandardError (Join-Path $runtimeRoot 'logs/capability.stderr.log') -PassThru # 异步启动能力服务并分离标准输出与错误日志。
+    $pythonProcess = Start-Process -FilePath $servicePythonWindowless -ArgumentList @('-m', 'uvicorn', 'aice.main:app', '--host', '127.0.0.1', '--port', '8000') -WorkingDirectory (Join-Path $projectRoot 'capability') -RedirectStandardOutput (Join-Path $runtimeRoot 'logs/capability.stdout.log') -RedirectStandardError (Join-Path $runtimeRoot 'logs/capability.stderr.log') -WindowStyle Hidden -PassThru # 使用无控制台入口隐藏启动能力服务并分离标准输出与错误日志。
     $started.Add($pythonProcess) # 一经启动立即登记，以便后续失败时回收。
     Wait-LocalHealth 'http://127.0.0.1:8000/health' $pythonProcess # 内部健康检查不会加载模型。
     $pythonRecord = Get-ProcessRecord 'capability' $pythonProcess # 记录启动器实际路径与完整命令。
     $pythonChildren = @() # 保存启动器直接创建且已核验的实际运行解释器。
     foreach ($childInfo in @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($pythonProcess.Id)")) { # 仅查询本次持有启动器的直接子进程。
-        if ($childInfo.Name -ne 'python.exe') { continue } # 不把系统控制台宿主等非服务子项纳入状态或停止范围。
+        if ($childInfo.Name -notin @('python.exe', 'pythonw.exe')) { continue } # 不把系统控制台宿主等非服务子项纳入状态或停止范围。
         if ($childInfo.ExecutablePath -notin $pythonExecutables -or $childInfo.CommandLine -notmatch '(?i)-m\s+uvicorn\s+aice\.main:app\s+--host\s+127\.0\.0\.1\s+--port\s+8000(?:\s|$)') { throw '能力服务出现未能核实的子进程，请人工确认。' } # 不把任意后代纳入停止范围。
         $childProcess = Get-Process -Id $childInfo.ProcessId -ErrorAction Stop; $started.Add($childProcess) # 核验后立即保留句柄用于失败回收。
         $pythonChildren += Get-ProcessRecord 'capability' $childProcess # 保存基础解释器真实路径和独立创建时间。
@@ -291,7 +310,7 @@ try { # 无论成功失败，都恢复调用者环境。
     $pythonRecord.children = $pythonChildren # 启动器退出后仍可通过子记录安全停止服务。
     $javaTemp = Join-Path $runtimeRoot 'tmp/java' # Java 与本地共享临时目录分开，专供虚拟机和 SQLite 解包。
     $javaArguments = @('-XX:-UsePerfData', ('"-Djava.io.tmpdir=' + $javaTemp + '"'), ('"-Dorg.sqlite.tmpdir=' + $javaTemp + '"'), '-jar', ('"' + $jarPath + '"')) # 引号覆盖整个属性参数以支持 Windows 含空格路径，产物仍紧跟在执行参数后。
-    $javaProcess = Start-Process -FilePath $javaExe -ArgumentList $javaArguments -WorkingDirectory (Join-Path $projectRoot 'gateway') -RedirectStandardOutput (Join-Path $runtimeRoot 'logs/gateway.stdout.log') -RedirectStandardError (Join-Path $runtimeRoot 'logs/gateway.stderr.log') -PassThru # 显式临时属性在执行产物前传给虚拟机，停止正则仍匹配原执行路径位置。
+    $javaProcess = Start-Process -FilePath $javaRunExe -ArgumentList $javaArguments -WorkingDirectory (Join-Path $projectRoot 'gateway') -RedirectStandardOutput (Join-Path $runtimeRoot 'logs/gateway.stdout.log') -RedirectStandardError (Join-Path $runtimeRoot 'logs/gateway.stderr.log') -WindowStyle Hidden -PassThru # 使用 javaw 隐藏启动网关，显式临时属性在执行产物前传给虚拟机，停止正则仍匹配原执行路径位置。
     $started.Add($javaProcess) # 网关也仅登记当前启动实例。
     Wait-LocalHealth "http://127.0.0.1:$gatewayPort/v1/health" $javaProcess # 等待网关首次初始化及 HTTP 就绪。
     $records = @($pythonRecord, (Get-ProcessRecord 'gateway' $javaProcess)) # 不保存环境、用户名密码或任何令牌。

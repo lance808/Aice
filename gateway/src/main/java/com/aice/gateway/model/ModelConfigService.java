@@ -282,7 +282,7 @@ public class ModelConfigService {
 
     public void delete(long userId, String id) { // 仅允许删除非默认模型
         Map<String, Object> config = get(userId, id);
-        if (((Number) config.get("isDefault")).intValue() == 1) {
+        if (Boolean.TRUE.equals(config.get("isDefault"))) { // shape() 返回布尔标记，不能按数值强制转换
             throw new HttpException(409, 40901, "默认模型不能删除，请先切换默认");
         }
         jdbc.update("DELETE FROM model_config WHERE user_id=? AND id=?", userId, id);

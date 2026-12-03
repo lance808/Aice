@@ -2,6 +2,7 @@ package com.aice.gateway.key; // 声明空间白名单与目录解析组件所�
 
 import com.aice.gateway.common.HttpException; // 引入统一空间拒绝异常
 import java.io.IOException; // 引入真实目录解析的受检异常
+import java.nio.file.DirectoryStream; // 流式读取记忆库根目录的一级目录
 import java.nio.file.Files; // 引入符号链接与现存目录检测工具
 import java.nio.file.LinkOption; // 引入不跟随符号链接的存在性检查选项
 import java.nio.file.Path; // 引入跨平台路径类型
@@ -16,15 +17,18 @@ import org.springframework.stereotype.Component; // 引入容器组件注册注�
 
 @Component // 将空间解析器注册为可复用组件
 public class SpaceResolver { // 只解析配置白名单中的空间且阻止目录越界
+    private static final long DISCOVERY_TTL_MS = 2000; // 目录发现结果短缓存，避免每次请求都扫描磁盘
     private final Path vaultRoot; // 保存记忆库的绝对规范根目录
-    private final Map<String, String> spaces; // 保存不可变空间白名单
+    private final Map<String, String> configured; // 保存不可变配置白名单
+    private volatile Map<String, String> discovered = Map.of(); // 保存记忆库根目录下自动发现的一级目录
+    private volatile long discoveredAt = 0; // 记录最近一次目录发现时间
 
     public SpaceResolver(@Value("${aice.vault.path:../memory-vault}") String vaultPath, Environment environment) { // 通过构造器读取根目录与完整空间映射
         this.vaultRoot = Path.of(vaultPath).toAbsolutePath().normalize(); // 将相对根目录固定为应用工作目录下的绝对路径
-        Map<String, String> configured = Binder.get(environment).bind("aice.spaces", Bindable.mapOf(String.class, String.class)).orElse(Map.of("personal", "个人")); // 未配置空间时使用个人空间默认映射
+        Map<String, String> raw = Binder.get(environment).bind("aice.spaces", Bindable.mapOf(String.class, String.class)).orElse(Map.of("personal", "个人")); // 未配置空间时使用个人空间默认映射
         Map<String, String> checked = new LinkedHashMap<>(); // 收集经过结构校验的配置
-        configured.forEach((space, mapped) -> { // 逐项验证空间名称与相对目录
-            if (space == null || space.isBlank() || !space.equals(space.trim()) || space.contains("/") || space.contains("\\") || space.equals(".") || space.equals("..")) { // 空间标识不得含路径分隔符或相对目录别名
+        raw.forEach((space, mapped) -> { // 逐项验证空间名称与相对目录
+            if (!validSpaceId(space)) { // 空间标识不得含路径分隔符或相对目录别名
                 throw new IllegalStateException("aice.spaces包含不合法的空间标识"); // 在启动阶段明确拒绝无效白名单
             } // 空间名称配置检查结束
             if (!validRelative(mapped)) { // 白名单映射必须是纯相对目录且不得包含上跳片段
@@ -32,11 +36,11 @@ public class SpaceResolver { // 只解析配置白名单中的空间且阻止目
             } // 映射目录结构检查结束
             checked.put(space, mapped); // 保留配置中的逻辑空间与展示目录映射
         }); // 空间配置遍历结束
-        this.spaces = Collections.unmodifiableMap(checked); // 禁止调用方修改授权边界
+        this.configured = Collections.unmodifiableMap(checked); // 禁止调用方修改授权边界
     } // 空间解析器构造结束
 
     public String requireAllowed(String space) { // 检查空间白名单与真实目录边界并返回配置中的相对目录
-        String mapped = space == null ? null : spaces.get(space); // 精确匹配空间名称而不接受任意目录输入
+        String mapped = space == null ? null : spaces().get(space); // 精确匹配空间名称而不接受任意目录输入
         if (mapped == null) { // 未配置的空间与越权空间采用同样的拒绝响应
             throw forbidden(); // 返回统一空间权限错误
         } // 白名单匹配检查结束
@@ -49,9 +53,75 @@ public class SpaceResolver { // 只解析配置白名单中的空间且阻止目
         return checkedPath(mapped); // 返回通过本次真实目录边界检查的路径
     } // 空间绝对路径解析结束
 
-    public Map<String, String> spaces() { // 暴露配置白名单供受信任业务读取
-        return spaces; // 返回不可变映射以防运行时扩大授权范围
+    public Map<String, String> spaces() { // 暴露配置白名单与自动发现目录的合并视图
+        return merge(discoveredView()); // 返回不可变映射以防运行时扩大授权范围
     } // 空间映射读取结束
+
+    public synchronized String createSpace(String name) { // 在记忆库根目录创建新的普通一级目录
+        if (!validSpaceId(name) || name.equalsIgnoreCase("pending") || name.equalsIgnoreCase("conflicts")) { // 复用空间标识规则并排除内部目录
+            throw new HttpException(400, 40001, "空间名称不合法"); // 明确参数错误
+        } // 名称检查结束
+        Map<String, String> current = spaces(); // 读取配置与自动发现的合并视图
+        if (current.containsKey(name) || current.containsValue(name)) { // 同名编号或同名目录都不允许重复创建
+            throw new HttpException(409, 40901, "空间已存在"); // 不覆盖已有空间
+        } // 重名检查结束
+        Path target = vaultRoot.resolve(name); // 一级目录必须直接位于记忆库根目录
+        try { // 只创建真实普通目录
+            Files.createDirectory(target); // 不递归创建也不跟随链接
+            if (!Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(target)) { // 创建后复核目录类型
+                throw new IOException("目录类型不合法"); // 交给统一错误路径
+            } // 复核结束
+        } catch (IOException | SecurityException error) { // 文件系统失败不暴露绝对路径
+            throw new HttpException(500, 50084, "创建空间失败，请检查记忆库目录权限"); // 保持脱敏错误
+        } // 创建异常处理结束
+        discoveredAt = 0; // 立即失效发现缓存，下一次列表请求就能看到新空间
+        return name; // 空间编号与目录名一致
+    } // 空间创建结束
+
+    private Map<String, String> discoveredView() { // 只把记忆库根目录下真实存在的一级目录视为空间
+        long now = System.currentTimeMillis();
+        Map<String, String> local = discovered;
+        if (now - discoveredAt < DISCOVERY_TTL_MS) { // 短缓存避免目录列表与权限检查反复扫描磁盘
+            return local;
+        } // 缓存命中结束
+        synchronized (this) { // 并发请求只允许一个扫描
+            if (System.currentTimeMillis() - discoveredAt < DISCOVERY_TTL_MS) {
+                return discovered;
+            } // 双检缓存命中结束
+            Map<String, String> found = new LinkedHashMap<>();
+            if (Files.isDirectory(vaultRoot, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(vaultRoot)) { // 根目录本身必须是普通目录
+                try (DirectoryStream<Path> entries = Files.newDirectoryStream(vaultRoot)) { // 只读取一层，限制工作量
+                    for (Path entry : entries) { // 每个一级目录都可能成为空间
+                        String name = entry.getFileName().toString();
+                        if (!validSpaceId(name) || name.equalsIgnoreCase("pending") || name.equalsIgnoreCase("conflicts")) { // 排除内部暂存区与非法名称
+                            continue;
+                        } // 名称检查结束
+                        if (Files.isSymbolicLink(entry) || !Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)) { // 不跟随链接也不把文件当空间
+                            continue;
+                        } // 目录类型检查结束
+                        if (configured.containsValue(name)) { // 已由配置映射的目录不再生成同名空间
+                            continue;
+                        } // 配置目录检查结束
+                        found.put(name, name); // 自动发现的目录直接使用目录名作为展示名
+                    } // 目录遍历结束
+                } catch (IOException | SecurityException error) { // 扫描失败时退回配置空间
+                    found = new LinkedHashMap<>();
+                } // 扫描异常处理结束
+            } // 根目录检查结束
+            discovered = Collections.unmodifiableMap(found);
+            discoveredAt = System.currentTimeMillis();
+            return discovered;
+        } // 同步扫描结束
+    } // 自动发现视图结束
+
+    private Map<String, String> merge(Map<String, String> extra) { // 配置空间优先，自动发现只补充缺失编号
+        if (extra.isEmpty()) { // 没有新目录时直接复用配置视图
+            return configured;
+        } // 空补充检查结束
+        Map<String, String> view = new LinkedHashMap<>(configured);
+        extra.forEach(view::putIfAbsent); // 配置中的编号优先于同名目录
+        return Collections.unmodifiableMap(view);
+    } // 合并视图结束
 
     private Path checkedPath(String mapped) { // 校验规范路径与符号链接最终指向均在记忆库根目录内
         Path candidate = vaultRoot.resolve(mapped.replace('\\', '/')).normalize(); // 将平台分隔符统一后解析到根目录下
@@ -83,6 +153,16 @@ public class SpaceResolver { // 只解析配置白名单中的空间且阻止目
         } // 根目录存在性检查结束
         return realWithMissingTail(parent).resolve(path.getFileName()); // 将缺失的尾部追加到可信真实祖先下
     } // 缺失目录真实路径解析结束
+
+    private static boolean validSpaceId(String space) { // 空间编号必须能安全出现在路径与接口参数中
+        if (space == null || space.isBlank() || space.length() > 100 || !space.equals(space.trim())) { // 拒绝空白、超长与首尾空格
+            return false; // 明确标记无效编号
+        } // 基础长度检查结束
+        if (space.startsWith(".") || space.contains("/") || space.contains("\\") || space.contains(":") || space.equals(".") || space.equals("..")) { // 编号不能成为隐藏目录或路径片段
+            return false; // 拒绝 Git 元数据目录与相对目录别名
+        } // 路径字符检查结束
+        return space.chars().noneMatch(ch -> ch < 32 || ch == 127); // 控制字符不能进入目录或数据库
+    } // 空间编号验证结束
 
     private static boolean validRelative(String mapped) { // 验证配置只含无上跳的相对目录
         if (mapped == null || mapped.isBlank() || mapped.contains(":")) { // 拒绝空目录与跨平台驱动器或协议前缀

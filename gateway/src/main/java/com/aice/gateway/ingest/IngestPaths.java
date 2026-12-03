@@ -42,6 +42,23 @@ public class IngestPaths { // 每次访问重新检查所有现存目录片段
         } // 结束目标类型校验
         return target; // 返回当前已经验证的路径
     } // 结束空间内目标解析
+    public Path directory(String space, String value) { // 只接收空间内无歧义的目录相对路径
+        if (value == null || value.isBlank() || value.contains("\\") || value.contains(":") || value.contains("\u0000") || value.startsWith("/") || value.endsWith("/") || value.length() > 400) { // 拒绝绝对路径与空片段目录
+            throw invalid(); // 不回显用户路径
+        } // 结束基本格式校验
+        for (String part : value.split("/", -1)) { // 与文档目标使用同一片段规则
+            if (part.isBlank() || part.startsWith(".") || part.endsWith(".") || part.endsWith(" ") || part.equalsIgnoreCase("pending") || part.equalsIgnoreCase("conflicts") || part.startsWith("-") || part.chars().anyMatch(valueChar -> valueChar < 32 || valueChar == 127 || "<>\"|?*".indexOf(valueChar) >= 0) || part.matches("(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\\..*)?")) { // 禁止隐藏、控制字符、Windows设备别名与内部暂存区
+                throw invalid(); // 拒绝非法目录片段
+            } // 结束片段校验
+        } // 结束所有目录片段校验
+        Path parent = spaces.resolve(space); // 唯一使用SpaceResolver取得授权空间
+        Path target = parent.resolve(value).normalize(); // 将目录限制在授权空间内
+        checked(parent, target); // 同时阻止符号链接和Windows联接越界
+        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS) && !Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS)) { // 现存目标必须是普通目录
+            throw invalid(); // 不能用文件或设备代替目录
+        } // 结束目标类型校验
+        return target; // 返回当前已经验证的目录路径
+    } // 结束空间内目录解析
     public Path internal(String directory, String id) { // 只供服务器生成的UUID记录使用
         try { // UUID与真实路径失败统一拒绝
             if (!java.util.UUID.fromString(id).toString().equals(id) || !Set.of("pending", "conflicts").contains(directory)) { // 拒绝任意内部目录和非规范编号

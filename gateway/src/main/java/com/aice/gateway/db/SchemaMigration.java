@@ -34,7 +34,13 @@ public class SchemaMigration { // 只执行可重复的增列迁移，不删除�
             new Column("staged_ingest", "reason", "TEXT NOT NULL DEFAULT ''"),
             new Column("staged_ingest", "risk", "TEXT NOT NULL DEFAULT 'LOW'"),
             new Column("staged_ingest", "operation", "TEXT NOT NULL DEFAULT 'WRITE'"),
-            new Column("staged_ingest", "source_type", "TEXT NOT NULL DEFAULT 'TOOL'")
+            new Column("staged_ingest", "source_type", "TEXT NOT NULL DEFAULT 'TOOL'"),
+            new Column("index_task", "mode", "TEXT NOT NULL DEFAULT 'incremental'"), // 索引任务记录全量或增量方式
+            new Column("index_task", "vector", "INTEGER NOT NULL DEFAULT 1"), // 是否同步向量索引
+            new Column("index_task", "phase", "TEXT NOT NULL DEFAULT ''"), // 当前执行阶段
+            new Column("index_task", "progress", "INTEGER NOT NULL DEFAULT 0"), // 0 到 100 的进度
+            new Column("index_task", "note", "TEXT NOT NULL DEFAULT ''"), // 用户提交的备注
+            new Column("index_task", "retry_of", "TEXT") // 重试来源任务编号
     ); // 结束迁移清单
 
     @Bean // 显式定义初始化器让 Spring 自动建立组件依赖顺序

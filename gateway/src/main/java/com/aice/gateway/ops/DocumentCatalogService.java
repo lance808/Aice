@@ -21,12 +21,17 @@ import java.util.LinkedHashMap; // 可空字段
 import java.util.List; // 返回列表
 import java.util.Locale; // 小写比较
 import java.util.Map; // 返回对象
+import java.util.Set; // 记录已触发过索引的空间
 import java.util.UUID; // 直接导入提交标识
+import java.util.concurrent.ConcurrentHashMap; // 线程安全记录新发现的空间
 import org.springframework.jdbc.core.JdbcTemplate; // 业务库
+import org.slf4j.Logger; // 记录直接导入失败的固定分类
+import org.slf4j.LoggerFactory; // 建立不输出用户路径的日志句柄
 import org.springframework.stereotype.Service; // 注册服务
 
 @Service // 文档列表与直接导入只由网关管理
 public class DocumentCatalogService {
+    private static final Logger LOG = LoggerFactory.getLogger(DocumentCatalogService.class); // 日志只记录异常类型便于排查
     private static final int MAX_DOC_BYTES = 2 * 1024 * 1024; // 单篇上限
     private static final int MAX_DOCS = 5000; // 单次扫描上限
     private static final long SCAN_TTL_MS = 20_000; // 列表扫描缓存
@@ -37,6 +42,7 @@ public class DocumentCatalogService {
     private final GitExecutor git;
     private final ReindexService reindex;
     private final ChangeLogService changes;
+    private final Set<String> indexedSpaces = ConcurrentHashMap.newKeySet(); // 只对新发现的空间排队一次索引
     private volatile long lastScan = 0; // 简单缓存避免每次列表都全量扫描
 
     public DocumentCatalogService(JdbcTemplate jdbc, SpaceResolver spaces, IngestPaths paths, CapabilityClient capability,
@@ -123,8 +129,11 @@ public class DocumentCatalogService {
         return result;
     }
 
-    public Map<String, Object> stats(long userId, String space) {
-        refresh(userId);
+    public void invalidate() { // 目录结构变化后允许下一次列表立即重新扫描
+        lastScan = 0; // 清除扫描缓存时间戳
+    } // 缓存失效结束
+
+    public Map<String, Object> stats(long userId, String space) {        refresh(userId);
         List<Object> args = new ArrayList<>();
         StringBuilder where = new StringBuilder(" WHERE user_id=?");
         args.add(userId);
@@ -158,12 +167,16 @@ public class DocumentCatalogService {
             String commit = null;
             GitExecutor.Lease lease = null;
             try {
-                lease = git.lock(); // 与审批共用一个串行写锁
-                git.clean(); // 工作树必须干净
-                Files.createDirectories(target.getParent());
-                Files.writeString(target, content, StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
-                git.onlyTargetChanged(target);
-                commit = git.commit(target, "direct-" + UUID.randomUUID().toString().substring(0, 12));
+                if (existed && content.equals(original)) { // 内容完全一致时无需重复提交
+                    commit = git.head(); // 返回当前版本供前端展示
+                } else { // 仅内容变化时进入单目标提交流程
+                    lease = git.lock(); // 与审批共用一个串行写锁
+                    git.checkTarget(target); // 只要求目标自身没有未提交删除或冲突，允许其他目录存在本地新增
+                    Files.createDirectories(target.getParent());
+                    Files.writeString(target, content, StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
+                    git.onlyTargetChanged(target);
+                    commit = git.commit(target, "direct-" + UUID.randomUUID().toString().substring(0, 12));
+                }
             } finally {
                 if (lease != null) {
                     lease.close();
@@ -191,7 +204,18 @@ public class DocumentCatalogService {
                     // 恢复失败也不能覆盖原始错误
                 }
             }
-            throw new HttpException(500, 50072, "直接导入失败");
+            String detail = error.getMessage() == null ? "" : error.getMessage();
+            LOG.warn("直接导入失败: {}: {}", error.getClass().getSimpleName(), detail, error); // 记录完整堆栈用于定位失败点
+            if (detail.contains("忽略")) { // 内部派生目录缺少忽略规则属于可操作的仓库配置问题
+                throw new HttpException(400, 40072, "记忆树缺少内部目录忽略规则（pending/conflicts/.index），请检查 .gitignore 后再导入"); // 明确需要修正的文件
+            } // 忽略规则检查结束
+            if (detail.contains("拒绝访问") || detail.toLowerCase(java.util.Locale.ROOT).contains("access denied")) { // 进程令牌无法写记忆树时给出明确恢复方式
+                throw new HttpException(500, 50083, "应用没有记忆树写入权限，请关闭应用后用当前用户重新启动，或检查 memory-vault 目录权限"); // 指向可操作的修复方向
+            } // 权限错误检查结束
+            if (detail.contains("未提交") || detail.contains("冲突")) { // 目标自身被删除或冲突时需要用户先处理
+                throw new HttpException(400, 40072, "目标文档存在未提交删除或冲突，请先在本地处理后再导入"); // 不再要求整个记忆树干净
+            } // 目标状态检查结束
+            throw new HttpException(500, 50072, "直接导入失败，请检查记忆树 Git 与目录权限"); // 其他文件系统失败保持脱敏
         }
     }
 
@@ -211,7 +235,7 @@ public class DocumentCatalogService {
             original = Files.readString(target, StandardCharsets.UTF_8);
             head = git.head();
             lease = git.lock();
-            git.clean();
+            git.checkTarget(target); // 只要求目标自身没有冲突，其他目录的本地变更不阻塞删除
             Files.delete(target);
             git.onlyTargetDeleted(target);
             commit = git.commit(target, "delete-" + UUID.randomUUID().toString().substring(0, 12));
@@ -230,7 +254,15 @@ public class DocumentCatalogService {
             } catch (IOException ignored) {
                 // 尽力恢复索引，不掩盖原始失败
             }
-            throw new HttpException(500, 50072, "删除文档失败");
+            String detail = error.getMessage() == null ? "" : error.getMessage();
+            LOG.warn("直接删除失败: {}: {}", error.getClass().getSimpleName(), detail, error); // 记录完整堆栈用于定位失败点
+            if (detail.contains("拒绝访问") || detail.toLowerCase(java.util.Locale.ROOT).contains("access denied") || detail.contains("权限")) { // 权限问题需要用户处理目录访问
+                throw new HttpException(500, 50083, "应用没有记忆树写入权限，请关闭后用当前用户重新启动应用，或检查 memory-vault 目录权限"); // 明确可操作的修复方向
+            } // 权限检查结束
+            if (detail.contains("冲突") || detail.contains("未提交") || detail.contains("变更")) { // 目标被外部改动时需要先人工处理
+                throw new HttpException(400, 40072, "记忆树存在未提交变更或冲突，请先处理后再删除"); // 不要求整个记忆树干净
+            } // 目标状态检查结束
+            throw new HttpException(500, 50072, "删除文档失败，请检查记忆树 Git 与目录权限"); // 其他文件系统失败保持脱敏
         } finally {
             if (lease != null) {
                 try {
@@ -273,7 +305,15 @@ public class DocumentCatalogService {
                 return;
             }
             for (String space : spaces.spaces().keySet()) {
+                boolean known = !jdbc.queryForList("SELECT 1 FROM document_meta WHERE user_id=? AND space=? LIMIT 1", userId, space).isEmpty(); // 新目录从未录入过文档元数据
                 scanSpace(userId, space);
+                if (!known && indexedSpaces.add(space)) { // 只对首次出现且目录内有文档的空间排队一次索引
+                    try {
+                        reindex.start(userId, space, false); // 只排队全文增量，不阻塞文档列表响应
+                    } catch (RuntimeException ignored) {
+                        // 索引排队失败不影响文档列表，用户仍可在设置中手动重建
+                    }
+                }
             }
             lastScan = System.currentTimeMillis();
         }
@@ -290,6 +330,7 @@ public class DocumentCatalogService {
             return;
         }
         Map<String, Integer> chunkCounts = chunkCounts(space);
+        Set<String> present = new java.util.HashSet<>(); // 记录本次扫描真实存在的文档路径
         try (var stream = Files.walk(root, 20)) {
             List<Path> files = stream.filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
                     .filter(path -> path.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".md"))
@@ -298,6 +339,7 @@ public class DocumentCatalogService {
                     .toList();
             for (Path file : files) {
                 String relative = root.relativize(file).toString().replace('\\', '/');
+                present.add(relative); // 先登记真实存在再读取内容
                 byte[] bytes;
                 try {
                     if (Files.size(file) > MAX_DOC_BYTES) {
@@ -310,10 +352,25 @@ public class DocumentCatalogService {
                 String content = new String(bytes, StandardCharsets.UTF_8);
                 String docId = documentId(space, relative);
                 String updated = Instant.ofEpochMilli(Files.getLastModifiedTime(file).toMillis()).atOffset(ZoneOffset.UTC).toString();
-                upsert(userId, space, relative, content, chunkCounts.getOrDefault(relative, 0) > 0 ? "INDEXED" : "PENDING", docId, updated, IngestPaths.hash(bytes), chunkCounts.getOrDefault(relative, 0));
+                String status = chunkCounts.containsKey(relative) ? "INDEXED" : "PENDING"; // 空文档已在清单中同样算已索引
+                upsert(userId, space, relative, content, status, docId, updated, IngestPaths.hash(bytes), chunkCounts.getOrDefault(relative, 0));
             }
+            pruneMissing(userId, space, present); // 删除磁盘上已不存在的元数据，避免列表出现"文档不存在"
         } catch (IOException ignored) {
             // 单个空间扫描失败不影响其他空间
+        }
+    }
+
+    private void pruneMissing(long userId, String space, Set<String> present) { // 只清理本空间已从磁盘消失的记录
+        List<Map<String, Object>> rows = jdbc.queryForList("SELECT id,path FROM document_meta WHERE user_id=? AND space=?", userId, space); // 读取本空间全部已录入路径
+        for (Map<String, Object> row : rows) { // 逐条对照本次真实文件集合
+            String path = String.valueOf(row.get("path"));
+            if (present.contains(path)) { // 磁盘仍存在的文档保持不变
+                continue;
+            }
+            String id = String.valueOf(row.get("id"));
+            jdbc.update("DELETE FROM document_favorite WHERE user_id=? AND document_id=?", userId, id); // 一并清理收藏关联
+            jdbc.update("DELETE FROM document_meta WHERE user_id=? AND id=?", userId, id); // 移除失效元数据
         }
     }
 

@@ -8,7 +8,7 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%234d6bfe'/%3E%3Cpath d='M12 4l6.4 15h-3.2l-1.4-3.5H10.2L8.8 19H5.6L12 4zm0 5.3-1.4 3.8h2.8L12 9.3z' fill='white'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="app.css">
 </head>
-<body>
+<body autocomplete="off">
 
 <!-- ============ 图标 ============ -->
 <svg class="sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -147,11 +147,10 @@
     <div class="app-body">
       <!-- ============ 侧栏 ============ -->
       <aside class="sidebar">
-        <button type="button" class="ws-switch" id="wsSwitch">
-          <span class="ws-avatar" id="wsAvatar">本</span>
-          <span class="ws-info"><b id="wsName">本地空间</b><small id="wsMeta">本地</small></span>
-          <svg class="ic ic-14"><use href="#i-chev-d"/></svg>
-        </button>
+        <div class="ws-switch is-brand">
+          <span class="ws-avatar">A</span>
+          <span class="ws-info"><b>Aice</b><small>本地记忆工作台</small></span>
+        </div>
 
         <nav class="side-nav">
           <div class="nav-label"><span>工作台</span></div>
@@ -346,7 +345,6 @@
                     <div class="chat-meta"><span class="pill subtle tiny" id="chatModelPill">未配置模型</span><span id="chatMetaText">未开始</span></div>
                   </div>
                   <div class="chat-actions">
-                    <div class="seg mini" id="chatMode"><button type="button" data-mode="kb">知识库</button><button type="button" data-mode="mix" class="is-active">混合</button><button type="button" data-mode="web">联网</button></div>
                     <button type="button" class="btn ghost sm" id="chatSourcesBtn"><svg class="ic ic-14"><use href="#i-quote"/></svg><span>引用</span><b id="chatSourceCount">3</b></button>
                     <button type="button" class="btn ghost sm" id="chatTraceBtn" data-tip="检索过程"><svg class="ic ic-14"><use href="#i-activity"/></svg><span>检索</span></button>
                     <button type="button" class="icon-btn sm" id="chatMoreBtn" title="更多"><svg class="ic"><use href="#i-more"/></svg></button>
@@ -379,6 +377,7 @@
               <aside class="card docs-side">
                 <div class="card-head tight">
                   <div class="ch-left"><div><h2>知识空间</h2></div></div>
+                  <button type="button" class="mini-icon" id="createSpaceBtn" title="新建空间"><svg class="ic ic-14"><use href="#i-plus"/></svg></button>
                   <button type="button" class="mini-icon" id="refreshSpacesBtn" title="刷新空间"><svg class="ic ic-14"><use href="#i-refresh"/></svg></button>
                 </div>
                 <div class="space-list" id="spaceList">
@@ -405,7 +404,9 @@
                   <button type="button" class="chip-btn" id="docFavBtn" data-tip="只看收藏"><svg class="ic ic-14"><use href="#i-star"/></svg><span>收藏</span><b id="docFavCount">0</b></button>
                   <button type="button" class="select-like" id="docSortBtn"><svg class="ic ic-14"><use href="#i-sort"/></svg><span>最近更新</span><svg class="ic ic-12"><use href="#i-chev-d"/></svg></button>
                   <span class="spacer"></span>
-                  <button type="button" class="btn ghost" id="createDocBtn"><svg class="ic ic-14"><use href="#i-plus"/></svg><span>新建</span></button>
+                  <button type="button" class="btn ghost" id="reindexBtn"><svg class="ic ic-14"><use href="#i-refresh"/></svg><span>新建索引</span></button>
+                  <button type="button" class="btn ghost" id="createFolderBtn"><svg class="ic ic-14"><use href="#i-folder"/></svg><span>新建目录</span></button>
+<button type="button" class="btn ghost" id="createDocBtn"><svg class="ic ic-14"><use href="#i-plus"/></svg><span>新建</span></button>
                   <button type="button" class="btn primary" id="importDocBtn"><svg class="ic ic-14"><use href="#i-upload"/></svg><span>导入</span></button>
                 </div>
                 <div class="table-wrap">

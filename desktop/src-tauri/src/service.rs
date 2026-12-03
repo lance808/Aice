@@ -8,6 +8,21 @@ use tauri::State; // 只允许原生命令使用受管理的固定路径。
 #[cfg(windows)] // Windows 后台子进程不弹控制台窗口。
 use std::os::windows::process::CommandExt; // 设置创建窗口标志而不调用 shell。
 
+#[cfg(windows)] // 由系统外壳打开目录，使用资源管理器自身的默认窗口尺寸。
+#[link(name = "shell32")] // ShellExecuteW 属于 Windows 外壳库。
+extern "system" { // 只声明一个固定系统函数，不引入额外依赖 crate。
+    fn ShellExecuteW(hwnd: *mut core::ffi::c_void, operation: *const u16, file: *const u16, parameters: *const u16, directory: *const u16, show: i32) -> *mut core::ffi::c_void; // 标准 Win32 外壳执行入口。
+}
+
+#[cfg(windows)] // 只接受已核验的应用目录，不打开任意路径。
+fn shell_open_directory(path: &std::path::Path) -> Result<(), String> { // 使用 SW_SHOWNORMAL 让资源管理器按自身记忆尺寸显示。
+    use std::os::windows::ffi::OsStrExt; // 将路径安全转换为 UTF-16。
+    let target: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect(); // 保证结尾 NUL 终止。
+    let operation: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect(); // 固定使用默认打开动作。
+    let result = unsafe { ShellExecuteW(std::ptr::null_mut(), operation.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), 1) }; // 返回值大于 32 表示成功。
+    if result as isize > 32 { Ok(()) } else { Err("无法打开目录。".to_string()) } // 不向页面暴露系统错误码。
+}
+
 #[derive(Clone)] // 后台阻塞线程共享同一变更操作句柄。
 pub struct ServiceManager { // 路径只在桌面宿主初始化时确定。
     home: PathBuf, // 便携数据根不能由前端输入替换。
@@ -54,15 +69,31 @@ fn wait_for_child(child: &mut Child, deadline: Instant) -> Result<bool, String> 
     } // 有限等待循环结束。
 } // 只读进程等待函数结束。
 
+fn resolve_python(code_root: &PathBuf) -> Option<PathBuf> {
+    let config = code_root.join(".venv").join("pyvenv.cfg"); // 只读取标准虚拟环境元数据。
+    let text = std::fs::read_to_string(config).ok()?; // 没有该文件时退回虚拟环境解释器。
+    for line in text.lines() { // 逐行识别标准解释器字段。
+        let trimmed = line.trim(); // 容忍字段行首尾空白。
+        if let Some(rest) = trimmed.strip_prefix("executable") { // 基础解释器通常位于普通目录。
+            let value = rest.trim_start_matches([' ', '\t', ':', '=']).trim(); // 兼容 executable = path 与 executable: path 两种写法。
+            let path = PathBuf::from(value); // 不执行配置文件内容。
+            if path.is_file() { return Some(path); } // 只接受实际存在的解释器。
+        }
+    }
+    None // 无法解析时交由调用方使用虚拟环境解释器。
+}
+
 fn invoke(manager: ServiceManager, action: &'static str, mut payload: Vec<u8>) -> Result<ServiceStatus, String> { // 动作只能由下方固定命令选择。
-    let python = manager.code_root.join(".venv").join("Scripts").join("python.exe"); // 根虚拟环境是唯一允许的解释器。
+    let venv_python = manager.code_root.join(".venv").join("Scripts").join("python.exe"); // 根虚拟环境是默认解释器。
+    let python = resolve_python(&manager.code_root).unwrap_or(venv_python); // 优先使用不受目录完整性限制的基础解释器。
+    let site_packages = manager.code_root.join(".venv").join("Lib").join("site-packages"); // 基础解释器仍从项目虚拟环境加载依赖。
     let helper = manager.code_root.join("scripts").join("desktop_setup.py"); // 不允许前端指定脚本路径。
     if !manager.code_root.is_absolute() || !manager.home.is_absolute() || !python.is_file() || !helper.is_file() { // 不完整复制必须明确不可用。
         payload.fill(0); // 错误返回前清除序列化密码缓冲。
         return Err("本地服务不可用：请使用包含 scripts、start.ps1 和 .venv 的完整项目，单独复制 exe 无法运行后端。".into()); // 不下载任意依赖。
     } // 固定项目路径校验结束。
-    let mut command = Command::new(python); // 使用程序加参数，不通过 shell。
-    command.arg("-B").arg(helper).arg(action).current_dir(&manager.code_root).env("AICE_HOME", &manager.home).env("PYTHONDONTWRITEBYTECODE", "1").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()); // 仅标准输入接收密码且错误流不写入日志。
+    let mut command = Command::new(&python); // 使用程序加参数，不通过 shell。
+    command.arg("-B").arg(helper).arg(action).current_dir(&manager.code_root).env("AICE_HOME", &manager.home).env("PYTHONPATH", &site_packages).env("PYTHONDONTWRITEBYTECODE", "1").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()); // 仅标准输入接收密码且错误流不写入日志。
     for (key, _) in std::env::vars_os() { // 去除调用进程中可能遗留的生产凭证覆盖。
         if key.to_string_lossy().starts_with("AICE_") && key != "AICE_HOME" { // 数据根由宿主重新固定，其他配置交 helper 读取文件。
             command.env_remove(key); // 密码和密钥不会通过子进程环境继承。
@@ -182,10 +213,9 @@ pub async fn open_path(target: String, state: State<'_, ServiceManager>) -> Resu
     let relative = relative.ok_or_else(|| "不支持打开的目录。".to_string())?;
     let path = if relative.is_empty() { state.home.clone() } else { state.home.join(relative) };
     if !path.exists() { return Err("目录不存在，请先启动服务。".to_string()); } // 不创建用户未预期的目录。
-    #[cfg(windows)] // Windows 使用资源管理器打开固定目录。
+    #[cfg(windows)] // Windows 使用系统外壳打开固定目录。
     {
-        std::process::Command::new("explorer").arg(&path).spawn().map_err(|_| "无法打开目录。".to_string())?;
-        Ok(()) // 不等待资源管理器退出。
+        shell_open_directory(&path) // 由资源管理器决定窗口位置与尺寸，避免继承调用方窗口出现异常压缩。
     }
     #[cfg(not(windows))] // 非 Windows 构建明确不支持。
     {

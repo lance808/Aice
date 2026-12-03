@@ -18,7 +18,7 @@ import org.springframework.web.bind.annotation.RestController; // 注册运维JS
 
 @RestController // 现有JWT拦截器首先限制管理路由身份
 public class OpsController { // 所有查询归属与执行状态以持久任务服务为准
-    public record ReindexRequest(String space, Boolean full) {} // 可空布尔值用于区分省略字段并默认完整重建
+    public record ReindexRequest(String space, Boolean full, Boolean vector, String note) {} // 空间、方式、向量开关与备注都可省略
     private final ScopeChecker scopes; // 保存既有空间授权组件
     private final ReindexService tasks; // 所有请求共享唯一索引任务队列
 
@@ -33,8 +33,20 @@ public class OpsController { // 所有查询归属与执行状态以持久任务
         long userId = jwtUser(request); // 首先验证为真实登录管理身份
         String space = body == null ? null : body.space(); // 空请求不得扩大为所有空间
         scopes.require(request, space, "write"); // 必须先通过空间写权限再产生任务
-        return ApiResponse.ok(tasks.start(userId, space, body.full() == null || body.full())); // 省略或空full字段都默认完整重建
+        boolean full = body == null || body.full() == null || body.full(); // 省略请求或方式字段默认完整重建
+        return ApiResponse.ok(tasks.start(userId, space, full, body == null ? null : body.vector(), body == null ? null : body.note(), null)); // 空间、方式、向量与备注都进入持久任务
     } // 结束索引任务接受
+
+    @PostMapping("/v1/ops/tasks/{id}/retry") // 失败任务按原参数重试
+    @ResponseStatus(HttpStatus.ACCEPTED) // 新任务同样异步接受
+    public ApiResponse<Map<String, Object>> retry(HttpServletRequest request, @PathVariable String id) { // 只接受任务编号
+        return ApiResponse.ok(tasks.retry(jwtUser(request), id)); // 归属与状态由任务服务校验
+    } // 结束任务重试
+
+    @PostMapping("/v1/ops/tasks/{id}/cancel") // 取消尚未开始执行的排队任务
+    public ApiResponse<Map<String, Object>> cancel(HttpServletRequest request, @PathVariable String id) { // 只接受任务编号
+        return ApiResponse.ok(tasks.cancel(jwtUser(request), id)); // 已经开始执行的任务会返回冲突
+    } // 结束任务取消
 
     @GetMapping("/v1/ops/tasks/{id}") // 单任务读取仅面向当前登录用户
     public ApiResponse<Map<String, Object>> task(HttpServletRequest request, @PathVariable String id) { // 任意任务编号仍受owner限定查询

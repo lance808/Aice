@@ -39,7 +39,15 @@ public class GitExecutor { // 不提供任意命令或任意仓库参数的公�
         if (!Files.isDirectory(directory, java.nio.file.LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(directory) || !directory.toRealPath().equals(directory.toAbsolutePath().normalize())) { // 拒绝工作树链接和重定向Git目录
             throw new IOException("需要独立Git vault仓库"); // 不对错误仓库执行任何Git写入
         } // 结束仓库边界校验
-        FileChannel channel = FileChannel.open(directory.resolve("aice-ingest.lock"), StandardOpenOption.CREATE, StandardOpenOption.WRITE); // 专属文件锁不占用Git内部index锁
+        Path lockPath = directory.resolve("aice-ingest.lock"); // 专属文件锁不占用Git内部index锁
+        FileChannel channel; // 保存已打开的锁通道供租约持有
+        try { // 标准通道优先使用完整共享与创建语义
+            channel = FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE); // 以共享读写方式创建或打开锁文件
+        } catch (IOException first) { // 某些受限环境会拒绝标准通道，退化为随机访问打开
+            LOG.warn("锁文件标准打开失败，尝试兼容打开: exists={}, regular={}, writable={}, dirWritable={}, error={}", Files.exists(lockPath, java.nio.file.LinkOption.NOFOLLOW_LINKS), Files.isRegularFile(lockPath, java.nio.file.LinkOption.NOFOLLOW_LINKS), Files.isWritable(lockPath), Files.isWritable(directory), first.toString()); // 只在失败时记录可操作状态
+            java.io.RandomAccessFile handle = new java.io.RandomAccessFile(lockPath.toFile(), "rw"); // 随机访问打开同样返回可加锁通道
+            channel = handle.getChannel(); // 由租约关闭通道并释放系统句柄
+        } // 兼容打开结束
         try { // 加锁失败必须关闭本次句柄
             FileLock lock = channel.tryLock(); // 外部应用提交者占用时立即失败而不盲目等待
             if (lock == null) { // 当前仓库已有其他应用写者
@@ -53,8 +61,9 @@ public class GitExecutor { // 不提供任意命令或任意仓库参数的公�
     } // 结束仓库互斥获取
     public void clean() throws IOException { // 任何用户未提交变更都阻止自动提交
         ensureInternalExcludes(); // 保证内部目录被本仓库本地忽略，不修改用户工作树
+        baselineIfNeeded(); // 尚无提交的空仓库先建立可追溯基线，否则所有写入都会永久失败
         if (!command(List.of("status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"), false).isBlank()) { // 同时检查工作树、暂存区和未追踪文件
-            throw new IOException("Git工作树必须干净"); // 不会把用户的dirty内容混入提交
+            throw new IOException("记忆树存在未提交变更"); // 不会把用户的dirty内容混入提交
         } // 结束工作树检查
         for (String entry : List.of("pending/probe.json", "conflicts/probe.json", ".index/probe")) { // 内部派生目录必须已由仓库忽略规则保护
             if (run(List.of("check-ignore", "-q", "--", entry)).code() != 0) { // 不在运行时修改用户忽略文件
@@ -62,6 +71,16 @@ public class GitExecutor { // 不提供任意命令或任意仓库参数的公�
             } // 结束忽略规则检查
         } // 结束所有派生目录检查
     } // 结束提交前仓库检查
+
+    private void baselineIfNeeded() throws IOException { // 只在仓库从未提交时建立一次初始基线
+        if (head() != null) { // 已有提交的仓库完全保持原有严格检查
+            return;
+        } // 已有历史检查结束
+        command(List.of("add", "-A"), false); // 首次基线只把当前真相源整体纳入版本控制
+        List<String> arguments = new ArrayList<>(List.of("-c", "user.name=Aice", "-c", "user.email=aice@localhost")); // 不写入用户全局身份配置
+        arguments.addAll(List.of("commit", "-m", "Aice baseline: 初始化记忆树基线")); // 固定主题便于审计与恢复
+        command(arguments, false); // 提交失败时上层仍会明确报告写入失败
+    } // 结束空仓库基线
 
     private void ensureInternalExcludes() throws IOException { // 用 .git/info/exclude 补齐内部目录规则
         Path info = paths.root().resolve(".git").resolve("info"); // 仓库本地忽略不会进入工作树
@@ -78,23 +97,53 @@ public class GitExecutor { // 不提供任意命令或任意仓库参数的公�
             Files.writeString(exclude, existing + append, StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE); // 幂等写入本地排除
         } // 结束写入
     } // 结束本地排除补齐
-    public void onlyTargetChanged(Path target) throws IOException { // 写入之后再次排除外部用户新增的dirty内容
+    public void onlyTargetChanged(Path target) throws IOException { // 写入之后只验证本次目标，其他用户改动不阻塞直接导入
         String relative = relative(target); // 以字面路径确定本次唯一允许变化项
         String output = command(List.of("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"), false); // NUL格式避免中文引号与空格歧义
-        for (String entry : output.split("\\u0000")) { // 每个状态记录必须独立验证
-            if (entry.length() < 4 || !entry.substring(3).equals(relative) || !(entry.startsWith(" M ") || entry.startsWith("?? "))) { // 本次写入只允许目标工作树变更或新建未跟踪项
-                throw new IOException("检测到外部工作树或索引变化"); // 不提交夹杂其他用户dirty状态的工作树
-            } // 结束单条状态限制
+        boolean seen = false; // 必须真实检测到目标变更
+        for (String entry : output.split("\\u0000")) { // 每个状态记录独立检查
+            if (entry.length() < 4 || !entry.substring(3).equals(relative)) { // 其他路径的本地变更不影响单目标提交
+                continue; // 继续检查剩余状态项
+            } // 目标项判断结束
+            if (!(entry.startsWith(" M ") || entry.startsWith("?? ") || entry.startsWith("M  ") || entry.startsWith("MM") || entry.startsWith("A  "))) { // 目标删除、冲突或类型变化不能自动提交
+                throw new IOException("目标文档存在未提交删除或冲突"); // 需要人工确认后再导入
+            } // 目标状态限制结束
+            seen = true; // 记录已出现合法目标变更
         } // 结束全部状态检查
+        if (!seen) { // 内容未变化时Git不会报告变更
+            throw new IOException("未检测到目标文档变更"); // 调用方回退到无需提交路径
+        } // 目标缺失检查结束
     } // 结束单目标变化校验
+    public void checkTarget(Path target) throws IOException { // 直接导入只要求目标自身没有本地未提交删除或冲突
+        ensureInternalExcludes(); // 保证内部目录被本仓库本地忽略，不修改用户工作树
+        baselineIfNeeded(); // 尚无提交的空仓库先建立可追溯基线
+        String relative = relative(target); // 目标必须是仓库内安全相对路径
+        String output = command(List.of("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"), false); // 允许其他路径存在用户本地变更
+        for (String entry : output.split("\\u0000")) { // 逐个检查状态项
+            if (entry.length() < 4 || !entry.substring(3).equals(relative)) { // 非目标路径不参与导入判断
+                continue; // 继续检查剩余项
+            } // 目标项判断结束
+            if (entry.startsWith(" D ") || entry.startsWith("D  ") || entry.startsWith("DD") || entry.startsWith("DU") || entry.startsWith("UD") || entry.startsWith("UU") || entry.startsWith("AA")) { // 目标被删除或存在冲突时不能直接覆盖
+                throw new IOException("目标文档存在未提交删除或冲突"); // 提示用户先人工处理
+            } // 目标异常状态检查结束
+        } // 状态遍历结束
+        for (String entry : List.of("pending/probe.json", "conflicts/probe.json", ".index/probe")) { // 内部派生目录必须已由仓库忽略规则保护
+            if (run(List.of("check-ignore", "-q", "--", entry)).code() != 0) { // 不在运行时修改用户忽略文件
+                throw new IOException("pending/conflicts/.index必须由仓库忽略"); // 缺失保护时失败关闭
+            } // 结束忽略规则检查
+        } // 结束所有派生目录检查
+    } // 结束单目标前置检查
     public void onlyTargetDeleted(Path target) throws IOException { // 删除之后只允许目标工作树出现删除项
         String relative = relative(target); // 以字面路径确定本次唯一允许变化项
         String output = command(List.of("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"), false); // NUL格式避免中文引号与空格歧义
         boolean seen = false; // 必须真实检测到目标删除
         for (String entry : output.split("\\u0000")) { // 每个状态记录必须独立验证
-            if (entry.length() < 4 || !entry.substring(3).equals(relative) || !entry.startsWith(" D ")) { // 本次删除只允许目标工作树删除项
-                throw new IOException("检测到外部工作树或索引变化"); // 不提交夹杂其他用户dirty状态的工作树
-            } // 结束单条状态限制
+            if (entry.length() < 4 || !entry.substring(3).equals(relative)) { // 其他路径的本地变更不影响单目标删除
+                continue; // 继续检查剩余状态项
+            } // 目标项判断结束
+            if (!entry.startsWith(" D ") && !entry.startsWith("D  ")) { // 目标删除只能来自本次操作
+                throw new IOException("目标文档状态异常，无法提交删除"); // 需要人工确认后再处理
+            } // 目标状态限制结束
             seen = true; // 记录已出现目标删除项
         } // 结束全部状态检查
         if (!seen) {
@@ -185,10 +234,11 @@ public class GitExecutor { // 不提供任意命令或任意仓库参数的公�
         String outcome = "FAILED"; // 启动异常也要留下有限故障类别
         LOG.debug("Git命令开始，operation={}", operation); // 调试日志定位卡住命令且默认不刷屏
         try { // 无论退出码如何都回收进程输出文件
-            ProcessBuilder builder = new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.DISCARD).redirectInput(ProcessBuilder.Redirect.from(new java.io.File(System.getProperty("os.name").startsWith("Windows") ? "NUL" : "/dev/null"))).redirectOutput(output.toFile()); // 不经过shell且错误输出不进入正文摘要
+            ProcessBuilder builder = new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.DISCARD).redirectOutput(output.toFile()); // 不经过shell且错误输出不进入正文摘要
             builder.environment().keySet().removeIf(name -> name.startsWith("GIT_")); // 不允许继承外部索引、工作树或配置注入参数
             builder.environment().put("GIT_TERMINAL_PROMPT", "0"); // 服务端禁止弹出交互认证
             process = builder.start(); // 以参数数组执行唯一Git程序
+            try { process.getOutputStream().close(); } catch (IOException ignored) { /* 关闭标准输入让固定命令立即读到EOF */ } // 不再依赖平台设备文件重定向
             LOG.debug("Git进程已启动，operation={},startMs={}", operation, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)); // 区分启动开销与退出等待，不输出动态参数
             if (!process.waitFor(30, TimeUnit.SECONDS)) { // 每个固定Git命令最多运行三十秒
                 outcome = "TIMEOUT"; // 固定分类区分进程超时和非零退出
