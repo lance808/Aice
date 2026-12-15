@@ -42,11 +42,12 @@ public class DocumentCatalogService {
     private final GitExecutor git;
     private final ReindexService reindex;
     private final ChangeLogService changes;
+    private final DirectoryIndexService directoryIndex; // 自动维护目录索引
     private final Set<String> indexedSpaces = ConcurrentHashMap.newKeySet(); // 只对新发现的空间排队一次索引
     private volatile long lastScan = 0; // 简单缓存避免每次列表都全量扫描
 
     public DocumentCatalogService(JdbcTemplate jdbc, SpaceResolver spaces, IngestPaths paths, CapabilityClient capability,
-            GitExecutor git, ReindexService reindex, ChangeLogService changes) {
+            GitExecutor git, ReindexService reindex, ChangeLogService changes, DirectoryIndexService directoryIndex) {
         this.jdbc = jdbc;
         this.spaces = spaces;
         this.paths = paths;
@@ -54,14 +55,18 @@ public class DocumentCatalogService {
         this.git = git;
         this.reindex = reindex;
         this.changes = changes;
+        this.directoryIndex = directoryIndex;
     }
 
     public Map<String, Object> list(long userId, String space, String folder, String status, boolean favorite,
-            String q, String sort, int page, int size) {
+            String q, String sort, int page, int size, boolean includeIndex) {
         refresh(userId);
         List<Object> args = new ArrayList<>();
         StringBuilder where = new StringBuilder(" WHERE d.user_id=?");
         args.add(userId);
+        if (!includeIndex) { // 目录索引默认不作为普通文档展示
+            where.append(" AND lower(d.path) <> 'index.md' AND lower(d.path) NOT LIKE '%/index.md'");
+        }
         if (space != null && !space.isBlank() && !"all".equals(space)) {
             spaces.requireAllowed(space); // 早失败，避免统计未授权空间
             where.append(" AND d.space=?");
@@ -182,6 +187,11 @@ public class DocumentCatalogService {
                     lease.close();
                 }
             }
+            try {
+                directoryIndex.refreshCascade(space, parentPath(path)); // 文档落盘后刷新所在目录与父目录索引
+            } catch (RuntimeException ignored) {
+                // 索引维护失败不影响已完成的 Git 提交
+            }
             upsert(userId, space, path, content, "INDEXED", documentId(space, path), Instant.now().toString(), IngestPaths.hash(content.getBytes(StandardCharsets.UTF_8)), 0);
             changes.record(userId, "HUMAN", "人工", "直接导入文档", path, "SUCCESS", commit, ChangeLogService.TYPE_WRITE, message == null ? "人工直接导入" : message, null);
             String id = documentId(space, path);
@@ -274,6 +284,11 @@ public class DocumentCatalogService {
         }
         jdbc.update("DELETE FROM document_favorite WHERE user_id=? AND document_id=?", userId, id);
         jdbc.update("DELETE FROM document_meta WHERE user_id=? AND id=?", userId, id);
+        try {
+            directoryIndex.refreshCascade(space, parentPath(path)); // 删除后同步目录索引
+        } catch (RuntimeException ignored) {
+            // 索引维护失败不影响已完成的删除提交
+        }
         changes.record(userId, "HUMAN", "人工", "直接删除文档", path, "SUCCESS", commit, ChangeLogService.TYPE_WRITE, "人工确认删除并提交 Git", null);
         try {
             reindex.start(userId, space, false);
@@ -293,6 +308,14 @@ public class DocumentCatalogService {
         String space = String.valueOf(document.get("space"));
         Map<String, Object> task = reindex.start(userId, space, false); // 单文档暂以空间增量实现
         return task;
+    }
+
+    private static String parentPath(String path) { // 返回文档所在目录，根目录为空串
+        if (path == null) {
+            return "";
+        }
+        int slash = path.replace('\\', '/').lastIndexOf('/');
+        return slash < 0 ? "" : path.replace('\\', '/').substring(0, slash);
     }
 
     private void refresh(long userId) {

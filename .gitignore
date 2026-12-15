@@ -57,3 +57,6 @@ desktop.ini
 ~$*.docx
 ~$*.xlsx
 ~$*.pptx
+
+# AI 用户凭证（本机生成，禁止提交）
+.env.ai

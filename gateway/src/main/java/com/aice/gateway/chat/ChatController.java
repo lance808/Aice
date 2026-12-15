@@ -23,7 +23,7 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter; // 返�
 
 @RestController // 不在控制器执行检索算法或调用外部模型
 public class ChatController { // 仅承担前置验证、可信人设解析和代理任务交接
-    public record ChatRequest(String query, String space, Integer topK, String mode, String model, Long personaId, String conversationId) {} // personaId必须是所属人设编号且history不接受外部传入
+    public record ChatRequest(String query, String space, Integer topK, String mode, String model, Long personaId, String conversationId, Boolean web) {} // personaId必须是所属人设编号且history不接受外部传入；web是联网开关
     private static final Set<String> MODES = Set.of("fts", "vector", "rrf"); // 固定三种公开检索模式
     private final ScopeChecker scopes; // 保存统一空间权限组件
     private final PersonaService personas; // 保存已实现归属检查的人设服务
@@ -71,7 +71,7 @@ public class ChatController { // 仅承担前置验证、可信人设解析和�
             } // 模型边界校验结束
             ModelConfigService.Upstream upstream = modelConfigs.upstream(userId, body.model()); // 真实上游来自数据库配置，空值使用默认模型
             String model = body.model() == null || body.model().isBlank() ? upstream.model() : body.model(); // 事件与历史记录统一保存实际模型编号
-            Map<String, Object> modelConfig = Map.of("baseUrl", upstream.baseUrl(), "apiKey", upstream.apiKey() == null ? "" : upstream.apiKey(), "model", upstream.model(), "maxTokens", upstream.maxTokens(), "timeoutSeconds", upstream.timeoutSeconds(), "temperature", upstream.temperature()); // 只向内部服务发送受控字段
+            Map<String, Object> modelConfig = Map.of("baseUrl", upstream.baseUrl(), "apiKey", upstream.apiKey() == null ? "" : upstream.apiKey(), "model", upstream.model(), "maxTokens", upstream.maxTokens(), "contextWindow", upstream.contextWindow(), "timeoutSeconds", upstream.timeoutSeconds(), "temperature", upstream.temperature()); // 只向内部服务发送受控字段，上下文窗口用于自动预算
             Map<String, String> persona = Map.of("name", "默认人设", "tone", "温和", "citationPolicy", "REQUIRED", "refusalPolicy", "STRICT"); // 默认采用必须引用与严格拒答策略
             if (body.personaId() != null) { // 外部仅能引用已持久化的所属人设编号
                 PersonaResponse owned = personas.get(userId, body.personaId()); // 已删除或他人所属人设统一返回404
@@ -79,7 +79,7 @@ public class ChatController { // 仅承担前置验证、可信人设解析和�
             } // 人设选择结束
             proxy.validateConfiguration(); // 已知配置缺失仍在流开始前返回统一JSON
             prepared = conversations.prepare(userId, keyId, space, body.conversationId(), body.query()); // 严格验证三项归属并限时取得同会话租约
-            SseEmitter emitter = proxy.stream(userId, keyId, space, body.query(), topK, mode, model, modelConfig, persona, prepared, started); // 只将受控数据交给虚拟线程处理
+            SseEmitter emitter = proxy.stream(userId, keyId, space, body.query(), topK, mode, model, modelConfig, persona, prepared, started, Boolean.TRUE.equals(body.web())); // 只将受控数据与联网开关交给虚拟线程处理
             handedOff = true; // 从此由代理负责所有结果的审计与租约释放
             return emitter; // 当前Servlet线程立即结束同步处理
         } catch (HttpException failure) { // 预期拒绝保留确切HTTP状态

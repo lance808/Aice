@@ -224,15 +224,17 @@ HTTP `500`：`50000` 表示未预期的服务器错误，响应不包含内部�
 
 ## 第 6 周：POST /v1/chat 与会话 <!-- 流式问答契约 -->
 
-鉴权：JWT 或 API Key 读权限；参数 query、space、topK、mode 与检索相同，另有 model（模型目录中的别名，默认 aice-chat）、personaId（所属人设编号，可省略）、conversationId（省略则创建，继续必须匹配用户、空间及 Key）。不能通过正文传入任意人设或历史。 <!-- 服务器管理身份与上下文 -->
+鉴权：JWT 或 API Key 读权限；参数 query、space、topK、mode 与检索相同，另有 model（模型目录中的别名，默认 aice-chat）、personaId（所属人设编号，可省略）、conversationId（省略则创建，继续必须匹配用户、空间及 Key）、web（联网开关，默认 false；开启后允许没有本地资料时基于通用知识回答并标注）。不能通过正文传入任意人设或历史。 <!-- 服务器管理身份与上下文 -->
 
 ```json
-{"query":"怎样改善睡眠","space":"personal","mode":"rrf","model":"aice-chat"}
+{"query":"怎样改善睡眠","space":"personal","mode":"rrf","model":"aice-chat","web":true}
 ```
 
-成功响应为 text/event-stream：meta 给出 conversationId，token 为暂态增量，citations 给出实际引用定位，done 包含 answer 和 refused。只有无 error 且 refused=false 的合法 done 才保存完整回合。若 error 或拒答，客户端必须用 done.answer 覆盖之前的半截输出。 <!-- 事件顺序与最终状态 -->
+成功响应为 text/event-stream：meta 给出 conversationId，token 为暂态增量，citations 给出实际引用定位，done 包含 answer 和 refused；联网开启且本地资料为空时 done 额外带 unreferenced=true，表示回答来自通用知识；输出达到上限时 done 额外带 truncated=true，保留已生成部分并提示调大输出。只有无 error 且 refused=false 的合法 done 才保存完整回合。若 error 或拒答，客户端必须用 done.answer 覆盖之前的半截输出。 <!-- 事件顺序与最终状态 -->
 
-前置鉴权与参数错误仍为统一 JSON；开始流后错误使用 error 事件的 code/message，随后拒答 done。断流没有 done 会由代理补失败终态；取消和超时会关闭上游。无命中时不请求模型；有命中但未配置生成服务时明确返回能力不可用事件。 <!-- 流式错误行为 -->
+上下文预算参考 DeepSeek Harness 的压缩阈值：窗口 W 取自模型配置 contextWindow，输出预留 O 取自 maxTokens，压力阈值取 `min(W × 0.8, W − O − headroom)`，近期历史按 `(W − O) × 0.16` 保留。maxTokens 为 0 或低于 512 时按自动计算 `min(16384, max(2048, W ÷ 16))`；设置 AICE_CONTEXT_CHARS 可显式覆盖输入预算。 <!-- 自动上下文与输出预算 -->
+
+前置鉴权与参数错误仍为统一 JSON；开始流后错误使用 error 事件的 code/message，随后拒答 done。断流没有 done 会由代理补失败终态；取消和超时会关闭上游。无命中且联网关闭时不请求模型并直接拒答；联网开启时改用无资料提示词请求模型，返回不可用事件或标注为未使用本地资料。 <!-- 流式错误行为 -->
 
 GET /v1/conversations 及 GET /v1/conversations/{id} 仅 JWT，返回当前用户会话列表或消息详情。默认最近六轮原文，旧轮次有界确定性摘录；会话竞争返回 409，不跨网络持有数据库事务。查询审计额外含 citations_json，保存本次实际引用编号与文档定位。 <!-- 历史与审计 -->
 
@@ -265,3 +267,25 @@ Java 与 Uvicorn 间固定 HTTP/1.1，避免 h2c 升级丢失正文；聊天仍�
 ## 契约测试与运行提示 <!-- 说明自动化测试执行范围 -->
 在网关模块执行 `mvn -Dtest=WeekThreeIntegrationTest test`，测试使用真实 SpringBootTest、MockMvc、UUID SQLite 文件、独立测试 vault 和异步 future 完成信号。是否通过以本次实际测试报告为准，本文不作验收结论。<!-- 说明执行命令和验证声明边界 -->
 测试容器使用大于 32 字节的 JWT 测试密钥，以及 `admin` / `testpassword` 测试账号；这些值仅用于独立测试环境。<!-- 说明测试固定凭证的限定用途 -->
+
+## AI 用户补充：状态、基线与 MCP <!-- 第 9 周：修复外部 AI 接入缺口 -->
+
+API Key 在原有接口之外新增三类只读能力，正文与管理面仍仅限 JWT。<!-- 说明扩展边界 -->
+
+- `GET /v1/ingest` 与 `GET /v1/ingest/{id}`：返回当前 Key 自己提交的 `STAGED/COMMITTED/REJECTED/CONFLICT` 元数据，字段不含 `beforeContent`、`afterContent` 与 `diff`；其他 Key 或不存在统一 `404 40471`。<!-- 审批结果可见但不泄露正文 -->
+- `GET /v1/vault/hash?space=personal&path=个人/笔记.md`：返回 `path`、`exists`、`hash`，不返回正文；新文件 `exists=false` 且 `hash=null`，用于 `POST /v1/ingest` 的 `baseHash`。<!-- 解决更新已有文档拿不到基线 -->
+- `POST /mcp`：JSON-RPC 2.0，接受 JWT 或 `X-API-Key`；支持 `initialize`、`ping`、`tools/list`、`tools/call`，通知类请求返回 202。工具为 `aice_search`、`aice_document_hash`、`aice_ingest`、`aice_ingest_status`，失败以 `isError=true` 的文本返回。<!-- 最小 MCP 服务端 -->
+
+空间绑定允许 `"*"`：表示该 Key 可访问所有**配置白名单内**的空间；单空间 Key 仍不能跨空间。工具能力只接受 `read`、`write`、`delete`，`sql/script/network` 返回 `400 40001`；`DELETE` 操作要求显式的 `delete` 能力，只有 `write` 的 Key 提交删除返回 `403`。工具令牌的 `rateLimitPerMin` 现在换算为令牌桶补充速度（十秒突发），普通 Key 继续使用 `aice.api-key.rate-limit.*`。<!-- 说明空间、能力与限流语义 -->
+
+`GET /v1/vault/document` 已对 `read` Key 开放（仍在 2 MiB 上限与路径边界内，并记录审计），但 `GET /v1/vault/tree` 继续仅限 JWT。<!-- 整篇正文读取边界 -->
+
+结构化只读不开放任意 SQL：`GET /v1/data/overview` 返回当前空间文档数、自己提交的状态计数与最近更新时间；`GET /v1/data/documents` 返回文档路径、状态与摘要；`GET /v1/data/pending` 返回自己提交的脱敏审批状态。全部仅返回本人、绑定空间字段。<!-- SQL 能力的受控替代 -->
+## 空间、Git 与目录索引 <!-- 第 9 周：管理面补充 -->
+
+- PATCH /v1/spaces/{space}（仅 JWT）：重命名自动发现空间，目录移动后级联 doc/staged_ingest/conversation/index_task/document_meta/api_key，并排队重建索引；配置型空间返回 400。
+- DELETE /v1/spaces/{space}?confirm=（仅 JWT）：只允许删除空目录或仅含 index.md 的空间；personal、仍被工具绑定、非空或确认名不符分别返回 400/409。
+- GET/POST /v1/git/status|log|commit|push|pull（仅 JWT）：固定参数执行 Git，commit 使用 dd -A，push 要求 upstream，pull 仅 --ff-only；不接受 force、任意远程或分支参数。
+- GET/POST /v1/git/remote、PUT/DELETE /v1/git/remote/{name}、POST /v1/git/remote/{name}/test、POST /v1/git/upstream（仅 JWT）：支持多个远程；地址只接受 https/ssh/git/file、user@host:path 或本地绝对路径，拒绝内嵌用户名密码与控制字符；凭据交给系统 Git 凭证管理器；test 只执行 ls-remote --heads。
+- GET /v1/vault/reveal（仅 JWT）：在资源管理器中定位授权空间内的文档。
+- 目录 index.md 由程序按 <!-- auto-index --> 标记自动生成路由表；手写索引不覆盖；GET /v1/documents 默认隐藏，includeIndex=true 显示。

@@ -20,7 +20,7 @@ import org.springframework.stereotype.Service; // 注册服务
 
 @Service // 模型配置成为问答模型的唯一真实来源
 public class ModelConfigService {
-    public record Upstream(String model, String baseUrl, String apiKey, int maxTokens, int timeoutSeconds, double temperature) {} // 传给 Python 的真实上游参数
+    public record Upstream(String model, String baseUrl, String apiKey, int maxTokens, int contextWindow, int timeoutSeconds, double temperature) {} // 传给 Python 的真实上游参数含上下文窗口
     private final JdbcTemplate jdbc; // 共享业务库
     private final ObjectMapper json; // 轻量能力接口复用
     private final String defaultBase; // 部署环境默认地址
@@ -105,9 +105,9 @@ public class ModelConfigService {
             }
             id = String.valueOf(rows.getFirst().get("id"));
         }
-        List<Map<String, Object>> rows = jdbc.queryForList("SELECT id,base_url,api_key,model_name,max_tokens,timeout_seconds,temperature FROM model_config WHERE user_id=? AND id=? AND enabled=1", userId, id);
+        List<Map<String, Object>> rows = jdbc.queryForList("SELECT id,base_url,api_key,model_name,max_tokens,context_window,timeout_seconds,temperature FROM model_config WHERE user_id=? AND id=? AND enabled=1", userId, id);
         if (rows.isEmpty() && ("aice-chat".equals(id) || "aice-chat-long".equals(id))) { // 兼容旧前端与静态模型编号
-            rows = jdbc.queryForList("SELECT id,base_url,api_key,model_name,max_tokens,timeout_seconds,temperature FROM model_config WHERE user_id=? AND id=? AND enabled=1", userId, id + "-u" + userId);
+            rows = jdbc.queryForList("SELECT id,base_url,api_key,model_name,max_tokens,context_window,timeout_seconds,temperature FROM model_config WHERE user_id=? AND id=? AND enabled=1", userId, id + "-u" + userId);
         }
         if (rows.isEmpty()) {
             throw new HttpException(400, 40001, "model必须为已启用的模型编号");
@@ -115,7 +115,8 @@ public class ModelConfigService {
         Map<String, Object> row = rows.getFirst();
         String base = text(row.get("base_url"));
         return new Upstream(text(row.get("model_name")), base, text(row.get("api_key")),
-                ((Number) row.get("max_tokens")).intValue(), ((Number) row.get("timeout_seconds")).intValue(),
+                ((Number) row.get("max_tokens")).intValue(), ((Number) row.get("context_window")).intValue(),
+                ((Number) row.get("timeout_seconds")).intValue(),
                 ((Number) row.get("temperature")).doubleValue()); // 空地址也交给生成层返回统一 503，前置校验不替代真实连接
     }
 
@@ -135,7 +136,7 @@ public class ModelConfigService {
         jdbc.update("INSERT INTO model_config(id,user_id,name,provider,base_url,api_key,model_name,context_window,temperature,max_tokens,timeout_seconds,purpose,enabled,is_default,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 id, userId, name, text(body.get("provider")), base, key, modelName,
                 integer(body.get("contextWindow"), 8192, 512, 1_000_000), decimal(body.get("temperature"), 0.3),
-                integer(body.get("maxTokens"), 2048, 1, 32768), integer(body.get("timeoutSeconds"), 60, 1, 600),
+                integer(body.get("maxTokens"), 0, 0, 32768), integer(body.get("timeoutSeconds"), 60, 1, 600),
                 purpose(body.get("purpose")), booleanValue(body.get("enabled"), true), 0, base.isBlank() ? "unconfigured" : "unknown");
         return get(userId, id);
     }
@@ -152,7 +153,7 @@ public class ModelConfigService {
         jdbc.update("UPDATE model_config SET name=?,provider=?,base_url=?,api_key=?,model_name=?,context_window=?,temperature=?,max_tokens=?,timeout_seconds=?,purpose=?,enabled=?,status=?,updated_at=? WHERE user_id=? AND id=?",
                 name.isBlank() ? id : name, text(body.get("provider")), base, key, text(body.get("modelName")),
                 integer(body.get("contextWindow"), 8192, 512, 1_000_000), decimal(body.get("temperature"), 0.3),
-                integer(body.get("maxTokens"), 2048, 1, 32768), integer(body.get("timeoutSeconds"), 60, 1, 600),
+                integer(body.get("maxTokens"), 0, 0, 32768), integer(body.get("timeoutSeconds"), 60, 1, 600),
                 purpose(body.get("purpose")), booleanValue(body.get("enabled"), true) ? 1 : 0,
                 base.isBlank() ? "unconfigured" : "unknown", Instant.now().toString(), userId, id);
         return get(userId, id);

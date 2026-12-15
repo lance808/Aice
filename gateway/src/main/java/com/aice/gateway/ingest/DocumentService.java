@@ -39,6 +39,17 @@ public class DocumentService { // 所有编号和归属读取都依赖数据库�
     public List<StagedIngest> list(long user) { // 当前用户可查看自己的全部审阅结果
         return jdbc.query("SELECT * FROM staged_ingest WHERE user_id=? ORDER BY created_at DESC,id DESC LIMIT 500", mapper, user); // 按归属限制列表并设置上限
     } // 结束暂存列表
+    public List<StagedIngest> listByKey(long user, Long keyId) { // 外部 AI 只能看到同一把 Key 提交的记录
+        List<StagedIngest> rows = jdbc.query("SELECT * FROM staged_ingest WHERE user_id=? ORDER BY created_at DESC,id DESC LIMIT 500", mapper, user); // 先按用户读取全部归属
+        return keyId == null ? rows : rows.stream().filter(row -> java.util.Objects.equals(row.keyId(), keyId)).toList(); // 非 Key 身份保持管理视图
+    } // 结束按 Key 过滤的暂存列表
+    public StagedIngest ownedByKey(String id, long user, Long keyId) { // 不暴露其他工具提交的正文与元数据
+        StagedIngest row = owned(id, user); // 先执行用户归属检查
+        if (keyId != null && !java.util.Objects.equals(row.keyId(), keyId)) { // Key 只能读取自己提交的记录
+            throw new HttpException(404, 40471, "暂存记录不存在"); // 与真正缺失保持相同响应
+        } // Key 归属检查结束
+        return row; // 返回脱敏视图所需的可信元数据
+    } // 结束按 Key 归属查询
     public void requireStaged(StagedIngest row) { // 禁止已经终结的任务再次审批或拒绝
         if (!row.status().equals("STAGED")) { // 所有终结状态不可自动重试原始写入
             throw new HttpException(409, 40971, "暂存状态不允许此操作"); // 非法流转明确返回冲突

@@ -354,7 +354,7 @@
                 <div class="composer" id="composer">
                   <div class="composer-tools">
                     <button type="button" class="tool-chip" data-tool="attach"><svg class="ic ic-14"><use href="#i-paperclip"/></svg><span>附件</span></button>
-                    <button type="button" class="tool-chip is-on" data-tool="web"><svg class="ic ic-14"><use href="#i-globe"/></svg><span>联网兜底</span></button>
+                    <button type="button" class="tool-chip is-on" data-tool="web" title="知识库没有相关资料时，允许模型基于通用知识回答并标注未使用本地资料"><svg class="ic ic-14"><use href="#i-globe"/></svg><span>联网</span></button>
                     <button type="button" class="tool-chip" data-tool="calc"><svg class="ic ic-14"><use href="#i-calc"/></svg><span>计算</span></button>
                     <span class="spacer"></span>
                     <span class="composer-hint">Enter 发送 · Shift+Enter 换行</span>
@@ -402,12 +402,14 @@
                     <button type="button" data-status="待索引">待索引</button>
                   </div>
                   <button type="button" class="chip-btn" id="docFavBtn" data-tip="只看收藏"><svg class="ic ic-14"><use href="#i-star"/></svg><span>收藏</span><b id="docFavCount">0</b></button>
+                  <button type="button" class="chip-btn" id="docIndexToggle" data-tip="显示目录索引"><svg class="ic ic-14"><use href="#i-layers"/></svg><span>索引</span></button>
                   <button type="button" class="select-like" id="docSortBtn"><svg class="ic ic-14"><use href="#i-sort"/></svg><span>最近更新</span><svg class="ic ic-12"><use href="#i-chev-d"/></svg></button>
                   <span class="spacer"></span>
-                  <button type="button" class="btn ghost" id="reindexBtn"><svg class="ic ic-14"><use href="#i-refresh"/></svg><span>新建索引</span></button>
                   <button type="button" class="btn ghost" id="createFolderBtn"><svg class="ic ic-14"><use href="#i-folder"/></svg><span>新建目录</span></button>
-<button type="button" class="btn ghost" id="createDocBtn"><svg class="ic ic-14"><use href="#i-plus"/></svg><span>新建</span></button>
+                  <button type="button" class="btn ghost" id="createDocBtn"><svg class="ic ic-14"><use href="#i-plus"/></svg><span>新建</span></button>
                   <button type="button" class="btn primary" id="importDocBtn"><svg class="ic ic-14"><use href="#i-upload"/></svg><span>导入</span></button>
+                  <button type="button" class="btn ghost" id="gitSyncBtn"><svg class="ic ic-14"><use href="#i-git"/></svg><span>Git 同步</span></button>
+                  <button type="button" class="btn ghost" id="reindexBtn"><svg class="ic ic-14"><use href="#i-refresh"/></svg><span>重建索引</span></button>
                 </div>
                 <div class="table-wrap">
                   <table class="grid-table docs-table">
@@ -438,6 +440,7 @@
                     <button type="button" data-status="pending" class="is-active">待处理 <em id="approvalTabCount">0</em></button>
                     <button type="button" data-status="approved">已通过</button>
                     <button type="button" data-status="rejected">已拒绝</button>
+                    <button type="button" data-status="conflict">冲突/失败</button>
                   </div>
                   <label class="search-box"><svg class="ic ic-14"><use href="#i-search"/></svg><input id="approvalSearch" type="text" placeholder="搜索请求或目标文件"></label>
                   <span class="spacer"></span>
@@ -448,6 +451,7 @@
                   <span class="muted" id="approvalBulkHint">高风险项需单独审批</span>
                   <span class="spacer"></span>
                   <button type="button" class="btn ghost sm" id="approvalClearSel">取消</button>
+                  <button type="button" class="btn ghost sm" id="approvalBatchRejectBtn">批量拒绝</button>
                   <button type="button" class="btn primary sm" id="approvalBatchBtn"><svg class="ic ic-14"><use href="#i-check"/></svg><span>批量批准</span></button>
                 </div>
                 <div class="table-wrap">
@@ -549,7 +553,7 @@
                     <label class="field"><span>模型名称</span><input type="text" id="modelName" value="" placeholder="模型名称"></label>
                     <label class="field"><span>上下文长度</span><select id="modelCtx"><option>8K</option><option>16K</option><option>32K</option><option>64K</option><option>128K</option></select></label>
                     <label class="field"><span>温度 <b id="tempVal">0.3</b></span><input type="range" id="modelTemp" min="0" max="1" step="0.1" value="0.3"></label>
-                    <label class="field"><span>最大输出</span><div class="input-suffix"><input type="number" id="modelMax" value="2048"><em>tokens</em></div></label>
+                    <label class="field"><span>最大输出 <em id="modelMaxHint" style="font-style:normal;color:var(--text-4);font-size:9px">0 = 自动</em></span><div class="input-suffix"><input type="number" id="modelMax" min="0" value="0" placeholder="自动"><em>tokens</em></div></label>
                     <label class="field"><span>请求超时</span><div class="input-suffix"><input type="number" id="modelTimeout" value="60"><em>秒</em></div></label>
                     <label class="field"><span>默认用途</span><select id="modelUse"><option>问答生成</option><option>嵌入</option><option>重排序</option></select></label>
                   </div>
@@ -597,6 +601,7 @@
                 <button type="button" class="settings-tab is-active" data-section="general"><svg class="ic ic-14"><use href="#i-set"/></svg><span>通用</span></button>
                 <button type="button" class="settings-tab" data-section="service"><svg class="ic ic-14"><use href="#i-server"/></svg><span>服务</span></button>
                 <button type="button" class="settings-tab" data-section="storage"><svg class="ic ic-14"><use href="#i-db"/></svg><span>存储</span></button>
+                <button type="button" class="settings-tab" data-section="git"><svg class="ic ic-14"><use href="#i-git"/></svg><span>Git 远程</span></button>
                 <button type="button" class="settings-tab" data-section="security"><svg class="ic ic-14"><use href="#i-shield"/></svg><span>安全</span></button>
                 <button type="button" class="settings-tab" data-section="about"><svg class="ic ic-14"><use href="#i-info"/></svg><span>关于</span></button>
                 <div class="settings-nav-foot" id="settingsVersion">v—</div>
@@ -644,6 +649,17 @@
                     <div class="setting-row"><div class="setting-label"><b>索引目录</b><span>FTS 与向量索引</span></div><div class="path-field"><code>runtime\index</code><button type="button" class="btn ghost sm" id="openIndexPath">打开</button></div></div>
                     <div class="setting-actions"><button type="button" class="btn ghost" id="backupBtn"><svg class="ic ic-14"><use href="#i-download"/></svg><span>立即备份</span></button><button type="button" class="btn ghost" id="rebuildBtn"><svg class="ic ic-14"><use href="#i-refresh"/></svg><span>重建索引</span></button></div>
                     <div class="storage-usage"><div class="usage-head"><span>存储占用</span><b id="settingsStorageText">— / —</b></div><div class="meter lg"><i id="settingsStorageMeter" style="width:0%"></i></div><div class="usage-legend"><span><i class="dot blue"></i>正文 <b id="storageContentText">—</b></span><span><i class="dot teal"></i>索引 <b id="storageIndexText">—</b></span><span><i class="dot amber"></i>模型 <b id="storageModelText">—</b></span></div></div>
+                  </section>
+
+                  <section class="settings-section" data-panel="git">
+                    <div class="setting-row"><div class="setting-label"><b>当前分支</b><span id="gitRemoteBranch">正在读取…</span></div><button type="button" class="btn ghost sm" id="gitRemoteRefresh"><svg class="ic ic-12"><use href="#i-refresh"/></svg><span>刷新</span></button></div>
+                    <div id="gitRemoteList" class="git-remote-list"><div class="muted">正在读取远程…</div></div>
+                    <div class="form-row" style="margin-top:14px">
+                      <label class="field"><span>新远程名称</span><input type="text" id="gitRemoteName" placeholder="origin" maxlength="100"></label>
+                      <label class="field"><span>远程地址</span><input type="text" id="gitRemoteUrl" placeholder="https://github.com/you/aice-memory.git" maxlength="500"></label>
+                    </div>
+                    <div class="setting-actions"><button type="button" class="btn primary" id="gitRemoteAdd"><svg class="ic ic-14"><use href="#i-plus"/></svg><span>添加远程</span></button></div>
+                    <div class="modal-note"><span>凭据不会保存在 Aice 中，推送/拉取由系统 Git 凭证管理器或 SSH 处理；地址不能内嵌用户名密码。</span></div>
                   </section>
 
                   <section class="settings-section" data-panel="security">

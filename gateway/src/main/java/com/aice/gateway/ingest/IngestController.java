@@ -58,6 +58,9 @@ public class IngestController { // 外部Key只能暂存且永远不可批准
             if (!java.util.Set.of("WRITE", "DELETE", "CONFIG").contains(operation)) { // 只允许明确操作类型
                 throw new IllegalArgumentException("operation必须为WRITE、DELETE或CONFIG");
             }
+            if ("DELETE".equals(operation)) { // 删除与写入拆分为不同能力
+                scopes.require(request, space, "delete"); // 只有显式 delete 能力的工具 Key 才能提交删除
+            }
             String risk = "DELETE".equals(operation) ? "HIGH" : java.nio.file.Files.exists(target, java.nio.file.LinkOption.NOFOLLOW_LINKS) ? "MEDIUM" : "LOW"; // 后端推导风险等级
             String sourceType = UserContext.keyId(request) == null ? "HUMAN" : "TOOL"; // 来源由认证方式决定
             long user = UserContext.currentId(request); // owner仅来自认证上下文
@@ -91,6 +94,35 @@ public class IngestController { // 外部Key只能暂存且永远不可批准
             } // 结束暂存文件异常处理
         }); // 结束stage审计包装
     } // 结束暂存端点
+    @GetMapping("/v1/ingest") // 外部 AI 查询自己提交的审批状态列表，永不含正文
+    public ApiResponse<List<Map<String, Object>>> statusList(HttpServletRequest request) { // 仅返回脱敏元数据
+        long user = UserContext.currentId(request); // 身份只来自认证上下文
+        Long key = UserContext.keyId(request); // 登录令牌保持管理视图，Key 只看自己提交的记录
+        return ApiResponse.ok(documents.listByKey(user, key).stream().map(IngestController::statusView).toList()); // 不读取 pending 正文
+    } // 结束状态列表端点
+    @GetMapping("/v1/ingest/{id}") // 外部 AI 查询单条提交的审批结果
+    public ApiResponse<Map<String, Object>> status(HttpServletRequest request, @PathVariable String id) { // 编号只用于归属限定查询
+        long user = UserContext.currentId(request); // 可信用户编号
+        Long key = UserContext.keyId(request); // Key 归属过滤条件
+        return ApiResponse.ok(statusView(documents.ownedByKey(id, user, key))); // 其他 Key 与不存在统一 404
+    } // 结束单条状态端点
+    public static Map<String, Object> statusView(StagedIngest row) { // 固定脱敏字段集合，避免把前后正文带出
+        Map<String, Object> value = new LinkedHashMap<>(); // 保持稳定字段顺序
+        value.put("id", row.id()); // 服务器生成编号
+        value.put("space", row.space()); // 逻辑空间
+        value.put("targetPath", row.targetPath()); // 空间内相对路径
+        value.put("status", row.status()); // STAGED / COMMITTED / REJECTED / CONFLICT / ERROR
+        value.put("docId", row.docId()); // 稳定文档编号
+        value.put("commitHash", row.commitHash()); // 成功提交后的 Git 编号
+        value.put("errorMessage", row.errorMessage()); // 脱敏失败分类或索引提示
+        value.put("operation", row.operation()); // WRITE / DELETE / CONFIG
+        value.put("risk", row.risk()); // 后端推导的风险等级
+        value.put("sourceType", row.sourceType()); // TOOL / HUMAN
+        value.put("clientId", row.clientId()); // 提交来源标识
+        value.put("createdAt", row.createdAt()); // 暂存时间
+        value.put("updatedAt", row.updatedAt()); // 最近状态迁移时间
+        return value; // 不含 beforeContent、afterContent 与 diff
+    } // 结束状态视图
     @GetMapping("/v1/pending") // 列表只供JWT人工审阅
     public ApiResponse<List<StagedIngest>> list(HttpServletRequest request) { // 所有查询以当前owner过滤
         return audited(request, "", "pending_list", 200, () -> { // 读取操作同样保留统计

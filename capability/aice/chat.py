@@ -5,8 +5,9 @@ import os  # 从环境读取真实上游连接与生成限制。
 import re  # 只从实际回答提取数字引用。
 from contextlib import suppress  # 取消任务时清理预期的取消异常。
 import httpx  # 使用真实 OpenAI 兼容流式 HTTP 请求。
+from . import context_budget  # 复用按模型窗口计算的自动上下文与输出预算。
 from .config import Settings  # 复用既有授权空间与索引配置。
-from .prompt_builder import build_prompt, refusal_text  # 提示词与引用映射共享同一来源选择逻辑。
+from .prompt_builder import build_general_prompt, build_prompt, refusal_text  # 提示词与引用映射共享同一来源选择逻辑。
 from .retrieve import Retriever  # 复用既有统一检索入口且不修改其他模块。
 
 
@@ -52,7 +53,7 @@ def _validate(body):  # 路由直接调用字典接口时同样校验输入契�
         value = config.get(key_name, "")
         if not isinstance(value, str) or len(value) > limit:  # 拒绝非文本与超长凭证。
             raise ChatError(422, "模型配置参数不合法")  # 不回显任何密钥。
-    for key_name, minimum, maximum in (("maxTokens", 1, 32768), ("timeoutSeconds", 1, 600)):  # 生成限制使用明确闭区间。
+    for key_name, minimum, maximum in (("maxTokens", 0, 32768), ("timeoutSeconds", 1, 600), ("contextWindow", 512, 2_000_000)):  # 生成与窗口限制使用明确闭区间。
         value = config.get(key_name)
         if value is not None and (type(value) is not int or not minimum <= value <= maximum):  # 布尔与小数不能伪装成整数。
             raise ChatError(422, "模型配置参数不合法")  # 保持统一参数错误。
@@ -63,7 +64,23 @@ def _validate(body):  # 路由直接调用字典接口时同样校验输入契�
         raise ChatError(422, "人设参数不合法")  # 不把任意对象送入提示词。
     if len(history) > 100 or any(not isinstance(item, dict) or item.get("role") not in ("user", "assistant") or not isinstance(item.get("content"), str) or len(item["content"]) > 20000 for item in history):  # 只允许有界的实际对话历史。
         raise ChatError(422, "历史参数不合法")  # 拒绝把历史系统消息提升为指令。
-    return query, space, top_k, mode, persona, history, model, config  # 返回规范化的完整调用参数。
+    web = body.get("web", False)  # 联网开关；关闭时保持原有严格拒答。
+    if type(web) is not bool:  # 不接受字符串或数字造成的隐式真值。
+        raise ChatError(422, "联网参数不合法")  # 在访问索引前返回稳定错误。
+    return query, space, top_k, mode, persona, history, model, config, web  # 返回规范化的完整调用参数。
+
+
+def _context_override():  # 显式环境变量仍可覆盖按模型窗口计算的自动预算。
+    raw = os.environ.get("AICE_CONTEXT_CHARS")  # 保留为高级调优入口。
+    if raw is None or not raw.strip():  # 未配置时使用自动上下文。
+        return None  # 调用方按模型窗口计算预算。
+    try:  # 只接受明确整数。
+        value = int(raw)  # 允许 0 表示不纳入任何资料。
+    except ValueError:  # 非法值不能静默退化。
+        raise ChatError(503, "上下文预算配置不合法") from None  # 不回显原始配置。
+    if not 0 <= value <= 1_000_000:  # 与提示词预算边界一致。
+        raise ChatError(503, "上下文预算配置不合法")  # 保持统一脱敏文案。
+    return value  # 返回显式预算。
 
 
 def _upstream_failure(status):  # 将上游 HTTP 状态映射为可公开且可操作的错误分类。
@@ -117,9 +134,14 @@ async def _stream_once(endpoint, headers, payload, timeout):  # 单次真实上�
                     if not isinstance(choice, dict):  # 候选必须是对象。
                         raise ValueError("invalid choice")  # 交给统一协议错误处理。
                     if choice.get("finish_reason") is not None:  # 部分兼容服务仅通过结束原因终止。
-                        if choice["finish_reason"] != "stop":  # 长度截断与内容过滤不能假装回答完整。
-                            raise ChatError(422, "模型回答未完整生成，请缩短问题或增大最大输出", retryable=False)  # 明确可操作的配置建议。
-                        finished = True  # 接受正常完成原因。
+                        reason = choice["finish_reason"]  # 保留真实结束原因供调用方区分。
+                        if reason == "length":  # 输出达到上限时保留已生成部分而不是整轮失败。
+                            yield "truncated", ""  # 专用增量只标记截断，不携带正文。
+                            finished = True  # 截断同样属于上游正常终止。
+                        elif reason != "stop":  # 内容过滤等异常终止不能假装回答完整。
+                            raise ChatError(422, f"模型回答被终止（{reason}），请调整问题后重试", retryable=False)  # 区分不同终止原因。
+                        else:
+                            finished = True  # 接受正常完成原因。
                     delta = choice.get("delta") or {}  # 推理型模型在同一增量对象中区分思考与正文。
                     if not isinstance(delta, dict):  # 增量必须是对象。
                         raise ValueError("invalid delta")  # 交给协议错误路径处理。
@@ -139,8 +161,9 @@ async def _stream_once(endpoint, headers, payload, timeout):  # 单次真实上�
                 raise ChatError(502, "模型服务流意外中断", retryable=True)  # 保留完整性失败的明确语义。
 
 
-async def _openai_stream(prompt, model, config=None):  # 生产路径始终请求真实上游而不提供假模型。
+async def _openai_stream(prompt, model, config=None, plan=None):  # 生产路径始终请求真实上游而不提供假模型。
     config = config or {}  # 兼容旧测试与无配置调用。
+    plan = plan or context_budget.plan(config.get("contextWindow"), config.get("maxTokens"))  # 复用同一份自动预算。
     base = str(config.get("baseUrl") or "").strip().rstrip("/") or os.environ.get("AICE_LLM_BASE_URL", "").strip().rstrip("/")  # 数据库配置优先于部署环境。
     if not base:  # 有资料也不能伪造生成结果。
         raise ChatError(503, "未配置真实模型服务，请在模型设置中填写 API 地址或设置 AICE_LLM_BASE_URL")  # 明确指出必需的配置。
@@ -153,7 +176,7 @@ async def _openai_stream(prompt, model, config=None):  # 生产路径始终请�
     if key:  # 没有密钥时不发送空认证头。
         headers["Authorization"] = "Bearer " + key  # 凭证只用于上游请求且不进入事件。
     model_id = str(config.get("model") or "").strip() or os.environ.get("AICE_LLM_MODEL", "").strip() or model  # 数据库模型优先于字面量别名。
-    maximum = int(config.get("maxTokens") or _integer("AICE_LLM_MAX_TOKENS", 2048, 1, 32768))  # 限制模型生成 token 数。
+    maximum = plan["outputTokens"] if config else _integer("AICE_LLM_MAX_TOKENS", plan["outputTokens"], 1, 32768)  # 数据库配置优先，环境变量仅作为无配置时的兼容兜底。
     timeout = int(config.get("timeoutSeconds") or _integer("AICE_LLM_TIMEOUT_SECONDS", 60, 1, 600))  # 网络读取超时可显式配置。
     payload = {"model": model_id, "messages": prompt["messages"], "stream": True, "max_tokens": maximum}  # 使用 OpenAI 兼容真实流式参数。
     if config.get("temperature") is not None:  # 温度由模型配置真实驱动。
@@ -199,7 +222,11 @@ async def stream_chat(body, request=None, retriever=None, upstream=None):  # 主
     stream, pending, watcher = None, None, None  # 保存所有资源供完成、失败与取消路径共同清理。
     persona = {}  # 无效输入也可以使用安全默认拒答。
     try:  # 所有业务错误都统一为 error 后显式 done。
-        query, space, top_k, mode, persona, history, model, config = _validate(body)  # 在访问索引与模型前验证输入。
+        query, space, top_k, mode, persona, history, model, config, web = _validate(body)  # 在访问索引与模型前验证输入。
+        plan = context_budget.plan(config.get("contextWindow"), config.get("maxTokens"))  # 按模型上下文窗口自动计算资料、历史与输出预算。
+        budget = _context_override()  # 显式环境变量仍可覆盖自动上下文。
+        if budget is None:  # 未配置覆盖时使用自动预算。
+            budget = plan["inputChars"]  # 资料与问题共用的字符预算。
         if request is not None and await request.is_disconnected():  # 已断连时不访问任何上游。
             return  # 断连无需向无人接收的连接发送 done。
         if request is not None:  # 只在存在实际请求时启动独立监测。
@@ -212,20 +239,25 @@ async def stream_chat(body, request=None, retriever=None, upstream=None):  # 主
             return  # 上游尚未构造无需额外关闭。
         chunks = result.get("chunks", []) if isinstance(result, dict) else result  # 公共检索返回字典也支持显式测试列表。
         chunks = [item for item in chunks if isinstance(item, dict) and item.get("space") == space]  # 再次约束当前空间防止注入结果串空间。
-        prompt = build_prompt(persona, chunks, query, history)  # 预算与定位校验由唯一构造函数执行。
-        if not prompt["selected_chunks"]:  # 空召回或所有资料超预算都绝不调用模型。
-            answer = refusal_text(persona)  # 按策略返回固定拒答。
-            yield _event("token", {"text": answer})  # 保持与普通回答相同的 token 契约。
-            yield _event("citations", {"citations": []})  # 明确清空引用。
-            yield _event("done", {"answer": answer, "refused": True})  # 显式终止并阻止保存为成功历史。
-            return  # 空命中路径结束。
-        limit = _integer("AICE_LLM_MAX_CHARS", 16000, 1, 1_000_000)  # 对聚合回答设置独立字符上限。
+        prompt = build_prompt(persona, chunks, query, history, allow_general=web, budget=budget, history_budget=plan["historyChars"])  # 预算与定位校验由唯一构造函数执行。
+        unreferenced = False  # 标记本轮是否使用通用知识而非本地资料。
+        if not prompt["selected_chunks"]:  # 空召回或所有资料超预算时不使用本地证据。
+            if not web:  # 联网关闭时保持原有严格拒答。
+                answer = refusal_text(persona)  # 按策略返回固定拒答。
+                yield _event("token", {"text": answer})  # 保持与普通回答相同的 token 契约。
+                yield _event("citations", {"citations": []})  # 明确清空引用。
+                yield _event("done", {"answer": answer, "refused": True})  # 显式终止并阻止保存为成功历史。
+                return  # 空命中且不允许通用回答的路径结束。
+            prompt = build_general_prompt(persona, query, history, history_budget=plan["historyChars"])  # 联网开启时改用无资料提示词直接回答。
+            unreferenced = True  # 最终 done 事件必须让前端标注未使用本地资料。
+        limit = _integer("AICE_LLM_MAX_CHARS", plan["answerChars"], 1, 1_000_000)  # 回答字符上限默认跟随输出预算。
         source = upstream(prompt, model) if callable(upstream) else upstream  # 注入函数接收实际提示词和请求模型名。
         if inspect.isawaitable(source):  # 允许工厂通过协程构造异步迭代器。
-            source = await source  # 工厂只在有真实资料时调用。
-        stream = (source if source is not None else _openai_stream(prompt, model, config)).__aiter__()  # 没有注入时固定使用数据库模型配置。
+            source = await source  # 工厂只在允许生成时调用（有本地资料或联网开启）。
+        stream = (source if source is not None else _openai_stream(prompt, model, config, plan)).__aiter__()  # 没有注入时固定使用数据库模型配置与自动预算。
         parts, length = [], 0  # 仅为最终校验保留已实时发送的有界回答。
         reasoning_length = 0  # 思考过程只展示不参与答案校验。
+        truncated = False  # 记录输出是否因达到上限被截断。
         while True:  # 对上游每个真实增量立即输出一个 token 事件。
             pending = asyncio.create_task(anext(stream))  # 使等待上游的操作可以被断连抢占。
             waiting = {pending, watcher} if watcher is not None else {pending}  # 无请求时省去断连监测任务。
@@ -236,8 +268,11 @@ async def stream_chat(body, request=None, retriever=None, upstream=None):  # 主
                 kind, text = pending.result()  # 此时任务已经完成不会额外阻塞。
             except StopAsyncIteration:  # 上游完整迭代结束才进入最终引用校验。
                 break  # 不提前把临时 token 标记为成功。
-            if kind not in ("reasoning", "content") or not isinstance(text, str):  # 注入流也必须满足文本增量契约。
+            if kind not in ("reasoning", "content", "truncated") or not isinstance(text, str):  # 注入流也必须满足文本增量契约。
                 raise ChatError(502, "模型服务流式数据不合法")  # 不通过隐式转换掩盖协议错误。
+            if kind == "truncated":  # 上游因输出上限结束。
+                truncated = True  # 保留已生成正文但在终止事件中标注不完整。
+                continue  # 截断标记不产生 token 事件。
             if kind == "reasoning":  # 思考过程单独作为实时事件，不进入最终答案。
                 reasoning_length += len(text)  # 记录思考过程总长度。
                 if reasoning_length <= REASONING_LIMIT:  # 超过展示上限后静默忽略但仍等待正文。
@@ -253,7 +288,7 @@ async def stream_chat(body, request=None, retriever=None, upstream=None):  # 主
         numbers = [int(value) for value in re.findall(r"\[(\d+)\]", answer)]  # 可正确识别跨 token 边界的引用。
         allowed = {item["number"]: item for item in prompt["citations"]}  # 可引用范围只来自实际上下文。
         if not answer.strip():  # 推理型模型可能只输出思考过程而没有正文
-            raise ChatError(502, "模型未生成回答正文，请更换模型或增大最大输出")  # 明确指向模型配置而不是引用校验
+            raise ChatError(422, "模型未生成回答正文，请把最大输出设为自动或增大最大输出")  # 明确指向输出预算而不是引用校验
         valid = [number for number in dict.fromkeys(numbers) if number in allowed]  # 只保留真实存在的引用编号。
         citations = [allowed[number] for number in valid]  # 无效编号不进入引用面板，但保留模型给出的答案。
         by_id = {item.get("chunk_id"): item for item in prompt.get("selected_chunks", []) if item.get("chunk_id")}  # 用真实切片补可展示摘录。
@@ -268,7 +303,12 @@ async def stream_chat(body, request=None, retriever=None, upstream=None):  # 主
             item["tokens"] = max(1, len(text) // 2)  # 有界估算，仅用于检索过程展示。
             enriched.append(item)  # 保存增强后的公开引用。
         yield _event("citations", {"citations": enriched})  # 不泄露未引用的召回来源。
-        yield _event("done", {"answer": answer, "refused": False, "citationMissing": not enriched})  # 没有引用时保留答案并显式标记，避免整体拒答。
+        final = {"answer": answer, "refused": False, "citationMissing": not enriched and not unreferenced}  # 没有引用时保留答案并显式标记，避免整体拒答。
+        if unreferenced:  # 通用知识回答让客户端显示未使用本地资料。
+            final["unreferenced"] = True  # 只在本次新增分支增加字段，保持既有成功契约不变。
+        if truncated:  # 输出达到上限时保留部分回答但明确标注不完整。
+            final["truncated"] = True  # 前端据此提示增大输出或改用自动预算。
+        yield _event("done", final)  # 显式终止并允许保存带标注的成功回答。
     except asyncio.CancelledError:  # ASGI 或调用方取消时保持取消传播。
         raise  # finally 确保真实上游连接随之关闭。
     except Exception as error:  # 任何失败都不能留下缺少终止事件的业务流。
