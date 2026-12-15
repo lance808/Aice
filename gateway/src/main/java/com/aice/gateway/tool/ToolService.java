@@ -21,18 +21,21 @@ import org.springframework.stereotype.Service; // 注册服务
 
 @Service // 工具注册、能力授权与调用记录
 public class ToolService {
-    private static final Set<String> CAPS = Set.of("read", "write", "delete", "sql", "script", "network");
+    private static final Set<String> CAPS = Set.of("read", "write", "delete"); // 读取、写入与需要单独授权的删除
     private final JdbcTemplate jdbc;
     private final ApiKeyService keys;
     private final ChangeLogService changes;
+    private final com.aice.gateway.key.SpaceResolver resolver; // 校验工具允许空间
     private final String port;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).followRedirects(HttpClient.Redirect.NEVER).build();
 
     public ToolService(JdbcTemplate jdbc, ApiKeyService keys, ChangeLogService changes,
+            com.aice.gateway.key.SpaceResolver resolver,
             @Value("${server.port:1008}") String port) {
         this.jdbc = jdbc;
         this.keys = keys;
         this.changes = changes;
+        this.resolver = resolver;
         this.port = port;
     }
 
@@ -46,19 +49,34 @@ public class ToolService {
     }
 
     public Map<String, Object> create(long userId, Map<String, Object> body) {
-        String name = text(body.get("name"));
+        String name = text(body.get("name")).trim();
         if (name.isBlank() || name.length() > 100) {
             throw new HttpException(400, 40001, "name必填且最多100字");
         }
         String kind = "HTTP".equalsIgnoreCase(text(body.get("kind"))) ? "HTTP" : "MCP";
         String endpoint = text(body.get("endpoint"));
-        if (endpoint.length() > 500) {
-            throw new HttpException(400, 40001, "endpoint过长");
+        if ("HTTP".equals(kind)) { // 只有 HTTP 工具需要真实可达地址
+            if (endpoint.isBlank()) {
+                throw new HttpException(400, 40001, "HTTP 接入必须填写服务端点");
+            }
+            if (endpoint.length() > 500) {
+                throw new HttpException(400, 40001, "endpoint过长");
+            }
+            validateHttpEndpoint(endpoint);
+        } else {
+            endpoint = "mcp://local"; // MCP 客户端由 Aice 提供端点，来源标识固定
+        }
+        Integer duplicates = jdbc.queryForObject("SELECT COUNT(*) FROM tool WHERE user_id=? AND name=?", Integer.class, userId, name);
+        if (duplicates != null && duplicates > 0) { // 同一用户工具名唯一，避免令牌无法辨认
+            throw new HttpException(409, 40901, "工具名称已存在");
         }
         Set<String> caps = caps(body.get("caps"));
         String space = text(body.get("space"));
         if (space.isBlank()) {
             space = "personal";
+        }
+        if (!"*".equals(space)) { // 星号表示全部空间，其余标识必须在白名单内
+            resolver.requireAllowed(space);
         }
         String id = "tool-" + UUID.randomUUID().toString().substring(0, 8);
         jdbc.update("INSERT INTO tool(id,user_id,name,kind,endpoint,description,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
@@ -66,13 +84,27 @@ public class ToolService {
         for (String capability : caps) {
             jdbc.update("INSERT INTO tool_capability(tool_id,capability,enabled) VALUES(?,?,1)", id, capability);
         }
-        ApiKeyService.Created created = keys.create(userId, new ApiKeyService.CreateRequest(caps.contains("write") ? "write" : "read", space));
+        ApiKeyService.Created created = keys.create(userId, new ApiKeyService.CreateRequest(writeScope(caps) ? "write" : "read", space));
         jdbc.update("UPDATE api_key SET name=?,tool_id=?,capabilities_json=?,rate_limit_per_min=? WHERE id=?", name, id,
                 json(caps), intValue(body.get("rateLimitPerMin"), 120), created.id());
         changes.record(userId, "HUMAN", "人工", "新增工具", name, "SUCCESS", null, ChangeLogService.TYPE_TOOL, "签发工具令牌（明文仅本次返回）", null);
         Map<String, Object> result = shapeTool(userId, jdbc.queryForMap("SELECT id,name,kind,endpoint,description,status,created_at,updated_at FROM tool WHERE id=?", id));
         result.put("key", created.key()); // 明文只返回一次
+        result.put("mcpEndpoint", "http://127.0.0.1:" + port + "/mcp"); // 直接给出可粘贴的 MCP 地址
+        result.put("mcpHeader", "X-API-Key"); // 认证头固定
         return result;
+    }
+
+    private static void validateHttpEndpoint(String endpoint) { // 只接受无凭据的 http(s) 地址
+        try {
+            java.net.URI uri = java.net.URI.create(endpoint);
+            boolean http = "http".equalsIgnoreCase(uri.getScheme()) || "https".equalsIgnoreCase(uri.getScheme());
+            if (!http || uri.getHost() == null || uri.getRawUserInfo() != null) {
+                throw new HttpException(400, 40001, "HTTP 端点必须是 http(s):// 地址且不能包含用户名密码");
+            }
+        } catch (IllegalArgumentException error) {
+            throw new HttpException(400, 40001, "HTTP 端点格式不合法");
+        }
     }
 
     public Map<String, Object> patch(long userId, String id, Map<String, Object> body) {
@@ -89,13 +121,20 @@ public class ToolService {
     public Map<String, Object> capabilities(long userId, String id, Map<String, Object> body) {
         owned(userId, id);
         Set<String> caps = caps(body.get("caps"));
+        String space = text(body.get("space")); // 兼容单空间字段
+        if (body.get("spaces") instanceof List<?> list && !list.isEmpty()) { // 桌面权限弹窗使用数组
+            space = text(list.getFirst());
+        }
+        if (!space.isBlank() && !"*".equals(space)) { // 全新空间标识必须仍在白名单内
+            resolver.requireAllowed(space);
+        }
         jdbc.update("DELETE FROM tool_capability WHERE tool_id=?", id);
         for (String capability : caps) {
             jdbc.update("INSERT INTO tool_capability(tool_id,capability,enabled) VALUES(?,?,1)", id, capability);
         }
         Integer rate = intValue(body.get("rateLimitPerMin"), 120);
-        jdbc.update("UPDATE api_key SET capabilities_json=?,rate_limit_per_min=?,scope=? WHERE user_id=? AND tool_id=? AND revoked=0",
-                json(caps), rate, caps.contains("write") ? "write" : "read", userId, id);
+        jdbc.update("UPDATE api_key SET capabilities_json=?,rate_limit_per_min=?,scope=?,space=COALESCE(NULLIF(?,''),space) WHERE user_id=? AND tool_id=? AND revoked=0",
+                json(caps), rate, writeScope(caps) ? "write" : "read", space, userId, id);
         changes.record(userId, "HUMAN", "人工", "更新工具权限", id, "SUCCESS", null, ChangeLogService.TYPE_TOOL, "能力：" + String.join(",", caps), null);
         return shapeTool(userId, jdbc.queryForMap("SELECT id,name,kind,endpoint,description,status,created_at,updated_at FROM tool WHERE id=?", id));
     }
@@ -186,7 +225,7 @@ public class ToolService {
         }
         String space = rows.isEmpty() ? "personal" : String.valueOf(rows.getFirst().get("space"));
         List<String> caps = jdbc.queryForList("SELECT capability FROM tool_capability WHERE tool_id=? AND enabled=1", String.class, id);
-        ApiKeyService.Created created = keys.create(userId, new ApiKeyService.CreateRequest(caps.contains("write") ? "write" : "read", space));
+        ApiKeyService.Created created = keys.create(userId, new ApiKeyService.CreateRequest(writeScope(caps) ? "write" : "read", space));
         jdbc.update("UPDATE api_key SET name=?,tool_id=?,capabilities_json=?,rate_limit_per_min=120 WHERE id=?", id, id, json(caps), created.id());
         changes.record(userId, "HUMAN", "人工", "轮换工具令牌", id, "SUCCESS", null, ChangeLogService.TYPE_TOOL, "旧令牌已吊销，新令牌明文仅本次返回", null);
         Map<String, Object> result = new LinkedHashMap<>();
@@ -198,7 +237,7 @@ public class ToolService {
 
     private Map<String, Object> shapeTool(long userId, Map<String, Object> tool) {
         String id = String.valueOf(tool.get("id"));
-        List<String> caps = jdbc.queryForList("SELECT capability FROM tool_capability WHERE tool_id=? AND enabled=1 ORDER BY capability", String.class, id);
+        List<String> caps = jdbc.queryForList("SELECT capability FROM tool_capability WHERE tool_id=? AND enabled=1 ORDER BY capability", String.class, id).stream().filter(CAPS::contains).toList(); // 历史记录中未实现的能力不再对客户端声明
         Integer calls = jdbc.queryForObject("SELECT COUNT(*) FROM tool_call WHERE user_id=? AND tool_id=?", Integer.class, userId, id);
         Object last = jdbc.queryForMap("SELECT COALESCE(MAX(created_at),'') AS last FROM tool_call WHERE user_id=? AND tool_id=?", userId, id).get("last");
         Map<String, Object> item = new LinkedHashMap<>();
@@ -213,6 +252,11 @@ public class ToolService {
         item.put("lastUsedAt", last);
         item.put("createdAt", tool.get("created_at"));
         item.put("updatedAt", tool.get("updated_at"));
+        List<Map<String, Object>> keyRows = jdbc.queryForList("SELECT space, rate_limit_per_min FROM api_key WHERE user_id=? AND tool_id=? AND revoked=0 ORDER BY created_at DESC LIMIT 1", userId, id); // 返回桌面权限弹窗需要的当前绑定
+        Object boundSpace = keyRows.isEmpty() ? "personal" : keyRows.getFirst().get("space"); // 无有效令牌时回退个人空间
+        Object perMinute = keyRows.isEmpty() ? 120 : keyRows.getFirst().get("rate_limit_per_min"); // 展示真实配额
+        item.put("space", boundSpace); // "*" 表示全部空间
+        item.put("rateLimitPerMin", perMinute instanceof Number number ? number.intValue() : 120);
         return item;
     }
 
@@ -224,17 +268,23 @@ public class ToolService {
         return rows.getFirst();
     }
 
-    private static Set<String> caps(Object value) {
+    private static Set<String> caps(Object value) { // 只接受当前已经实现的执行能力
         List<String> result = new ArrayList<>();
-        if (value instanceof List<?> list) {
-            for (Object item : list) {
+        if (value instanceof List<?> list) { // 非数组视为空能力
+            for (Object item : list) { // 逐项拒绝未实现能力
                 String text = text(item).toLowerCase(java.util.Locale.ROOT);
-                if (CAPS.contains(text) && !result.contains(text)) {
+                if (text.isBlank()) { // 忽略空字符串
+                    continue;
+                } // 空值检查结束
+                if (!CAPS.contains(text)) { // 删除、SQL、脚本、联网尚无执行面，不能写入数据库伪造已授权
+                    throw new HttpException(400, 40001, "仅支持 read、write 与 delete 能力，其余能力尚未实现"); // 不把能力位当成真实权限
+                } // 未实现能力检查结束
+                if (!result.contains(text)) { // 去重保存
                     result.add(text);
-                }
-            }
-        }
-        return new java.util.LinkedHashSet<>(result);
+                } // 去重检查结束
+            } // 能力项遍历结束
+        } // 输入类型检查结束
+        return new java.util.LinkedHashSet<>(result); // 保持请求顺序
     }
 
     private static String json(Object values) { // 能力集合统一序列化
@@ -251,6 +301,10 @@ public class ToolService {
         } catch (NumberFormatException error) {
             return fallback;
         }
+    }
+
+    private static boolean writeScope(java.util.Collection<String> caps) { // 删除属于写入的高风险子集，需要写档位承载
+        return caps.contains("write") || caps.contains("delete"); // 任一出现都建立写入档位
     }
 
     private static String text(Object value) {

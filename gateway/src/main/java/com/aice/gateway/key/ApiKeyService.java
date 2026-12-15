@@ -18,7 +18,7 @@ public class ApiKeyService { // 负责安全生成、仅摘要存储、认证与
     public record CreateRequest(String scope, String space) {} // 创建请求只接受权限档位和逻辑空间
     public record Metadata(long id, String prefix, String scope, String space, boolean revoked, String createdAt, String updatedAt) {} // 可公开元数据不包含摘要或明文
     public record Created(long id, String key, String prefix, String scope, String space, boolean revoked, String createdAt, String updatedAt) {} // 创建响应是唯一包含明文密钥的返回类型
-    public record Identity(long id, long userId, String space, String scope) {} // 认证后只传递业务身份而不传递摘要与密钥
+    public record Identity(long id, long userId, String space, String scope, String capabilities) {} // 认证后传递空间、粗粒度档位与细粒度能力
     private static final String PUBLIC_COLUMNS = "id, prefix, scope, space, revoked, created_at, updated_at"; // 公开查询显式排除摘要列
     private static final RowMapper<Metadata> METADATA_ROW = (result, row) -> new Metadata(result.getLong("id"), result.getString("prefix"), result.getString("scope"), result.getString("space"), result.getBoolean("revoked"), result.getString("created_at"), result.getString("updated_at")); // 只映射允许对外展示的元数据
     private final SecureRandom random = new SecureRandom(); // 复用线程安全的密码学安全随机源
@@ -40,7 +40,13 @@ public class ApiKeyService { // 负责安全生成、仅摘要存储、认证与
         if (body.space() == null || body.space().isBlank()) { // 创建请求必须明确指定逻辑空间而不能省略或只传空白
             throw new HttpException(400, 40001, "space不能为空"); // 缺失必填字段属于请求格式错误
         } // 必填空间参数检查结束
-        resolver.requireAllowed(body.space()); // 非空但未知的空间统一返回权限不足
+        if ("*".equals(body.space())) { // 星号表示显式授权全部已配置空间
+            if (resolver.spaces().isEmpty()) { // 没有任何配置空间时通配绑定没有意义
+                throw SpaceResolver.forbidden(); // 保持空间白名单拒绝语义
+            } // 空白名单检查结束
+        } else { // 普通 Key 仍只能绑定一个现存空间
+            resolver.requireAllowed(body.space()); // 非空但未知的空间统一返回权限不足
+        } // 空间绑定检查结束
         byte[] bytes = new byte[32]; // 使用二百五十六位随机熵生成密钥
         random.nextBytes(bytes); // 填充密码学安全随机字节
         String plaintext = "ak_" + Base64.getUrlEncoder().withoutPadding().encodeToString(bytes); // 生成适合请求头传输的无填充密钥
@@ -68,12 +74,14 @@ public class ApiKeyService { // 负责安全生成、仅摘要存储、认证与
         if (plaintext == null || !plaintext.matches("ak_[A-Za-z0-9_-]{43}")) { // 限制输入为系统生成的二百五十六位编码格式
             throw unauthorized(); // 所有密钥格式错误统一返回认证失败
         } // 密钥格式检查结束
-        List<Identity> found = jdbc.query("SELECT id, user_id, space, scope FROM api_key WHERE key_hash = ? AND revoked = 0", (result, row) -> new Identity(result.getLong("id"), result.getLong("user_id"), result.getString("space"), result.getString("scope")), hash(plaintext)); // 只以摘要查找未吊销密钥
+        List<Identity> found = jdbc.query("SELECT id, user_id, space, scope, capabilities_json FROM api_key WHERE key_hash = ? AND revoked = 0", (result, row) -> new Identity(result.getLong("id"), result.getLong("user_id"), result.getString("space"), result.getString("scope"), result.getString("capabilities_json")), hash(plaintext)); // 只以摘要查找未吊销密钥
         if (found.isEmpty()) { // 错误与已吊销密钥不向外区分
             throw unauthorized(); // 不在异常中包含原始输入
         } // 密钥有效状态检查结束
         Identity identity = found.getFirst(); // 唯一摘要索引保证最多一条身份
-        resolver.requireAllowed(identity.space()); // 配置移除空间后已有密钥也立即失去空间访问能力
+        if (!"*".equals(identity.space())) { // 全部空间绑定不依赖单一空间目录
+            resolver.requireAllowed(identity.space()); // 配置移除空间后已有密钥也立即失去空间访问能力
+        } // 空间绑定检查结束
         if (!("read".equals(identity.scope()) || "write".equals(identity.scope()))) { // 防御数据库外部修改产生非法权限值
             throw unauthorized(); // 非法权限身份不得进入业务链路
         } // 存储权限枚举检查结束

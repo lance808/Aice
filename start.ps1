@@ -130,7 +130,8 @@ function Import-LocalEnvironment { # 只解析受限键值语法，绝不执行�
     if (-not $DesktopMode -and ([string]$env:AICE_ADMIN_PASSWORD).Length -lt 12) { throw '初始管理员密码至少使用十二个字符。' } # 避免首次启动误用短密码。
     if ([string]::IsNullOrWhiteSpace($env:AICE_SPACES)) { throw '请按模板设置 AICE_SPACES JSON 白名单。' } # 不让两端采用不同的空白配置。
     $spaces = $env:AICE_SPACES | ConvertFrom-Json # 使用 JSON 解析器验证，不运行内容。
-    if ($null -eq $spaces -or @($spaces.PSObject.Properties).Count -ne 1 -or @($spaces.PSObject.Properties.Name)[0] -ne 'personal' -or $spaces.personal -ne '个人') { throw '当前 Java 默认只配置 personal 到个人；修改空间需要先同步 Java 应用配置，本脚本仅接受该默认映射。' } # 明确默认空间的一致性约束，并拒绝错误字段而不执行内容。
+    if ($null -eq $spaces -or @($spaces.PSObject.Properties).Count -ne 1 -or @($spaces.PSObject.Properties.Name)[0] -ne 'personal' -or [string]::IsNullOrWhiteSpace([string]$spaces.personal)) { throw 'AICE_SPACES 必须只配置 personal 到一个非空空间目录。' } # 明确默认空间的一致性约束，并拒绝错误字段而不执行内容。
+    Set-ChildEnvironment 'AICE_SPACES_PERSONAL' ([string]$spaces.personal) # Java 默认空间目录与 Python 白名单保持同源。
 } # 结束受限环境加载。
 function Get-PythonExecutables { # Windows 虚拟环境启动器可能由基础解释器执行实际服务。
     $paths = @($venvPython) # 虚拟环境入口始终属于允许列表。

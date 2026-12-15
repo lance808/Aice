@@ -81,17 +81,22 @@ public class JwtInterceptor implements HandlerInterceptor { // 为版本化接�
         ApiKeyService.Identity identity = apiKeyService.authenticate(headers.getFirst()); // 检查格式、摘要、吊销状态与空间配置
         requireUser(identity.userId()); // 密钥拥有者删除后立即拒绝该密钥
         UserContext.set(request, identity.userId()); // 建立与登录身份一致的当前用户属性
-        UserContext.setKey(request, identity.id(), identity.space(), identity.scope()); // 绑定经数据库验证的密钥编号、空间与权限
+        UserContext.setKey(request, identity.id(), identity.space(), identity.scope(), identity.capabilities()); // 绑定经数据库验证的密钥编号、空间、档位与工具能力
         boolean models = "GET".equals(method) && "/v1/models".equals(path); // 模型发现仅允许读取请求
         boolean retrieve = "POST".equals(method) && "/v1/retrieve".equals(path); // 检索接口仅允许规定的提交方法
         boolean ingest = "POST".equals(method) && "/v1/ingest".equals(path); // 写入接口仅允许规定的提交方法
+        boolean ingestStatus = "GET".equals(method) && ("/v1/ingest".equals(path) || path.matches("/v1/ingest/[^/]+")); // AI 只能按 Key 归属查询自己提交的审批结果，永不返回正文
+        boolean vaultHash = "GET".equals(method) && "/v1/vault/hash".equals(path); // 更新已有文档前取得当前基线摘要，不返回正文
+        boolean vaultDocument = "GET".equals(method) && "/v1/vault/document".equals(path); // 读 Key 可以读取绑定空间内整篇正文
+        boolean data = "GET".equals(method) && path.startsWith("/v1/data/"); // 受控结构化只读，不暴露原始 SQL
         boolean chat = "POST".equals(method) && "/v1/chat".equals(path); // 对话接口仅允许规定的提交方法
         boolean access = ("GET".equals(method) || "POST".equals(method)) && path.matches("/v1/spaces/[^/]+/access"); // 授权检查只开放单个空间路径与读写方法
-        if (!(models || retrieve || ingest || chat || access)) { // 所有人设、密钥和其他管理路由均拒绝密钥认证
+        boolean mcp = "POST".equals(method) && "/mcp".equals(path); // MCP 客户端使用同一 Key 身份，仅开放内建只读工具
+        if (!(models || retrieve || ingest || ingestStatus || vaultHash || vaultDocument || data || chat || access || mcp)) { // 所有人设、密钥和其他管理路由均拒绝密钥认证
             throw new HttpException(403, 40301, "该认证方式无权访问此接口"); // 不将有效密钥扩大为管理凭证
         } // 密钥业务路由白名单检查结束
-        String requiredScope = ingest || access && "POST".equals(method) ? "write" : "read"; // 写入与写授权检查要求写权限而检索和对话要求读权限
-        scopeChecker.require(request, identity.space(), requiredScope); // 即使正文不可提前读取也先拒绝权限档位不足的密钥
+        String requiredScope = ingest || access && "POST".equals(method) ? "write" : "read"; // 写入与写授权检查要求写权限，状态、摘要、检索、对话和 MCP 只要求读权限
+        scopeChecker.requireBinding(request, requiredScope); // 先校验凭证自身权限档位；目标空间在读取正文后由业务再次校验
         String[] spaces = request.getParameterValues("space"); // 查询串或已解析表单中的空间能够在不读取正文流的情况下校验
         if (spaces != null) { // 所有显式空间参数都必须符合绑定空间以避免重复参数歧义
             for (String space : spaces) { // 逐个检查参数而不只信任容器选择的第一个值

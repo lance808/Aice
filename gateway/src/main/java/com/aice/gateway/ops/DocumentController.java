@@ -32,8 +32,9 @@ public class DocumentController {
             @RequestParam(defaultValue = "") String q,
             @RequestParam(defaultValue = "updated") String sort,
             @RequestParam(defaultValue = "1") int page,
-            @RequestParam(defaultValue = "20") int size) {
-        return ApiResponse.ok(documents.list(user(request), space, folder, status, fav, q, sort, page, size));
+            @RequestParam(defaultValue = "20") int size,
+            @RequestParam(defaultValue = "false") boolean includeIndex) {
+        return ApiResponse.ok(documents.list(user(request), space, folder, status, fav, q, sort, page, size, includeIndex));
     }
 
     @GetMapping("/v1/documents/stats") // 总数与索引状态

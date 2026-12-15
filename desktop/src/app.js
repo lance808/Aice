@@ -31,7 +31,7 @@ const state = {
   currentConv: 'c1',
   chatGenerating: false,
   chatTimer: null,
-  docFilter: { space: 'all', folder: 'all', status: 'all', q: '', sort: 'updated', fav: false },
+  docFilter: { space: 'all', folder: 'all', status: 'all', q: '', sort: 'updated', fav: false, includeIndex: false },
   approvalFilter: 'pending',
   selectedApprovals: new Set(),
   logFilter: { q: '', actor: 'all', type: 'all', range: 'today' },
@@ -1850,6 +1850,7 @@ const SETTINGS_META = {
   general: ['通用', '外观与启动偏好'],
   service: ['服务', '本地网关运行方式'],
   storage: ['存储', '数据与索引位置'],
+  git: ['Git 远程', '远程仓库与上游分支'],
   security: ['安全', '会话与访问控制'],
   about: ['关于', '版本与组件']
 };
@@ -2296,7 +2297,7 @@ function bindEvents() {
     if (!b) return;
     $$('#chatMode button').forEach((x) => x.classList.remove('is-active'));
     b.classList.add('is-active');
-    $('#chatMetaText').textContent = b.dataset.mode === 'web' ? '联网兜底已开启' : b.dataset.mode === 'kb' ? '仅知识库检索' : '知识库 + 联网兜底';
+    $('#chatMetaText').textContent = b.dataset.mode === 'web' ? '联网已开启' : b.dataset.mode === 'kb' ? '仅知识库检索' : '知识库 + 联网';
   });
   $('#composer')?.addEventListener('click', (e) => {
     const chip = e.target.closest('.tool-chip');

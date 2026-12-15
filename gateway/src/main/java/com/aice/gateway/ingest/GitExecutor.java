@@ -72,6 +72,10 @@ public class GitExecutor { // 不提供任意命令或任意仓库参数的公�
         } // 结束所有派生目录检查
     } // 结束提交前仓库检查
 
+    public void prepareForCommit() throws IOException { // 手动 Git 提交前补齐内部排除规则
+        ensureInternalExcludes(); // 不把 pending/conflicts/.index 纳入人工提交
+    } // 结束提交前准备
+
     private void baselineIfNeeded() throws IOException { // 只在仓库从未提交时建立一次初始基线
         if (head() != null) { // 已有提交的仓库完全保持原有严格检查
             return;

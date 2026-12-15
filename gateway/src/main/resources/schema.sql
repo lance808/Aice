@@ -172,6 +172,12 @@ CREATE TABLE IF NOT EXISTS index_task ( -- 第 7 周：持久化的重建或增�
     elapsed_ms INTEGER NOT NULL DEFAULT 0, -- 本轮已处理耗时
     result_json TEXT, -- 实际索引统计结果
     error TEXT, -- 脱敏错误摘要
+    mode TEXT NOT NULL DEFAULT 'incremental', -- 新增：full 或 incremental
+    vector INTEGER NOT NULL DEFAULT 1, -- 新增：是否同步向量索引
+    phase TEXT NOT NULL DEFAULT '', -- 新增：当前执行阶段
+    progress INTEGER NOT NULL DEFAULT 0, -- 新增：0 到 100 的进度
+    note TEXT NOT NULL DEFAULT '', -- 新增：用户提交的备注
+    retry_of TEXT, -- 新增：重试来源任务编号
     created_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')), -- 接收时间
     updated_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')) -- 最新进度时间
 ); -- 结束索引任务表

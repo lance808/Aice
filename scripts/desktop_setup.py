@@ -136,8 +136,12 @@ def read_env(home):  # 按原环境模板语法读取字面值且绝不执行文
     configured_home = values.get("AICE_HOME", "")  # 显式配置不能把脚本重定向到另一数据根。
     if configured_home and (not Path(configured_home).is_absolute() or Path(configured_home).resolve() != home):  # 与调用上下文保持一致。
         raise SafeError("配置中的 AICE_HOME 与当前数据目录不一致，请人工检查。")  # 不自行迁移数据。
-    if json.loads(values.get("AICE_SPACES", "null")) != {"personal": "个人"}:  # 两服务空间映射必须完全一致。
-        raise SafeError("空间配置必须为 personal 到个人的默认映射。")  # 不展示外部 JSON。
+    spaces = json.loads(values.get("AICE_SPACES", "null"))  # 只接受单空间映射。
+    if not isinstance(spaces, dict) or list(spaces.keys()) != ["personal"] or not isinstance(spaces.get("personal"), str):  # 两服务空间映射必须只含 personal。
+        raise SafeError("空间配置必须只包含 personal 映射到一个目录。")  # 不展示外部 JSON。
+    space = spaces["personal"]  # 目录名必须可安全用于一级子目录。
+    if (not space or space in (".", "..") or space.startswith(".") or "/" in space or "\\" in space or ":" in space or space.casefold() in ("pending", "conflicts")):
+        raise SafeError("空间目录名不合法，请人工检查。")  # 不执行任意路径。
     return values  # 内部值绝不直接序列化到标准输出。
 
 def database_users(home, username=None):  # 仅读取用户信息而不创建数据库。
@@ -361,7 +365,7 @@ def setup(home, payload):  # 仅空配置且无任何用户时执行首次初始
             home_value = "" if home == CODE_ROOT else str(home).replace("\\", "/")  # 默认项目根无需写入绝对路径。
             if any(char in home_value + model for char in "'\n\r$"):  # 与模板受限语法保持兼容。
                 raise SafeError("数据目录包含配置文件不支持的字符，请更换目录。")  # 不写入不能安全解析的路径。
-            content = "\n".join(["AICE_JWT_SECRET=" + secrets.token_hex(32), "AICE_INTERNAL_TOKEN=" + secrets.token_hex(32), "AICE_ADMIN_USERNAME=" + username, "AICE_ADMIN_PASSWORD=", "AICE_GATEWAY_PORT=" + str(port), "AICE_HOME='" + home_value + "'", "AICE_SPACES='" + json.dumps({"personal": "个人"}, ensure_ascii=False, separators=(",", ":")) + "'", "AICE_EMBED_MODEL_PATH='" + model + "'", ""])  # 配置只保存随机密钥与非秘密启动字段，密码始终为空。
+            content = "\n".join(["AICE_JWT_SECRET=" + secrets.token_hex(32), "AICE_INTERNAL_TOKEN=" + secrets.token_hex(32), "AICE_ADMIN_USERNAME=" + username, "AICE_ADMIN_PASSWORD=", "AICE_GATEWAY_PORT=" + str(port), "AICE_HOME='" + home_value + "'", "AICE_SPACES='" + json.dumps({"personal": "主空间"}, ensure_ascii=False, separators=(",", ":")) + "'", "AICE_EMBED_MODEL_PATH='" + model + "'", ""])  # 配置只保存随机密钥与非秘密启动字段，密码始终为空。
             atomic_write(env_path, content.encode("utf-8"), exclusive=True, private=True)  # 文件同步及权限完成后原子发布，拒绝覆盖。
             env_created = True  # 只记录本次成功创建的配置。
             database.execute("COMMIT")  # 用户与表在同一事务完成。

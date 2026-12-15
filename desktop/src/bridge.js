@@ -93,6 +93,11 @@
     const context = Number(item.contextWindow || 0);
     return context >= 1024 ? Math.round(context / 1024) + 'K' : String(context);
   }
+  function autoOutputHint(window) { // 与 Python 自动输出预算保持一致，仅用于界面提示
+    const size = Number(window || 32768);
+    const value = Math.min(16384, Math.max(2048, Math.floor(size / 16)));
+    return String(value);
+  }
   function personaCitation(policy) {
     return policy === 'OPTIONAL' ? '引用可选' : '强制引用';
   }
@@ -548,12 +553,14 @@
 
   /* ---------------- 加载与映射 ---------------- */
   async function loadAllDocs() {
-    const first = await api.request('/v1/documents?size=100&page=1');
+    if (typeof state.docFilter?.includeIndex !== 'boolean') state.docFilter.includeIndex = false;
+    const suffix = `&includeIndex=${state.docFilter.includeIndex ? 'true' : 'false'}`;
+    const first = await api.request(`/v1/documents?size=100&page=1${suffix}`);
     let items = first.items || [];
     const total = Number(first.total || items.length);
     const pages = Math.min(20, Math.ceil(total / 100));
     for (let page = 2; page <= pages; page += 1) {
-      const next = await api.request(`/v1/documents?size=100&page=${page}`);
+      const next = await api.request(`/v1/documents?size=100&page=${page}${suffix}`);
       items = items.concat(next.items || []);
     }
     return { items, total, page: 1, size: 100, loaded: items.length };
@@ -623,6 +630,7 @@
     changeStatsCache = value(20) || {};
     systemInfoCache = value(22) || {};
     applyRemoteSettings(state.remoteSettings);
+    if ($el('#view-settings')?.classList.contains('is-active')) loadGitRemotes();
     applyStorage(storageCache);
     applyDocStats(docStatsCache);
     applySystemInfo(systemInfoCache);
@@ -770,6 +778,9 @@
       } else {
         let citations = [];
         try { citations = JSON.parse(message.citations_json || '[]'); } catch (error) { citations = []; }
+        const refused = message.refused === 1;
+        const content = typeof message.content === 'string' ? message.content : '';
+        const unreferenced = !refused && citations.length === 0 && content.trim() !== '' && content !== '没有找到可靠资料，无法回答。' && content !== '当前空间没有找到可引用资料，请补充文档或换一个问题。'; // 历史中恢复通用知识回答标记
         list.push({
           role: 'assistant',
           html: messageHtml(message.content, citations),
@@ -778,7 +789,8 @@
           citations,
           meta: message.duration_ms ? `${(message.duration_ms / 1000).toFixed(1)}s` : '已保存',
           followUps: [],
-          refused: message.refused === 1,
+          refused,
+          unreferenced,
         });
       }
     });
@@ -818,6 +830,7 @@
         space: spaceName(item.space),
         folder,
         path: `${spaceName(item.space)} / ${item.path.replace(/\//g, ' / ')}`,
+        rawPath: item.path,
         title: item.title,
         tags: item.tags || [],
         updated: relTime(item.updatedAt),
@@ -840,10 +853,14 @@
     approvals.length = 0;
     const items = payload.items || payload || [];
     items.forEach((item) => {
-      const status = item.status === 'COMMITTED' ? 'approved' : item.status === 'REJECTED' ? 'rejected' : 'pending';
+      const status = ({ COMMITTED: 'approved', REJECTED: 'rejected', CONFLICT: 'conflict', ERROR: 'error' })[item.status] || 'pending';
       approvals.push({
         id: item.id,
-        title: `${item.operation === 'DELETE' ? '删除' : '更新'}「${item.targetPath}」`,
+        title: `${item.operation === 'DELETE' ? '删除' : item.operation === 'CONFIG' ? '配置' : '更新'}「${item.targetPath}」`,
+        errorMessage: item.errorMessage || '',
+        baseHash: item.baseHash || '',
+        contentHash: item.contentHash || '',
+        updatedAt: item.updatedAt || '',
         source: item.clientId || (item.sourceType === 'HUMAN' ? '人工' : '外部工具'),
         sourceType: item.sourceType === 'HUMAN' ? 'human' : 'aice',
         file: item.targetPath,
@@ -879,6 +896,7 @@
         last: item.lastUsedAt ? relTime(item.lastUsedAt) : '从未连接',
         endpoint: item.endpoint || 'mcp://local',
         rateLimitPerMin: item.rateLimitPerMin || 120,
+        space: item.space || 'personal',
       });
     });
   }
@@ -958,7 +976,7 @@
         statusText: item.status === 'ok' ? '运行中' : item.status === 'error' ? '异常' : item.baseUrl ? '已配置' : '未配置',
         ctx: modelLabel(item),
         temp: item.temperature,
-        max: item.maxTokens,
+        max: Number(item.maxTokens || 0), // 0 表示按上下文窗口自动计算
         timeout: item.timeoutSeconds,
         base: item.baseUrl || '',
         key: item.keyMasked || '',
@@ -1235,6 +1253,8 @@
     });
     let html = `<p>${text}</p>`;
     if (message.refused) html += `<p style="font-size:9px;color:var(--text-4);margin-top:6px">本次未找到足够证据，已明确拒答</p>`;
+    if (message.unreferenced) html += `<p class="general-note">本回答未使用本地资料，来自模型通用知识，请自行核实</p>`; // 与本地引用回答明确区分
+    if (message.truncated) html += `<p class="truncate-note">回答达到输出上限，可能不完整；可在模型设置中把「最大输出」设为 0（自动）或增大上限</p>`; // 截断不再整轮拒答
     if (message.error) html += `<p class="answer-error">${esc(message.error)}</p>`; // 保留真实失败原因，避免用户只看到固定拒答文案
     return html;
   }
@@ -1258,7 +1278,8 @@
     syncComposerState();
     const started = performance.now();
     abortController = new AbortController();
-    const payload = { query: text, space: state.space || (spaces[0]?.id || 'personal'), topK: 5, mode: 'rrf', model: models.find((item) => item.id === state.defaultModelId)?.id || models[0]?.id }; // 固定使用融合检索以获得语义召回
+    const webChip = $el('.tool-chip[data-tool="web"]'); // 联网开关直接读取聊天工具条的当前状态
+    const payload = { query: text, space: state.space || (spaces[0]?.id || 'personal'), topK: 5, mode: 'rrf', model: models.find((item) => item.id === state.defaultModelId)?.id || models[0]?.id, web: !!(webChip && webChip.classList.contains('is-on')) }; // 固定使用融合检索以获得语义召回
     if (conv.id && !String(conv.id).startsWith('temp-')) payload.conversationId = conv.id; // 同一会话的后续问题必须复用已有会话编号
     let streamed = '';
     let reasoning = '';
@@ -1305,6 +1326,8 @@
           reply.reasoning = reasoning; // 完成后保留思考过程供回看
           reply.citationMissing = parsed.citationMissing === true;
           reply.refused = parsed.refused === true;
+          reply.unreferenced = parsed.unreferenced === true; // 联网回答没有本地资料时不再提示引用缺失
+          reply.truncated = parsed.truncated === true; // 输出达到上限时保留部分回答并提示
           reply.html = renderAnswer(reply);
           reply.sources = (reply.citations || []).length;
           lastAnswer = streamed;
@@ -1408,13 +1431,14 @@
         <button type="button" data-action="regenerate">${icon('refresh', 'ic ic-12')}重试</button>
         <button type="button" data-action="good">${icon('check', 'ic ic-12')}有用</button>
       </div>`;
+      const sourceLabel = message.unreferenced ? '未使用本地资料' : `${message.sources || 0} 条引用`; // 通用知识回答没有本地来源
       const sourceBar = message.meta && !message.streaming
-        ? `<div class="source-bar">${icon('quote', 'ic ic-12')}<b>${message.sources || 0} 条引用</b><span>${esc(message.meta)}</span><button type="button" data-open-sources>查看来源</button><span class="dot-sep"></span><button type="button" data-open-trace>检索过程</button></div>`
+        ? `<div class="source-bar">${icon('quote', 'ic ic-12')}<b>${sourceLabel}</b><span>${esc(message.meta)}</span><button type="button" data-open-sources>查看来源</button><span class="dot-sep"></span><button type="button" data-open-trace>检索过程</button></div>`
         : '';
       const thinking = message.reasoning
         ? `<details class="thinking" ${message.streaming ? 'open' : ''}><summary>思考过程</summary><div class="thinking-body">${esc(message.reasoning).replace(/\n/g, '<br>')}${message.streaming ? '<span class="stream-caret"></span>' : ''}</div></details>`
         : '';
-      const noCite = !message.streaming && !message.refused && message.citationMissing
+      const noCite = !message.streaming && !message.refused && !message.unreferenced && message.citationMissing
         ? `<p class="no-cite">本次回答未包含资料引用，请谨慎核对</p>`
         : '';
       return `<div class="msg assistant ${message.streaming ? 'streaming' : ''}" data-msg="${index}">
@@ -1433,7 +1457,7 @@
     }).join('')}</div>`;
     box.scrollTop = box.scrollHeight;
     const metaText = $el('#chatMetaText');
-    if (metaText) metaText.textContent = isGenerating ? '检索与生成中…' : (lastAssistant ? `${lastAssistant.sources || 0} 条引用 · ${lastAssistant.meta || ''}` : '未开始');
+    if (metaText) metaText.textContent = isGenerating ? '检索与生成中…' : (lastAssistant ? `${lastAssistant.unreferenced ? '未使用本地资料' : `${lastAssistant.sources || 0} 条引用`} · ${lastAssistant.meta || ''}` : '未开始');
     const count = $el('#chatSourceCount');
     if (count) count.textContent = String(lastAssistant?.sources || 0);
     const modelPill = $el('#chatModelPill');
@@ -1513,6 +1537,7 @@
       if (state.approvalFilter === 'pending' && item.status !== 'pending') return false;
       if (state.approvalFilter === 'approved' && item.status !== 'approved') return false;
       if (state.approvalFilter === 'rejected' && item.status !== 'rejected') return false;
+      if (state.approvalFilter === 'conflict' && !['conflict', 'error'].includes(item.status)) return false;
       return !query || `${item.title} ${item.file} ${item.source}`.toLowerCase().includes(query);
     });
     const visiblePending = list.filter((item) => item.status === 'pending');
@@ -1524,7 +1549,7 @@
       <td><span class="doc-path">${esc(item.file)}</span></td>
       <td><span class="risk ${item.risk}">${item.riskText}</span></td>
       <td><span class="log-time">${esc(item.time)}</span></td>
-      <td><span class="status-dot ${item.status}"><i></i>${item.status === 'pending' ? '待处理' : item.status === 'approved' ? '已通过' : '已拒绝'}</span></td>
+      <td><span class="status-dot ${item.status}"><i></i>${({ pending: '待处理', approved: '已通过', rejected: '已拒绝', conflict: '冲突', error: '失败' })[item.status] || item.status}</span>${item.errorMessage ? `<div class="muted" style="font-size:10px;margin-top:3px">${esc(item.errorMessage)}</div>` : ''}</td>
       <td><span class="row-go">${icon('chev-r', 'ic ic-12')}</span></td>
     </tr>`).join('') : `<tr><td colspan="8"><div class="empty-mini">${state.approvalFilter === 'pending' ? '没有待处理的审批' : '暂无记录'}</div></td></tr>`;
     const pendingCount = approvals.filter((item) => item.status === 'pending').length;
@@ -1574,34 +1599,65 @@
       const before = detail.diff?.before || (detail.beforeContent || '').split('\n');
       const after = detail.diff?.after || (detail.afterContent || '').split('\n');
       const rows = diffFromLines(before, after);
-      const pending = detail.status === 'STAGED';
+      const status = ({ STAGED: 'pending', COMMITTED: 'approved', REJECTED: 'rejected', CONFLICT: 'conflict', ERROR: 'error' })[detail.status] || 'pending';
+      const statusText = ({ pending: '待处理', approved: '已通过', rejected: '已拒绝', conflict: '冲突', error: '失败' })[status] || status;
+      const pending = status === 'pending';
+      const conflict = status === 'conflict';
+      const short = (value) => (value ? String(value).slice(0, 12) : '—');
       openModal({
         title: '审批请求', sub: `${item.op} · ${detail.targetPath}`, size: 'lg',
         body: `<div class="modal-meta-grid">
           <div><span>来源</span><b>${esc(detail.clientId || item.source)}</b></div>
           <div><span>风险等级</span><b>${item.riskText}</b></div>
           <div><span>请求时间</span><b>${esc(relTime(detail.createdAt))}</b></div>
-          <div><span>变更规模</span><b>+${rows.filter((row) => row.t === 'add').length} / -${rows.filter((row) => row.t === 'del').length}</b></div>
+          <div><span>状态</span><b><span class="status-dot ${status}"><i></i>${statusText}</span></b></div>
         </div>
+        <div class="modal-meta-grid" style="margin-top:8px">
+          <div><span>基线 hash</span><b title="${esc(detail.baseHash || '')}">${esc(short(detail.baseHash))}</b></div>
+          <div><span>当前 hash</span><b title="${esc(detail.currentHash || '')}">${esc(short(detail.currentHash))}</b></div>
+          <div><span>内容 hash</span><b title="${esc(detail.contentHash || '')}">${esc(short(detail.contentHash))}</b></div>
+          <div><span>提交</span><b title="${esc(detail.commitHash || '')}">${esc(short(detail.commitHash))}</b></div>
+        </div>
+        ${detail.errorMessage ? `<div class="modal-note danger" style="margin-top:10px">${icon('shield', 'ic ic-14')}<span>${esc(detail.errorMessage)}</span></div>` : ''}
         <div class="modal-section-title">变更目的</div>
         <p style="margin:0 0 4px;font-size:11px;color:var(--text-2);line-height:1.6">${esc(detail.reason || '未填写')}</p>
         <div class="modal-section-title">差异预览</div>
         ${diffHTML(rows)}
-        ${pending ? '' : `<div style="margin-top:12px" class="modal-note">${icon('info', 'ic ic-14')}<span>该请求已处理${detail.commitHash ? `，提交 ${esc(detail.commitHash)}` : ''}。</span></div>`}`,
+        ${conflict ? `<div class="modal-note" style="margin-top:12px">${icon('info', 'ic ic-14')}<span>基线已变化，本次未写入。可以“以当前文件为基线重新提交”，生成一条新的待审批记录。</span></div>` : ''}
+        ${status === 'approved' ? `<div class="modal-note" style="margin-top:12px">${icon('info', 'ic ic-14')}<span>该请求已通过${detail.commitHash ? `，提交 ${esc(detail.commitHash)}` : ''}。</span></div>` : ''}`,
         footer: pending
           ? `<button type="button" class="btn danger-ghost" id="rejectApproval">拒绝</button><span class="spacer"></span><button type="button" class="btn ghost" data-close>稍后处理</button><button type="button" class="btn primary" id="approveApproval">批准并提交</button>`
-          : `<span class="status-dot ${item.status}" style="margin-right:auto"><i></i>${item.status === 'approved' ? '已通过' : '已拒绝'}</span><button type="button" class="btn ghost" data-close>关闭</button>`,
+          : conflict
+            ? `<span class="status-dot conflict" style="margin-right:auto"><i></i>冲突</span><button type="button" class="btn ghost" data-close>关闭</button><button type="button" class="btn primary" id="retryApproval">以当前文件为基线重新提交</button>`
+            : `<span class="status-dot ${status}" style="margin-right:auto"><i></i>${statusText}</span>${status === 'approved' && detail.commitHash ? '<button type="button" class="btn ghost" id="copyApprovalCommit">复制提交号</button>' : ''}<button type="button" class="btn ghost" data-close>关闭</button>`,
         onMount(root) {
           root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
-          root.querySelector('#approveApproval')?.addEventListener('click', async () => {
+          root.querySelector('#approveApproval')?.addEventListener('click', async (event) => {
+            const button = event.currentTarget;
+            button.disabled = true; button.textContent = '提交中…';
             try {
               const result = await api.request(`/v1/pending/${encodeURIComponent(id)}/approve`, { method: 'POST', body: {} });
               closeModal();
               toast(`已批准并提交 · ${result.commitHash || ''}`);
               await loadAll();
-            } catch (error) { toast(error.message || '批准失败', 'danger'); }
+            } catch (error) { toast(error.message || '批准失败', 'danger'); button.disabled = false; button.textContent = '批准并提交'; }
           });
           root.querySelector('#rejectApproval')?.addEventListener('click', () => openRejectModal(item));
+          root.querySelector('#copyApprovalCommit')?.addEventListener('click', () => copyText(detail.commitHash || ''));
+          root.querySelector('#retryApproval')?.addEventListener('click', async (event) => {
+            const button = event.currentTarget;
+            button.disabled = true; button.textContent = '提交中…';
+            try {
+              const result = await api.request('/v1/ingest', { method: 'POST', body: {
+                clientId: 'retry', space: detail.space, targetPath: detail.targetPath,
+                baseHash: detail.currentHash || null, content: detail.afterContent,
+                reason: detail.reason || '冲突重试', operation: detail.operation || 'WRITE',
+              } });
+              closeModal();
+              toast(`已重新提交为待审批${result.id ? ' · ' + String(result.id).slice(0, 8) : ''}`);
+              await loadAll();
+            } catch (error) { toast(error.message || '重新提交失败', 'danger'); button.disabled = false; button.textContent = '以当前文件为基线重新提交'; }
+          });
         }
       });
     } catch (error) { toast(error.message || '加载审批详情失败', 'danger'); }
@@ -1613,15 +1669,17 @@
       footer: `<button type="button" class="btn ghost" data-close>取消</button><button type="button" class="btn danger" id="confirmReject">确认拒绝</button>`,
       onMount(root) {
         root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
-        root.querySelector('#confirmReject')?.addEventListener('click', async () => {
+        root.querySelector('#confirmReject')?.addEventListener('click', async (event) => {
           const reason = root.querySelector('#rejectReason').value.trim();
           if (!reason) { toast('请填写拒绝原因', 'warn'); return; }
+          const button = event.currentTarget;
+          button.disabled = true; button.textContent = '提交中…';
           try {
             await api.request(`/v1/pending/${encodeURIComponent(item.id)}/reject`, { method: 'POST', body: { reason } });
             closeModal();
             toast('已拒绝该请求', 'warn');
             await loadAll();
-          } catch (error) { toast(error.message || '拒绝失败', 'danger'); }
+          } catch (error) { toast(error.message || '拒绝失败', 'danger'); button.disabled = false; button.textContent = '确认拒绝'; }
         });
       }
     });
@@ -1630,6 +1688,8 @@
     const ids = [...state.selectedApprovals];
     if (!ids.length) { toast('请先选择审批项', 'warn'); return; }
     if (!confirm(`批准 ${ids.length} 条请求并提交？高风险项会以红色标记，但仍可批量批准。`)) return;
+    const button = $el('#approvalBatchBtn');
+    if (button) { button.disabled = true; button.classList.add('is-loading'); }
     try {
       const results = await api.request('/v1/pending/batch-approve', { method: 'POST', body: { ids } });
       const ok = (results || []).filter((item) => item.status !== 'ERROR').length;
@@ -1638,6 +1698,37 @@
       toast(`已批准 ${ok} 项${failed ? `，${failed} 项失败` : ''}`, failed ? 'warn' : 'ok');
       await loadAll();
     } catch (error) { toast(error.message || '批量批准失败', 'danger'); }
+    finally { if (button) { button.disabled = false; button.classList.remove('is-loading'); } }
+  };
+  async function batchRejectSelected() {
+    const ids = [...state.selectedApprovals];
+    if (!ids.length) { toast('请先选择审批项', 'warn'); return; }
+    openModal({
+      title: '批量拒绝', sub: `${ids.length} 条待处理请求`, size: 'sm',
+      body: `<div class="form-modal"><label class="field"><span>拒绝原因（会写入每条变更日志）</span><textarea id="batchRejectReason" placeholder="例如：批量导入内容待重新整理"></textarea></label></div>`,
+      footer: `<button type="button" class="btn ghost" data-close>取消</button><button type="button" class="btn danger" id="confirmBatchReject">拒绝 ${ids.length} 条</button>`,
+      onMount(root) {
+        root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
+        root.querySelector('#confirmBatchReject')?.addEventListener('click', async (event) => {
+          const reason = root.querySelector('#batchRejectReason').value.trim();
+          if (!reason) { toast('请填写拒绝原因', 'warn'); return; }
+          const button = event.currentTarget;
+          button.disabled = true; button.textContent = '提交中…';
+          let ok = 0;
+          let failed = 0;
+          for (const id of ids) {
+            try {
+              await api.request(`/v1/pending/${encodeURIComponent(id)}/reject`, { method: 'POST', body: { reason } });
+              ok += 1;
+            } catch (error) { failed += 1; }
+          }
+          closeModal();
+          state.selectedApprovals.clear();
+          toast(`已拒绝 ${ok} 项${failed ? `，${failed} 项失败` : ''}`, failed ? 'warn' : 'ok');
+          await loadAll();
+        });
+      }
+    });
   };
 
   /* ---------------- 文档 ---------------- */
@@ -1725,19 +1816,104 @@
       toast(error.message || '加载文档失败', 'danger');
     }
   };
-  function openCreateDocModal() {
-    const today = new Date().toISOString().slice(0, 10);
-    const spaceOptions = spaces.map((space) => `<option value="${esc(space.id)}" ${space.id === (state.docFilter.space !== 'all' ? state.docFilter.space : spaces[0]?.id) ? 'selected' : ''}>${esc(space.name)}</option>`).join('');
-    const defaultFolder = state.docFilter.folder !== 'all' ? String(state.docFilter.folder).split('::').pop() : '';
+  function showContextMenu(items, x, y) {
+    document.querySelector('.ctx-menu')?.remove();
+    const menu = document.createElement('div');
+    menu.className = 'ctx-menu';
+    menu.setAttribute('role', 'menu');
+    items.forEach(([label, action, danger]) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = `ctx-item${danger ? ' danger' : ''}`;
+      button.setAttribute('role', 'menuitem');
+      button.textContent = label;
+      button.addEventListener('click', () => { menu.remove(); action(); });
+      menu.appendChild(button);
+    });
+    document.body.appendChild(menu);
+    const rect = menu.getBoundingClientRect();
+    menu.style.left = `${Math.max(8, Math.min(x, window.innerWidth - rect.width - 8))}px`;
+    menu.style.top = `${Math.max(8, Math.min(y, window.innerHeight - rect.height - 8))}px`;
+  }
+
+  function openDocContextMenu(id, x, y) {
+    const doc = docs.find((item) => String(item.id) === String(id));
+    if (!doc) return;
+    showContextMenu([
+      ['打开', () => openDocModal(doc.id)],
+      ['复制路径', () => copyText(`${doc.space} / ${doc.rawPath || ''}`)],
+      ['在资源管理器打开', () => api.request(`/v1/vault/reveal?space=${encodeURIComponent(doc.spaceId)}&path=${encodeURIComponent(doc.rawPath || '')}`)
+        .then(() => toast('已在资源管理器中定位'))
+        .catch((error) => toast(error.message || '无法打开资源管理器', 'danger'))],
+      ['删除', () => deleteDoc(doc), true],
+    ], x, y);
+  }
+
+  function openSpaceContextMenu(id, x, y) {
+    showContextMenu([
+      ['在此新建文档', () => openCreateDocModal(id)],
+      ['重命名空间', () => openRenameSpaceModal(id)],
+      ['复制空间名', () => copyText(spaceName(id))],
+      ['删除空间', () => openDeleteSpaceModal(id), true],
+    ], x, y);
+  }
+
+  function openRenameSpaceModal(id) {
     openModal({
-      title: '新建文档', sub: '自动写入 summary / tags / last_updated 前端字段', size: 'md',
+      title: '重命名空间', sub: `当前：${spaceName(id)}`, size: 'sm',
+      body: `<div class="form-modal"><label class="field"><span>新名称</span><input type="text" id="renameSpaceName" maxlength="100" value="${esc(id)}"></label><div class="modal-note" style="margin-top:10px">${icon('info', 'ic ic-14')}<span>只支持自动发现的空间；配置型空间（如个人）请修改配置后重启。</span></div></div>`,
+      footer: `<button type="button" class="btn ghost" data-close>取消</button><button type="button" class="btn primary" id="renameSpaceConfirm">重命名</button>`,
+      onMount(root) {
+        root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
+        root.querySelector('#renameSpaceName')?.focus?.();
+        root.querySelector('#renameSpaceConfirm')?.addEventListener('click', async () => {
+          const name = root.querySelector('#renameSpaceName').value.trim();
+          if (!name) { toast('请输入新名称', 'warn'); return; }
+          try {
+            await api.request(`/v1/spaces/${encodeURIComponent(id)}`, { method: 'PATCH', body: { name } });
+            closeModal();
+            toast(`空间已重命名为 ${name}`);
+            await loadAll();
+          } catch (error) { toast(error.message || '重命名失败', 'danger'); }
+        });
+      }
+    });
+  }
+
+  function openDeleteSpaceModal(id) {
+    openModal({
+      title: '删除空间', sub: `仅允许删除空空间：${spaceName(id)}`, size: 'sm',
+      body: `<div class="form-modal"><div class="modal-note danger">${icon('shield', 'ic ic-14')}<span>目录中除 index.md 外仍有文件时会被拒绝；仍被工具绑定的空间也不能删除。</span></div><label class="field" style="margin-top:12px"><span>输入空间名确认</span><input type="text" id="deleteSpaceConfirm" placeholder="${esc(id)}"></label></div>`,
+      footer: `<button type="button" class="btn ghost" data-close>取消</button><button type="button" class="btn danger-ghost" id="deleteSpaceConfirmBtn">删除空间</button>`,
+      onMount(root) {
+        root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
+        root.querySelector('#deleteSpaceConfirm')?.focus?.();
+        root.querySelector('#deleteSpaceConfirmBtn')?.addEventListener('click', async () => {
+          const confirm = root.querySelector('#deleteSpaceConfirm').value.trim();
+          try {
+            await api.request(`/v1/spaces/${encodeURIComponent(id)}?confirm=${encodeURIComponent(confirm)}`, { method: 'DELETE' });
+            closeModal();
+            toast(`空间 ${spaceName(id)} 已删除`, 'warn');
+            await loadAll();
+          } catch (error) { toast(error.message || '删除失败', 'danger'); }
+        });
+      }
+    });
+  }
+
+  function openCreateDocModal(presetSpace) {
+    const today = new Date().toISOString().slice(0, 10);
+    const spaceOptions = spaces.map((space) => `<option value="${esc(space.id)}" ${space.id === (presetSpace || (state.docFilter.space !== 'all' ? state.docFilter.space : spaces[0]?.id)) ? 'selected' : ''}>${esc(space.name)}</option>`).join('');
+    const defaultFolder = !presetSpace && state.docFilter.folder !== 'all' ? String(state.docFilter.folder).split('::').pop() : '';
+    openModal({
+      title: '新建文档', sub: '目录索引自动生成；普通文档的元数据可留空', size: 'md',
       body: `<div class="form-modal">
         <div class="form-row"><label class="field"><span>空间</span><select id="createDocSpace">${spaceOptions || '<option value="personal">个人</option>'}</select></label><label class="field"><span>目录</span><input type="text" id="createDocFolder" value="${esc(defaultFolder)}" placeholder="留空写入空间根目录，例如：规范/指南" autocomplete="off"></label></div>
         <div class="form-row"><label class="field"><span>标题</span><input type="text" id="createDocTitle" placeholder="文档标题"></label><label class="field"><span>文件名</span><input type="text" id="createDocFile" placeholder="留空则用标题.md"></label></div>
-        <label class="field"><span>summary</span><input type="text" id="createDocSummary" placeholder="一句话摘要"></label>
-        <label class="field"><span>tags</span><input type="text" id="createDocTags" placeholder="例如：[规范, 导航]"></label>
+        <label class="field"><span>summary（可选）</span><input type="text" id="createDocSummary" placeholder="留空则使用标题"></label>
+        <label class="field"><span>tags（可选）</span><input type="text" id="createDocTags" placeholder="例如：[规范, 导航]"></label>
         <label class="field"><span>last_updated</span><input type="text" id="createDocUpdated" value="${today}" placeholder="YYYY-MM-DD"></label>
-        <div class="modal-note" style="margin-top:12px">${icon('info', 'ic ic-14')}<span>生成 Markdown 后通过 /v1/documents/import 直接提交 Git 并排队索引。</span></div>
+        <div class="modal-note" style="margin-top:12px">${icon('info', 'ic ic-14')}<span>正文直接提交 Git 并排队索引；目录 index.md 由程序自动维护。</span></div>
       </div>`,
       footer: `<button type="button" class="btn ghost" data-close>取消</button><button type="button" class="btn primary" id="createDocConfirm">创建</button>`,
       onMount(root) {
@@ -1756,7 +1932,7 @@
           if (!file) { toast('请填写有效标题或文件名', 'warn'); return; }
           if (!file.toLowerCase().endsWith('.md')) file += '.md';
           const path = folder ? `${folder}/${file}` : file;
-          const summary = root.querySelector('#createDocSummary').value.trim() || '（待补充）';
+          const summary = root.querySelector('#createDocSummary').value.trim() || title;
           const tagsRaw = root.querySelector('#createDocTags').value.trim();
           const tags = tagsRaw ? (tagsRaw.startsWith('[') ? tagsRaw : `[${tagsRaw}]`) : '[]';
           const updated = root.querySelector('#createDocUpdated').value.trim() || today;
@@ -1779,11 +1955,12 @@
   function openCreateFolderModal() {
     const spaceOptions = spaces.map((space) => `<option value="${esc(space.id)}" ${space.id === (state.docFilter.space !== 'all' ? state.docFilter.space : spaces[0]?.id) ? 'selected' : ''}>${esc(space.name)}</option>`).join(''); // 目录必须落在已授权空间内
     openModal({
-      title: '新建目录', sub: '在记忆树中创建目录，随后可把文档写入该目录', size: 'sm',
+      title: '新建目录', sub: '在记忆树中创建目录，随后可把文档写入该目录', size: 'md',
       body: `<div class="form-modal">
         <label class="field"><span>空间</span><select id="createFolderSpace">${spaceOptions || '<option value="personal">个人</option>'}</select></label>
         <label class="field"><span>目录路径</span><input type="text" id="createFolderPath" placeholder="例如：规范/指南，支持多级目录"></label>
-        <div class="modal-note" style="margin-top:12px">${icon('info', 'ic ic-14')}<span>会创建目录并在其中生成 index.md 入口文档。</span></div>
+        <label class="field"><span>summary（可选，最多50字）</span><input type="text" id="createFolderSummary" maxlength="50" placeholder="留空则使用“目录名目录索引”"></label>
+        <div class="modal-note" style="margin-top:12px">${icon('info', 'ic ic-14')}<span>会创建目录并生成 index.md；摘要写入其 frontmatter，并同步到父目录索引。</span></div>
       </div>`,
       footer: `<button type="button" class="btn ghost" data-close>取消</button><button type="button" class="btn primary" id="createFolderConfirm">创建</button>`,
       onMount(root) {
@@ -1794,10 +1971,11 @@
           const raw = root.querySelector('#createFolderPath').value.trim().replace(/\\/g, '/');
           const path = raw.split('/').map((part) => part.trim()).filter(Boolean).join('/'); // 去掉多余分隔符但保留多级结构
           if (!path) { toast('请填写目录路径', 'warn'); return; }
+          const summary = root.querySelector('#createFolderSummary').value.trim();
           const confirm = root.querySelector('#createFolderConfirm');
           confirm.disabled = true; confirm.textContent = '创建中…';
           try {
-            await api.request('/v1/vault/folder', { method: 'POST', body: { space, path } });
+            await api.request('/v1/vault/folder', { method: 'POST', body: { space, path, summary } });
             closeModal();
             toast(`已创建目录 ${path}`);
             await loadAll(); // 立即刷新目录树与文档列表
@@ -1862,10 +2040,113 @@
       <div class="reindex-task-actions">${actions.join('')}</div>
     </div>`;
   }
+  function renderGitRemotes(data) {
+    const branch = $el('#gitRemoteBranch');
+    if (branch) {
+      const counts = `${data.ahead ? ' · ↑' + data.ahead : ''}${data.behind ? ' · ↓' + data.behind : ''}`;
+      branch.textContent = `当前分支 ${data.branch || '—'} · 上游 ${data.upstream || '未设置'}${counts}`;
+    }
+    const list = $el('#gitRemoteList');
+    if (!list) return;
+    const remotes = data.remotes || [];
+    list.innerHTML = remotes.length ? remotes.map((remote) => `<div class="git-remote-item" data-remote="${esc(remote.name)}">
+      <div class="git-remote-head"><b>${esc(remote.name)}</b>${remote.current ? '<span class="pill subtle">默认</span>' : ''}<span class="spacer"></span>
+        <button type="button" class="link-btn" data-git-upstream="${esc(remote.name)}">设为上游</button>
+        <button type="button" class="link-btn" data-git-test="${esc(remote.name)}">测试</button>
+        <button type="button" class="link-btn danger-text" data-git-delete="${esc(remote.name)}">删除</button></div>
+      <div class="git-remote-edit"><input class="input sm" data-git-url="${esc(remote.name)}" value="${esc(remote.url || '')}" maxlength="500"><button type="button" class="btn ghost sm" data-git-save="${esc(remote.name)}">保存地址</button></div>
+    </div>`).join('') : '<div class="muted">尚未配置任何远程</div>';
+  }
+
+  async function loadGitRemotes() {
+    const list = $el('#gitRemoteList');
+    if (!list) return;
+    try {
+      renderGitRemotes(await api.request('/v1/git/remote'));
+    } catch (error) {
+      list.innerHTML = `<div class="muted">${esc(error.message || '读取远程失败')}</div>`;
+    }
+  }
+
+  function openGitSyncModal() {
+    const defaultMessage = () => `文档更新 ${new Date().toISOString().slice(0, 16).replace('T', ' ')}`;
+    openModal({
+      title: 'Git 同步', sub: '提交记忆树变更、推送或快进拉取', size: 'lg',
+      body: `<div class="modal-meta-grid">
+        <div><span>分支</span><b id="gitBranch">—</b></div>
+        <div><span>远程</span><b id="gitRemote" style="word-break:break-all">—</b></div>
+        <div><span>跟踪</span><b id="gitTrack">—</b></div>
+        <div><span>最近提交</span><b id="gitLast">—</b></div>
+      </div>
+      <div class="modal-section-title">工作区变更 <b id="gitDirtyCount">0</b></div>
+      <div class="boot-log" id="gitFiles" style="max-height:150px;overflow:auto;margin-top:6px"><div>读取中…</div></div>
+      <label class="field" style="margin-top:14px"><span>提交说明</span><input type="text" id="gitMessage" maxlength="200" value="${esc(defaultMessage())}"></label>
+      <div class="modal-note">${icon('shield', 'ic ic-14')}<span>提交包含全部工作区变更（git add -A）；推送使用当前分支的 upstream；拉取只做快进合并，不自动 merge。</span></div>`,
+      footer: `<button type="button" class="btn ghost" id="gitRefresh">${icon('refresh', 'ic ic-14')}刷新</button><button type="button" class="btn ghost" id="gitPull">${icon('download', 'ic ic-14')}拉取</button><button type="button" class="btn ghost" id="gitPush">${icon('upload', 'ic ic-14')}推送</button><button type="button" class="btn primary" id="gitCommit">提交全部变更</button><button type="button" class="btn ghost" data-close>关闭</button>`,
+      onMount(root) {
+        root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
+        const button = (id) => root.querySelector(id);
+        const render = (status) => {
+          const files = status.files || [];
+          root.querySelector('#gitBranch').textContent = status.branch || '—';
+          root.querySelector('#gitRemote').textContent = status.remote || '未配置远程';
+          root.querySelector('#gitTrack').textContent = status.upstream ? `↑${status.ahead || 0}  ↓${status.behind || 0}` : '未配置 upstream';
+          const last = status.lastCommit || {};
+          root.querySelector('#gitLast').textContent = last.shortHash ? `${last.shortHash} · ${last.message || ''}` : '尚未提交';
+          root.querySelector('#gitDirtyCount').textContent = String(files.length);
+          const list = root.querySelector('#gitFiles');
+          list.innerHTML = files.length
+            ? files.map((file) => `<div>${esc(file.status || '??')}  ${esc(file.path)}</div>`).join('')
+            : '<div>工作区干净，没有可提交的变更</div>';
+          button('#gitCommit').disabled = files.length === 0 || (status.conflicts || 0) > 0;
+          button('#gitPush').disabled = !status.upstream;
+          button('#gitPull').disabled = files.length > 0 || !status.upstream;
+          button('#gitCommit').title = status.conflicts ? '存在冲突，请先人工处理' : '';
+        };
+        const load = async () => {
+          try { render(await api.request('/v1/git/status')); }
+          catch (error) { toast(error.message || '读取 Git 状态失败', 'danger'); }
+        };
+        button('#gitRefresh').addEventListener('click', load);
+        button('#gitCommit').addEventListener('click', async () => {
+          const message = root.querySelector('#gitMessage').value.trim();
+          if (!message) { toast('请填写提交说明', 'warn'); return; }
+          button('#gitCommit').disabled = true;
+          try {
+            const result = await api.request('/v1/git/commit', { method: 'POST', body: { message } });
+            toast(`已提交 ${String(result.commit || '').slice(0, 8)}`);
+            await load();
+            await loadAll();
+          } catch (error) { toast(error.message || '提交失败', 'danger'); await load(); }
+        });
+        button('#gitPush').addEventListener('click', async () => {
+          button('#gitPush').disabled = true;
+          try {
+            await api.request('/v1/git/push', { method: 'POST', body: {} });
+            toast('已推送到远程');
+            await load();
+          } catch (error) { toast(error.message || '推送失败', 'danger'); }
+          finally { await load(); }
+        });
+        button('#gitPull').addEventListener('click', async () => {
+          button('#gitPull').disabled = true;
+          try {
+            await api.request('/v1/git/pull', { method: 'POST', body: {} });
+            toast('已快进拉取');
+            await load();
+            await loadAll();
+          } catch (error) { toast(error.message || '拉取失败', 'danger'); }
+          finally { await load(); }
+        });
+        load();
+      }
+    });
+  }
+
   function openReindexModal() {
     const spaceOptions = spaces.map((space) => `<option value="${esc(space.id)}">${esc(space.name)}</option>`).join(''); // 只允许真实空间
     openModal({
-      title: '新建索引', sub: '选择范围与方式，任务在后台串行执行', size: 'lg',
+      title: '重建索引', sub: '选择范围与方式，任务在后台串行执行', size: 'lg',
       body: `<div class="form-modal">
         <div class="form-row">
           <label class="field"><span>空间</span><select id="reindexSpace"><option value="all">全部空间</option>${spaceOptions}</select></label>
@@ -1961,15 +2242,83 @@
     });
   }
 
+  function splitDocFrontmatter(text) {
+    const source = String(text || '');
+    const lines = source.split(/\r?\n/);
+    if (lines[0] !== '---') return { fields: {}, extras: [], body: source, hasFrontmatter: false };
+    let end = -1;
+    for (let i = 1; i < lines.length; i += 1) { if (lines[i].trim() === '---') { end = i; break; } }
+    if (end < 0) return { fields: {}, extras: [], body: source, hasFrontmatter: false };
+    const fields = { summary: '', tags: '', last_updated: '' };
+    const extras = [];
+    for (let i = 1; i < end; i += 1) {
+      const line = lines[i];
+      const match = line.match(/^(summary|tags|last_updated)\s*:\s*(.*)$/);
+      if (match) fields[match[1]] = match[2].trim();
+      else if (line.trim()) extras.push(line);
+    }
+    return { fields, extras, body: lines.slice(end + 1).join('\n').replace(/^\n+/, ''), hasFrontmatter: true };
+  }
+
+  function buildDocContent(fields, body, extras) {
+    const summary = String(fields.summary || '').replace(/\r?\n/g, ' ').trim();
+    let tags = String(fields.tags || '[]').trim();
+    if (tags && !tags.startsWith('[')) tags = `[${tags}]`;
+    const updated = String(fields.last_updated || '').trim() || new Date().toISOString().slice(0, 10);
+    const extra = (extras || []).filter((line) => line.trim()).join('\n');
+    return `---\nsummary: ${summary}\ntags: ${tags || '[]'}\nlast_updated: ${updated}${extra ? '\n' + extra : ''}\n---\n\n${body.replace(/^\n+/, '')}`;
+  }
+
   function openEditDocModal(doc, detail, contentText) {
+    const parsed = splitDocFrontmatter(contentText);
+    const fields = {
+      summary: parsed.fields.summary || '',
+      tags: parsed.fields.tags || '[]',
+      last_updated: parsed.fields.last_updated || new Date().toISOString().slice(0, 10),
+    };
     openModal({
       title: '编辑文档', sub: `${doc.space} / ${detail.path}`, size: 'lg',
-      body: `<div class="form-modal"><label class="field"><span>Markdown 正文（含 frontmatter）</span><textarea id="editDocContent" rows="18" spellcheck="false">${esc(contentText)}</textarea></label></div>`,
+      body: `<div class="form-modal">
+        <details class="meta-fold" ${parsed.hasFrontmatter ? '' : 'open'}>
+          <summary>元数据 summary / tags / last_updated${fields.summary ? ' · ' + esc(fields.summary) : ''}</summary>
+          <div class="form-row" style="margin-top:10px"><label class="field"><span>summary</span><input type="text" id="editDocSummary" value="${esc(fields.summary)}" maxlength="200"></label><label class="field"><span>last_updated</span><input type="text" id="editDocUpdated" value="${esc(fields.last_updated)}" placeholder="YYYY-MM-DD"></label></div>
+          <label class="field"><span>tags</span><input type="text" id="editDocTags" value="${esc(fields.tags)}" placeholder="[规范, 导航]"></label>
+        </details>
+        <label class="switch-line" style="display:flex;gap:10px;align-items:center;margin:10px 0"><input type="checkbox" id="editDocRawToggle"><span>原始 Markdown 模式（直接编辑 frontmatter）</span></label>
+        <label class="field" id="editDocBodyWrap"><span>正文</span><textarea id="editDocBody" rows="16" spellcheck="false">${esc(parsed.body)}</textarea></label>
+        <label class="field" id="editDocRawWrap" hidden><span>完整 Markdown</span><textarea id="editDocContent" rows="18" spellcheck="false">${esc(contentText)}</textarea></label>
+      </div>`,
       footer: `<button type="button" class="btn ghost" data-close>取消</button><button type="button" class="btn primary" id="editDocConfirm">保存更改</button>`,
       onMount(root) {
         root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
+        const raw = root.querySelector('#editDocRawToggle');
+        const bodyWrap = root.querySelector('#editDocBodyWrap');
+        const rawWrap = root.querySelector('#editDocRawWrap');
+        const collect = () => {
+          const body = root.querySelector('#editDocBody').value;
+          return buildDocContent({
+            summary: root.querySelector('#editDocSummary').value,
+            tags: root.querySelector('#editDocTags').value,
+            last_updated: root.querySelector('#editDocUpdated').value,
+          }, body, parsed.extras);
+        };
+        raw.addEventListener('change', () => {
+          const rawArea = root.querySelector('#editDocContent');
+          if (raw.checked) {
+            rawArea.value = collect(); // 进入原始模式前把结构化字段合成完整正文
+            bodyWrap.hidden = true; rawWrap.hidden = false; rawArea.focus();
+          } else {
+            const next = splitDocFrontmatter(rawArea.value); // 退出时把原始正文拆回字段
+            root.querySelector('#editDocSummary').value = next.fields.summary || '';
+            root.querySelector('#editDocTags').value = next.fields.tags || '[]';
+            root.querySelector('#editDocUpdated').value = next.fields.last_updated || fields.last_updated;
+            root.querySelector('#editDocBody').value = next.body;
+            parsed.extras = next.extras;
+            bodyWrap.hidden = false; rawWrap.hidden = true;
+          }
+        });
         root.querySelector('#editDocConfirm')?.addEventListener('click', async () => {
-          const content = root.querySelector('#editDocContent').value;
+          const content = raw.checked ? root.querySelector('#editDocContent').value : collect();
           if (!content.trim()) { toast('正文不能为空', 'warn'); return; }
           try {
             await api.request('/v1/documents/import', { method: 'POST', body: { space: doc.spaceId, path: detail.path, content, message: '人工编辑文档' } });
@@ -2018,54 +2367,122 @@
   };
   openImportModal = function () {
     const spaceOptions = spaces.map((space) => `<option value="${esc(space.id)}">${esc(space.name)}</option>`).join('');
-    const folderOptions = Array.from(new Set(docs.map((doc) => doc.folder).filter(Boolean))).map((folder) => `<option>${esc(folder)}</option>`).join('');
     openModal({
-      title: '导入文档', sub: '可先进入待审批，也可人工直接导入', size: 'md',
+      title: '导入文档', sub: '可拖拽多个 .md，先暂存或直接导入', size: 'md',
       body: `<div class="form-modal">
-        <div class="drop-zone" id="dropZone"><span class="drop-ico">${icon('upload')}</span><b>选择 Markdown 文件</b><span>或 <button type="button" class="link-btn" id="pickFile">浏览文件</button></span><small>支持 .md · 单文件不超过 5 MB</small></div>
+        <div class="drop-zone" id="dropZone"><span class="drop-ico">${icon('upload')}</span><b>拖拽 Markdown 文件到这里</b><span>或 <button type="button" class="link-btn" id="pickFile">浏览文件</button></span><small>支持 .md · 可多选 · 单文件不超过 5 MB</small></div>
         <div id="fileList" class="file-list"></div>
-        <div class="form-row" style="margin-top:14px"><label class="field" style="margin:0"><span>目标空间</span><select id="importSpace">${spaceOptions || '<option value="personal">个人</option>'}</select></label><label class="field" style="margin:0"><span>目录</span><input id="importFolder" type="text" placeholder="例如：规范" value="${esc(folderOptions ? '' : '')}"></label></div>
+        <div class="form-row" style="margin-top:14px"><label class="field" style="margin:0"><span>目标空间</span><select id="importSpace">${spaceOptions || '<option value="personal">个人</option>'}</select></label><label class="field" style="margin:0"><span>目录</span><input id="importFolder" type="text" placeholder="例如：规范"></label></div>
         <div class="form-row" style="margin-top:12px"><label class="check"><input type="checkbox" id="importDirect"><i></i><span>人工直接导入（跳过审批，立即提交 Git）</span></label></div>
         <div class="modal-note" style="margin-top:12px">${icon('shield', 'ic ic-14')}<span>默认进入待审批；直接导入仅建议在人工确认内容后使用。</span></div>
       </div>`,
       footer: `<button type="button" class="btn ghost" data-close>取消</button><button type="button" class="btn primary" id="doImport">开始导入</button>`,
       onMount(root) {
-        let file = null;
+        const today = new Date().toISOString().slice(0, 10);
+        const maxBytes = 5 * 1024 * 1024;
+        const files = [];
         const fileList = root.querySelector('#fileList');
+        const zone = root.querySelector('#dropZone');
         root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
+        const render = () => {
+          fileList.innerHTML = files.length ? files.map((file, index) => `<div class="file-row import-file" data-file-index="${index}">
+            <div class="import-file-head">${icon('file', 'ic ic-14')}<span>${esc(file.name)}</span><b>${fmtBytes(file.size)}</b><button type="button" class="link-btn danger-text" data-remove-file="${index}">移除</button></div>
+            ${file.parsed.hasFrontmatter
+              ? '<small class="muted">自带 frontmatter，导入时原样保留</small>'
+              : `<div class="import-meta">
+                  <input class="input sm" data-import-summary="${index}" value="${esc(file.summary)}" placeholder="summary" maxlength="200">
+                  <input class="input sm" data-import-tags="${index}" value="${esc(file.tags)}" placeholder="tags">
+                  <input class="input sm" data-import-updated="${index}" value="${esc(file.updated)}" placeholder="last_updated">
+                </div>`}
+          </div>`).join('') : '<div class="muted">尚未添加文件</div>';
+        };
+        const addFiles = async (list) => {
+          for (const selected of Array.from(list || [])) {
+            if (!selected || !selected.name || !selected.name.toLowerCase().endsWith('.md')) {
+              toast(`仅支持 .md 文件：${selected?.name || '未知文件'}`, 'warn');
+              continue;
+            }
+            if (selected.size > maxBytes) { toast(`${selected.name} 超过 5 MB`, 'warn'); continue; }
+            if (files.some((item) => item.name === selected.name)) { toast(`已添加同名文件：${selected.name}`, 'warn'); continue; }
+            const text = await selected.text();
+            const parsed = splitDocFrontmatter(text);
+            files.push({
+              name: selected.name,
+              size: selected.size,
+              content: text,
+              parsed,
+              summary: parsed.fields.summary || selected.name.replace(/\.md$/i, ''),
+              tags: parsed.fields.tags || '[]',
+              updated: parsed.fields.last_updated || today,
+            });
+          }
+          render();
+        };
+        render();
         const input = document.createElement('input');
         input.type = 'file';
         input.accept = '.md,text/markdown';
+        input.multiple = true;
         input.style.display = 'none';
         document.body.appendChild(input);
-        input.addEventListener('change', async () => {
-          const selected = input.files && input.files[0];
-          if (!selected) return;
-          if (selected.size > 5 * 1024 * 1024) { toast('单文件不能超过 5 MB', 'warn'); return; }
-          file = { name: selected.name, content: await selected.text() };
-          fileList.innerHTML = `<div class="file-row">${icon('file', 'ic ic-14')}<span>${esc(file.name)}</span><b>${fmtBytes(selected.size)}</b></div>`;
+        input.addEventListener('change', async () => { await addFiles(input.files); input.value = ''; });
+        root.querySelector('#pickFile')?.addEventListener('click', (event) => { event.stopPropagation(); input.click(); });
+        zone.addEventListener('click', (event) => { if (!event.target.closest('button')) input.click(); });
+        ['dragenter', 'dragover'].forEach((name) => zone.addEventListener(name, (event) => {
+          event.preventDefault(); event.stopPropagation(); zone.classList.add('is-dragover');
+        }));
+        zone.addEventListener('dragleave', (event) => { event.preventDefault(); zone.classList.remove('is-dragover'); });
+        zone.addEventListener('drop', async (event) => {
+          event.preventDefault(); event.stopPropagation(); zone.classList.remove('is-dragover');
+          await addFiles(event.dataTransfer?.files);
         });
-        root.querySelector('#pickFile')?.addEventListener('click', () => input.click());
-        root.querySelector('#dropZone')?.addEventListener('click', (event) => { if (!event.target.closest('button')) input.click(); });
+        fileList.addEventListener('click', (event) => {
+          const remove = event.target.closest('[data-remove-file]');
+          if (!remove) return;
+          files.splice(Number(remove.dataset.removeFile), 1);
+          render();
+        });
         root.querySelector('#doImport')?.addEventListener('click', async () => {
-          if (!file) { toast('请先选择文件', 'warn'); return; }
+          if (!files.length) { toast('请先添加文件', 'warn'); return; }
           const space = root.querySelector('#importSpace').value;
           const folder = root.querySelector('#importFolder').value.trim();
-          const path = (folder ? folder + '/' : '') + file.name;
           const direct = root.querySelector('#importDirect').checked;
-          try {
-            if (direct) {
-              await api.request('/v1/documents/import', { method: 'POST', body: { space, path, content: file.content, message: '人工直接导入' } });
-              toast('已直接导入并提交');
-            } else {
-              await api.request('/v1/ingest', { method: 'POST', body: { clientId: 'manual', space, targetPath: path, baseHash: null, content: file.content, reason: '人工导入', operation: 'WRITE' } });
-              toast('已提交审批，等待人工确认');
+          const button = root.querySelector('#doImport');
+          button.disabled = true; button.textContent = '导入中…';
+          let imported = 0;
+          let failed = 0;
+          for (let index = 0; index < files.length; index += 1) {
+            const file = files[index];
+            let content = file.content;
+            if (!file.parsed.hasFrontmatter) { // 无 frontmatter 时按每行字段生成
+              content = buildDocContent({
+                summary: root.querySelector(`[data-import-summary="${index}"]`)?.value.trim() || file.name.replace(/\.md$/i, ''),
+                tags: root.querySelector(`[data-import-tags="${index}"]`)?.value.trim() || '[]',
+                last_updated: root.querySelector(`[data-import-updated="${index}"]`)?.value.trim() || today,
+              }, file.parsed.body, []);
             }
-            input.remove();
+            const path = (folder ? folder + '/' : '') + file.name;
+            try {
+              if (direct) {
+                await api.request('/v1/documents/import', { method: 'POST', body: { space, path, content, message: '人工直接导入' } });
+              } else {
+                await api.request('/v1/ingest', { method: 'POST', body: { clientId: 'manual', space, targetPath: path, baseHash: null, content, reason: '人工导入', operation: 'WRITE' } });
+              }
+              imported += 1;
+            } catch (error) {
+              failed += 1;
+              toast(`${file.name}：${error.message || '导入失败'}`, 'danger');
+            }
+          }
+          input.remove();
+          toast(`已导入 ${imported} 个文件${failed ? `，${failed} 个失败` : ''}${direct ? '' : '，等待审批'}`, failed ? 'warn' : 'ok');
+          if (imported > 0) {
             closeModal();
             await loadAll();
             navigate('docs');
-          } catch (error) { toast(error.message || '导入失败', 'danger'); }
+          } else {
+            button.disabled = false; button.textContent = '开始导入';
+          }
         });
       }
     });
@@ -2076,18 +2493,18 @@
     const tool = tools.find((item) => item.id === id);
     if (!tool) return;
     const options = [
-      ['read', '读取', '检索与读取正文'],
+      ['read', '读取', '检索、读取整篇正文与结构化数据'],
       ['write', '写入', '写入 pending 暂存区'],
-      ['delete', '删除', '删除文档，需人工审批'],
-      ['sql', 'SQL', '查询业务数据库，需审批'],
-      ['script', '脚本', '执行本地脚本，需审批'],
-      ['network', '联网', '访问外部网络'],
+      ['delete', '删除', '提交删除候选，仍需人工审批'],
     ];
+    const spaceOptions = [`<option value="*" ${tool.space === '*' ? 'selected' : ''}>全部空间</option>`]
+      .concat(spaces.map((space) => `<option value="${esc(space.id)}" ${tool.space === space.id ? 'selected' : ''}>${esc(space.name)}</option>`))
+      .join('');
     openModal({
       title: `${tool.name} 权限配置`, sub: tool.kind, size: 'md',
       body: `<div class="toggle-list">${options.map(([cap, label, desc]) => `<div class="toggle-row"><div><b>${label}</b><span>${desc}</span></div><label class="switch"><input type="checkbox" data-cap="${cap}" ${tool.capsRaw.includes(cap) ? 'checked' : ''}><i></i></label></div>`).join('')}</div>
-        <div class="form-row" style="margin-top:14px"><label class="field" style="margin:0"><span>每分钟限流</span><div class="input-suffix"><input type="number" id="toolRate" value="${tool.rateLimitPerMin || 120}"><em>次</em></div></label><label class="field" style="margin:0"><span>允许空间</span><select id="toolSpace">${spaces.map((space) => `<option value="${esc(space.id)}">${esc(space.name)}</option>`).join('')}</select></label></div>
-        <div class="modal-note" style="margin-top:14px">${icon('shield', 'ic ic-14')}<span>删除、SQL 与脚本执行即使授权，仍会进入人工审批。</span></div>`,
+        <div class="form-row" style="margin-top:14px"><label class="field" style="margin:0"><span>每分钟限流</span><div class="input-suffix"><input type="number" id="toolRate" value="${tool.rateLimitPerMin || 120}"><em>次</em></div></label><label class="field" style="margin:0"><span>允许空间</span><select id="toolSpace">${spaceOptions}</select></label></div>
+        <div class="modal-note" style="margin-top:14px">${icon('shield', 'ic ic-14')}<span>外部写入始终先进入 pending 暂存区，仍需人工批准；全部空间表示这把令牌可访问所有已配置空间。</span></div>`,
       footer: `<button type="button" class="btn ghost" data-close>取消</button><button type="button" class="btn primary" id="saveToolCaps">保存权限</button>`,
       onMount(root) {
         root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
@@ -2117,36 +2534,70 @@
   };
   openAddToolModal = function () {
     openModal({
-      title: '新增工具', sub: '通过 MCP 或 HTTP 接入，令牌只显示一次', size: 'md',
+      title: '新增工具', sub: '通过 MCP 接入 Aice，令牌只显示一次', size: 'md',
       body: `<div class="form-modal">
-        <div class="form-row"><label class="field"><span>工具名称</span><input type="text" id="newToolName" placeholder="例如：Raycast"></label><label class="field"><span>接入方式</span><select id="newToolKind"><option value="MCP">MCP</option><option value="HTTP">HTTP</option></select></label></div>
-        <label class="field"><span>服务端点</span><input type="text" id="newToolEndpoint" placeholder="mcp://local-tool 或 http://127.0.0.1:27123"></label>
-        <label class="field"><span>说明</span><input type="text" id="newToolDesc" placeholder="可选"></label>
+        <div class="form-row"><label class="field"><span>工具名称</span><input type="text" id="newToolName" maxlength="100" placeholder="例如：DeepSeek Harness" autofocus></label><label class="field"><span>接入方式</span><select id="newToolKind"><option value="MCP">MCP</option><option value="HTTP">HTTP</option></select></label></div>
+        <label class="field" id="newToolEndpointField" hidden><span>服务端点</span><input type="text" id="newToolEndpoint" placeholder="http://127.0.0.1:27123"></label>
+        <label class="field"><span>说明</span><input type="text" id="newToolDesc" maxlength="200" placeholder="可选"></label>
+        <div class="form-row"><label class="field"><span>允许空间</span><select id="newToolSpace"><option value="*">全部空间</option>${spaces.map((space) => `<option value="${esc(space.id)}" ${space.id === (spaces[0]?.id || 'personal') ? 'selected' : ''}>${esc(space.name)}</option>`).join('')}</select></label><label class="field"><span>每分钟限流</span><div class="input-suffix"><input type="number" id="newToolRate" min="1" max="6000" value="120"><em>次</em></div></label></div>
         <div class="modal-section-title">初始能力</div>
-        <div class="cap-picker">${['read', 'write', 'delete', 'sql', 'script', 'network'].map((cap, index) => `<label class="cap-check"><input type="checkbox" data-new-cap="${cap}" ${index === 0 ? 'checked' : ''}><span>${({ read: '读取', write: '写入', delete: '删除', sql: 'SQL', script: '脚本', network: '联网' })[cap]}</span></label>`).join('')}</div>
+        <div class="cap-picker">${['read', 'write', 'delete'].map((cap, index) => `<label class="cap-check"><input type="checkbox" data-new-cap="${cap}" ${index === 0 ? 'checked' : ''}><span>${({ read: '读取', write: '写入', delete: '删除' })[cap]}</span></label>`).join('')}</div>
+        <div class="modal-note" style="margin-top:10px">${icon('info', 'ic ic-14')}<span>MCP 模式不需要填写外部地址；Aice 会提供 MCP 端点。</span></div>
       </div>`,
       footer: `<button type="button" class="btn ghost" data-close>取消</button><button type="button" class="btn primary" id="createTool">创建并签发令牌</button>`,
       onMount(root) {
         root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
-        root.querySelector('#createTool')?.addEventListener('click', async () => {
+        const kind = root.querySelector('#newToolKind');
+        const endpointField = root.querySelector('#newToolEndpointField');
+        const syncKind = () => { endpointField.hidden = kind.value !== 'HTTP'; };
+        kind.addEventListener('change', syncKind);
+        syncKind();
+        const submit = async () => {
           const name = root.querySelector('#newToolName').value.trim();
           if (!name) { toast('请输入工具名称', 'warn'); return; }
+          const endpoint = root.querySelector('#newToolEndpoint').value.trim();
+          if (kind.value === 'HTTP' && !endpoint) { toast('HTTP 接入需要填写服务端点', 'warn'); return; }
           const caps = [...root.querySelectorAll('[data-new-cap]:checked')].map((input) => input.dataset.newCap);
+          const body = {
+            name,
+            kind: kind.value,
+            description: root.querySelector('#newToolDesc').value.trim(),
+            caps,
+            space: root.querySelector('#newToolSpace').value || 'personal',
+            rateLimitPerMin: Math.max(1, Math.min(6000, Number(root.querySelector('#newToolRate').value) || 120)),
+          };
+          if (kind.value === 'HTTP') body.endpoint = endpoint;
+          const button = root.querySelector('#createTool');
+          button.disabled = true; button.textContent = '创建中…';
           try {
-            const result = await api.request('/v1/tools', { method: 'POST', body: { name, kind: root.querySelector('#newToolKind').value, endpoint: root.querySelector('#newToolEndpoint').value.trim(), description: root.querySelector('#newToolDesc').value.trim(), caps, space: spaces[0]?.id || 'personal' } });
+            const result = await api.request('/v1/tools', { method: 'POST', body });
+            const endpointUrl = result.mcpEndpoint || `http://127.0.0.1:${state.service.appliedPort || api.currentPort()}/mcp`;
+            const config = JSON.stringify({ mcpServers: { aice: { type: 'http', url: endpointUrl, headers: { 'X-API-Key': result.key || '' } } } }, null, 2);
             closeModal();
             openModal({
-              title: '工具已接入', sub: '请立即保存令牌，之后只能看到掩码', size: 'sm',
-              body: `<div class="modal-note">${icon('key', 'ic ic-14')}<span>明文令牌只显示这一次：</span></div><div class="boot-log" style="margin-top:10px"><div>${esc(result.key || '')}</div></div>`,
-              footer: `<button type="button" class="btn primary" id="copyToolKey">复制令牌</button><button type="button" class="btn ghost" data-close>完成</button>`,
+              title: '工具已接入', sub: '令牌只显示这一次，请立即保存', size: 'md',
+              body: `<div class="modal-meta-grid"><div><span>名称</span><b>${esc(result.name || name)}</b></div><div><span>空间</span><b>${esc(result.space === '*' ? '全部空间' : (spaces.find((item) => item.id === result.space)?.name || result.space || '—'))}</b></div><div><span>能力</span><b>${esc((result.caps || []).map((cap) => ({ read: '读取', write: '写入', delete: '删除' })[cap] || cap).join('、') || '无')}</b></div><div><span>限流</span><b>${esc(String(result.rateLimitPerMin || 120))} 次/分</b></div></div>
+                <div class="modal-section-title">令牌 <button type="button" class="link-btn" id="copyToolKey">复制</button></div>
+                <div class="boot-log"><div>${esc(result.key || '')}</div></div>
+                <div class="modal-section-title" style="margin-top:14px">MCP 配置 <button type="button" class="link-btn" id="copyToolConfig">复制</button></div>
+                <div class="boot-log" style="max-height:190px;overflow:auto"><pre style="margin:0;white-space:pre-wrap">${esc(config)}</pre></div>
+                <div class="modal-note" style="margin-top:10px">${icon('shield', 'ic ic-14')}<span>配置里的 X-API-Key 就是上方令牌；关闭后列表只能看到掩码，遗失请轮换。</span></div>`,
+              footer: `<button type="button" class="btn ghost" data-close>完成</button>`,
               onMount(inner) {
                 inner.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
                 inner.querySelector('#copyToolKey')?.addEventListener('click', () => copyText(result.key || ''));
+                inner.querySelector('#copyToolConfig')?.addEventListener('click', () => copyText(config));
               }
             });
             await loadAll();
           } catch (error) { toast(error.message || '创建工具失败', 'danger'); }
+          finally { button.disabled = false; button.textContent = '创建并签发令牌'; }
+        };
+        root.querySelector('#createTool').addEventListener('click', submit);
+        root.querySelectorAll('#newToolName, #newToolDesc, #newToolRate, #newToolEndpoint').forEach((input) => {
+          input.addEventListener('keydown', (event) => { if (event.key === 'Enter') { event.preventDefault(); submit(); } });
         });
+        root.querySelector('#newToolName')?.focus?.();
       }
     });
   };
@@ -2219,7 +2670,11 @@
     $el('#modelCtx').value = model.ctx;
     $el('#modelTemp').value = model.temp;
     $el('#tempVal').textContent = Number(model.temp).toFixed(1);
-    $el('#modelMax').value = model.max;
+    const autoMax = !(Number(model.max) >= 512); // 低于 512 的上限无法产生完整回答，按自动处理
+    $el('#modelMax').value = autoMax ? '' : model.max;
+    $el('#modelMax').placeholder = autoMax ? `自动 · 约 ${autoOutputHint(model.contextWindow)} tokens` : ''; // 自动模式直接展示按窗口推算的上限
+    const maxHint = $el('#modelMaxHint');
+    if (maxHint) maxHint.textContent = autoMax ? '自动（按上下文窗口）' : '0 = 自动';
     $el('#modelTimeout').value = model.timeout;
     $el('#modelUse').value = model.use;
     $el('#modelEnabled').checked = model.enabled;
@@ -2495,7 +2950,7 @@
         modelName: $el('#modelName').value.trim(),
         contextWindow: Number(String($el('#modelCtx').value).replace('K', '')) * 1024,
         temperature: Number($el('#modelTemp').value),
-        maxTokens: Number($el('#modelMax').value),
+        maxTokens: (() => { const raw = Math.max(0, Math.floor(Number($el('#modelMax').value) || 0)); return raw >= 512 ? raw : 0; })(), // 0 或过小值表示自动
         timeoutSeconds: Number($el('#modelTimeout').value),
         purpose: $el('#modelUse').value === '嵌入' ? 'embedding' : $el('#modelUse').value === '重排序' ? 'rerank' : 'chat',
         enabled: $el('#modelEnabled').checked,
@@ -2510,10 +2965,67 @@
       try { await api.request('/v1/conversations', { method: 'DELETE' }); state.currentConv = null; toast('会话已清空', 'warn'); await loadAll(); }
       catch (error) { toast(error.message || '清空会话失败', 'danger'); }
     });
-    rebind('#createDocBtn', 'click', openCreateDocModal);
+    rebind('#gitRemoteRefresh', 'click', loadGitRemotes);
+    rebind('#gitRemoteAdd', 'click', async () => {
+      const name = $el('#gitRemoteName')?.value.trim() || '';
+      const url = $el('#gitRemoteUrl')?.value.trim() || '';
+      if (!name || !url) { toast('请填写远程名称和地址', 'warn'); return; }
+      try {
+        await api.request('/v1/git/remote', { method: 'POST', body: { name, url } });
+        toast(`已添加远程 ${name}`);
+        if ($el('#gitRemoteUrl')) $el('#gitRemoteUrl').value = '';
+        await loadGitRemotes();
+      } catch (error) { toast(error.message || '添加远程失败', 'danger'); }
+    });
+    $el('#gitRemoteList')?.addEventListener('click', async (event) => {
+      const test = event.target.closest('[data-git-test]');
+      if (test) {
+        try {
+          const result = await api.request(`/v1/git/remote/${encodeURIComponent(test.dataset.gitTest)}/test`, { method: 'POST', body: {} });
+          toast(result.ok ? `连接正常 · ${result.latencyMs} ms` : (result.message || '连接失败'), result.ok ? 'ok' : 'danger');
+        } catch (error) { toast(error.message || '测试失败', 'danger'); }
+        return;
+      }
+      const upstream = event.target.closest('[data-git-upstream]');
+      if (upstream) {
+        try {
+          const result = await api.request('/v1/git/upstream', { method: 'POST', body: { remote: upstream.dataset.gitUpstream } });
+          toast(`上游已设为 ${result.upstream || ''}`);
+          await loadGitRemotes();
+        } catch (error) { toast(error.message || '设置上游失败', 'danger'); }
+        return;
+      }
+      const remove = event.target.closest('[data-git-delete]');
+      if (remove) {
+        if (!confirm(`删除远程 ${remove.dataset.gitDelete}？`)) return;
+        try {
+          await api.request(`/v1/git/remote/${encodeURIComponent(remove.dataset.gitDelete)}`, { method: 'DELETE' });
+          toast('远程已删除', 'warn');
+          await loadGitRemotes();
+        } catch (error) { toast(error.message || '删除远程失败', 'danger'); }
+        return;
+      }
+      const save = event.target.closest('[data-git-save]');
+      if (save) {
+        const input = save.closest('.git-remote-item')?.querySelector('[data-git-url]');
+        try {
+          await api.request(`/v1/git/remote/${encodeURIComponent(save.dataset.gitSave)}`, { method: 'PUT', body: { url: input?.value.trim() || '' } });
+          toast('远程地址已保存');
+          await loadGitRemotes();
+        } catch (error) { toast(error.message || '保存远程失败', 'danger'); }
+      }
+    });
+    document.querySelectorAll('.settings-tab[data-section="git"]').forEach((tab) => tab.addEventListener('click', loadGitRemotes));
+    rebind('#createDocBtn', 'click', () => openCreateDocModal());
+    rebind('#docIndexToggle', 'click', async () => {
+      state.docFilter.includeIndex = !state.docFilter.includeIndex;
+      $el('#docIndexToggle')?.classList.toggle('is-active', state.docFilter.includeIndex);
+      await loadAll(); // 索引是否可见由后端过滤，切换后重新拉取文档列表
+    });
     rebind('#createFolderBtn', 'click', openCreateFolderModal);
     rebind('#createSpaceBtn', 'click', openCreateSpaceModal);
     rebind('#reindexBtn', 'click', openReindexModal);
+    rebind('#gitSyncBtn', 'click', openGitSyncModal);
     rebind('#healthRefresh', 'click', async () => {
       try {
         const payload = await api.request('/v1/system/health');
@@ -2522,6 +3034,7 @@
         toast(`环境检查完成 · ${payload?.score || '—'}`);
       } catch (error) { toast(error.message || '环境检查失败', 'danger'); }
     });
+    rebind('#approvalBatchRejectBtn', 'click', batchRejectSelected);
     rebind('#refreshApprovals', 'click', async () => {
       try {
         const [pending, stats] = await Promise.all([api.request('/v1/pending'), api.request('/v1/pending/stats')]);
@@ -2628,6 +3141,8 @@
     if (favCount) favCount.textContent = String(docs.filter((doc) => doc.fav).length);
     const favButton = $el('#docFavBtn');
     if (favButton) favButton.classList.toggle('is-active', Boolean(filter.fav));
+    const indexButton = $el('#docIndexToggle');
+    if (indexButton) indexButton.classList.toggle('is-active', Boolean(filter.includeIndex));
     renderPager($el('#docPager'), totalPages, docPage, 'doc-page');
     syncSpaces();
   };
@@ -2657,6 +3172,8 @@
       .thinking summary { cursor:pointer; font-size:10px; color:var(--text-3); user-select:none; }
       .thinking-body { margin-top:6px; font-size:11px; line-height:1.7; color:var(--text-3); white-space:pre-wrap; }
       .no-cite { font-size:10px; color:var(--warn, #b7791f); margin-top:8px; }
+      .general-note { font-size:10px; color:var(--text-3); margin-top:8px; }
+      .truncate-note { font-size:10px; color:var(--warn, #b7791f); margin-top:8px; }
       .ws-switch.is-brand { cursor:default; }
       .reindex-task-list { display:flex; flex-direction:column; gap:8px; max-height:260px; overflow:auto; }
       .reindex-task { display:flex; align-items:center; gap:10px; padding:8px 10px; border:1px solid var(--border, #e8ebf2); border-radius:10px; }
@@ -2682,6 +3199,26 @@
       .tree-del:hover { color:var(--danger, #d64545); background:rgba(214,69,69,.12); }
       .tree-empty { padding:10px 12px; font-size:11px; color:var(--text-4); }
       .test-result.danger { color: var(--danger); }
+      .ctx-menu { position:fixed; z-index:10000; min-width:170px; padding:4px; background:var(--panel,#fff); border:1px solid var(--border-2,#e3e6ee); border-radius:10px; box-shadow:0 16px 40px rgba(12,18,32,.18); }
+      .ctx-item { display:block; width:100%; padding:8px 12px; border:0; background:transparent; text-align:left; font-size:12px; color:var(--text-1,#1a1f2b); border-radius:6px; cursor:pointer; }
+      .ctx-item:hover { background:var(--hover,#f2f4f9); }
+      .ctx-item.danger { color:var(--danger,#d64545); }
+      .modal-root { top:42px; } /* 弹窗遮罩从标题栏下方开始，主窗口标题栏始终可拖动 */
+      .login-layer { top:42px; } /* 启动/登录遮罩同样不盖住标题栏 */
+      .status-dot.conflict { color:var(--danger,#d64545); } .status-dot.conflict i { background:var(--danger,#d64545); }
+      .status-dot.error { color:var(--text-3); } .status-dot.error i { background:var(--text-3); }
+      .meta-fold { border:1px solid var(--border-2,#e3e6ee); border-radius:8px; padding:8px 10px; margin-bottom:10px; }
+      .meta-fold summary { cursor:pointer; font-size:12px; color:var(--text-2); user-select:none; }
+      .meta-fold[open] summary { margin-bottom:2px; }
+      .git-remote-list { display:flex; flex-direction:column; gap:10px; }
+      .git-remote-item { border:1px solid var(--border-2,#e3e6ee); border-radius:10px; padding:10px 12px; }
+      .git-remote-head { display:flex; align-items:center; gap:8px; }
+      .git-remote-edit { display:flex; gap:8px; margin-top:8px; }
+      .git-remote-edit input { flex:1; min-width:0; }
+      .drop-zone.is-dragover { border-color:var(--accent); background:var(--accent-soft, rgba(77,107,254,.08)); }
+      .import-file { display:block; }
+      .import-file-head { display:flex; align-items:center; gap:8px; }
+      .import-meta { display:grid; grid-template-columns:1fr 1fr 1fr; gap:6px; margin-top:6px; }
       #loginLayer .login-hint { color: var(--text-3); }
       input::-webkit-contacts-auto-fill-button,
       input::-webkit-credentials-auto-fill-button { visibility: hidden; display: none !important; pointer-events: none; }
@@ -3305,6 +3842,24 @@
 
   async function bootstrap() {
     injectStyles();
+    document.addEventListener('contextmenu', (event) => { // 去掉 WebView 自带的返回/刷新/打印/检查元素菜单
+      event.preventDefault();
+      document.querySelector('.ctx-menu')?.remove();
+      const row = event.target.closest('tr[data-doc]');
+      if (row) { openDocContextMenu(row.dataset.doc, event.clientX, event.clientY); return; }
+      const space = event.target.closest('[data-space]');
+      if (space && space.dataset.space && space.dataset.space !== 'all') openSpaceContextMenu(space.dataset.space, event.clientX, event.clientY);
+    });
+    document.addEventListener('click', (event) => { // 点击空白关闭自绘菜单
+      const menu = document.querySelector('.ctx-menu');
+      if (menu && !menu.contains(event.target)) menu.remove();
+    }, true);
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') document.querySelector('.ctx-menu')?.remove();
+    });
+    window.addEventListener('scroll', () => document.querySelector('.ctx-menu')?.remove(), true);
+    window.addEventListener('dragover', (event) => event.preventDefault()); // 防止拖到区域外时 WebView 打开文件
+    window.addEventListener('drop', (event) => event.preventDefault());
     try { sessionStorage.removeItem('aice-authed'); } catch (error) { /* 清除原型演示登录态 */ }
     try { sessionStorage.removeItem('aice.token'); } catch (error) { /* 会话令牌只由持久存储提供自动登录 */ }
     state.loggedIn = false;

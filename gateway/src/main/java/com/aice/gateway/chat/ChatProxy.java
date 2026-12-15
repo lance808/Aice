@@ -57,7 +57,7 @@ public class ChatProxy { // 代理只转发受控事件并在合法完成时提�
         } // 配置边界检查结束
     } // 配置前置校验结束
 
-    public SseEmitter stream(long userId, Long keyId, String space, String query, int topK, String mode, String model, Map<String, Object> modelConfig, Map<String, String> persona, ConversationService.Prepared prepared, long started) { // 参数都由控制器完成授权与校验
+    public SseEmitter stream(long userId, Long keyId, String space, String query, int topK, String mode, String model, Map<String, Object> modelConfig, Map<String, String> persona, ConversationService.Prepared prepared, long started, boolean web) { // 参数都由控制器完成授权与校验
         HttpRequest request; // 必须在创建流之前完成请求编码
         try { // 编码失败仍由统一JSON异常处理器响应
             Map<String, Object> payload = new LinkedHashMap<>(); // 保留可空上游密钥并明确所有内部字段
@@ -69,6 +69,7 @@ public class ChatProxy { // 代理只转发受控事件并在合法完成时提�
             payload.put("modelConfig", modelConfig); // 真实上游配置由 Python 使用
             payload.put("persona", persona); // 只传所属人设
             payload.put("history", prepared.history()); // 不允许注入任意历史
+            payload.put("web", web); // 联网开关只影响无本地资料时是否允许通用知识回答
             request = HttpRequest.newBuilder(base.resolve("/chat")).timeout(Duration.ofSeconds(timeoutSeconds)).header("Content-Type", "application/json").header("Accept", "text/event-stream").header("X-Internal-Token", token).POST(HttpRequest.BodyPublishers.ofByteArray(json.writeValueAsBytes(payload))).build(); // 固定唯一内部路径和内部认证头
         } catch (IOException | IllegalArgumentException error) { // 请求构造错误不能泄露正文与配置
             throw new HttpException(503, 50301, "内部聊天请求配置不合法"); // 控制器负责回收尚未交接的租约

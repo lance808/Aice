@@ -42,7 +42,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.options; // 验证预检不依赖任何身份令牌
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post; // 创建Key和异步索引任务
 
-@SpringBootTest(properties = {"aice.jwt.secret=week-eight-test-secret-more-than-32-bytes-long", "aice.bootstrap.username=admin", "aice.bootstrap.password=testpassword", "aice.capability.timeout-seconds=3"}) // 沿用仅personal的默认空间配置
+@SpringBootTest(properties = {"aice.jwt.secret=week-eight-test-secret-more-than-32-bytes-long", "aice.bootstrap.username=admin", "aice.bootstrap.password=testpassword", "aice.capability.timeout-seconds=3", "aice.spaces.personal=个人"}) // 测试继续使用“个人”作为隔离目录，生产默认由 AICE_SPACES_PERSONAL 注入
 @AutoConfigureMockMvc // 真正运行跨域过滤器与双认证拦截器
 @Execution(ExecutionMode.SAME_THREAD) // 假内部状态和唯一索引线程按用例隔离
 class WeekEightIntegrationTest { // 测试不会调用真实检索模型或实际记忆库
@@ -180,9 +180,10 @@ class WeekEightIntegrationTest { // 测试不会调用真实检索模型或实�
     void readAndWriteKeysCannotBrowseVaultOrManageTasks() throws Exception { // Key必须由真实JWT接口创建
         for (String scope : List.of("read", "write")) { // 读写Key分别检查而非只测试无效凭证
             String key = call(auth(post("/v1/api-keys").contentType("application/json").content(json.writeValueAsBytes(Map.of("scope", scope, "space", "personal")))), 201).path("key").asText(); // 得到数据库实际有效Key
-            for (String path : List.of("/v1/spaces", "/v1/vault/tree", "/v1/vault/document?path=readme.md", "/v1/ops/tasks", "/v1/ops/tasks/unknown")) { // 全部新管理GET路由均应拒绝
+            for (String path : List.of("/v1/spaces", "/v1/vault/tree", "/v1/ops/tasks", "/v1/ops/tasks/unknown")) { // 管理路由与目录树仍应拒绝
                 call(get(path).header("X-API-Key", key), 403); // 认证有效但路由不在Key白名单
             } // 结束管理读取拒绝检查
+            call(get("/v1/vault/document").param("path", "readme.md").header("X-API-Key", key), 200); // 读权限可读取绑定空间整篇正文
             call(post("/v1/ops/reindex").header("X-API-Key", key).contentType("application/json").content("{\"space\":\"personal\"}"), 403); // write Key也不能创建运维任务
         } // 结束两档Key检查
         assertThat(CAPTURED).isEmpty(); // 被拒绝的管理请求不会访问内部服务

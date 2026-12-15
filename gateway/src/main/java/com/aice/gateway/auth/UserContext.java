@@ -9,6 +9,7 @@ public final class UserContext { // 提供不依赖线程局部变量的请求�
     private static final String KEY_ID_ATTRIBUTE = UserContext.class.getName() + ".keyId"; // 单独保存可空的密钥认证标识
     private static final String SPACE_ATTRIBUTE = UserContext.class.getName() + ".space"; // 保存密钥绑定的逻辑空间
     private static final String SCOPE_ATTRIBUTE = UserContext.class.getName() + ".scope"; // 保存密钥允许的权限档位
+    private static final String CAPABILITIES_ATTRIBUTE = UserContext.class.getName() + ".capabilities"; // 保存工具声明的细粒度能力
 
     private UserContext() { // 隐藏构造器以明确静态工具用途
     } // 私有构造器结束
@@ -44,7 +45,16 @@ public final class UserContext { // 提供不依赖线程局部变量的请求�
         return value instanceof String scope ? scope : null; // 返回可空的权限档位
     } // 认证权限读取结束
 
-    public static void setKey(HttpServletRequest request, long keyId, String space, String scope) { // 在用户身份已建立后补充经过验证的密钥授权
+    public static String capabilities(HttpServletRequest request) { // 读取工具声明的能力 JSON
+        Object value = request.getAttribute(CAPABILITIES_ATTRIBUTE); // 读取请求级能力属性
+        return value instanceof String capabilities ? capabilities : null; // 普通 Key 返回空值
+    } // 认证能力读取结束
+
+    public static void setKey(HttpServletRequest request, long keyId, String space, String scope) { // 兼容只带粗粒度档位的内部调用
+        setKey(request, keyId, space, scope, null); // 缺少工具能力时退化为空能力集合
+    } // 兼容重载结束
+
+    public static void setKey(HttpServletRequest request, long keyId, String space, String scope, String capabilities) { // 在用户身份已建立后补充经过验证的密钥授权
         currentId(request); // 要求密钥授权始终依附于已经认证的用户身份
         if (keyId <= 0 || space == null || space.isBlank() || !("read".equals(scope) || "write".equals(scope))) { // 防止内部调用写入不完整或非法密钥身份
             throw new IllegalArgumentException("密钥上下文参数不合法"); // 只提示内部参数错误而不输出实际输入
@@ -52,6 +62,7 @@ public final class UserContext { // 提供不依赖线程局部变量的请求�
         request.setAttribute(KEY_ID_ATTRIBUTE, keyId); // 将密钥编号绑定到当前请求
         request.setAttribute(SPACE_ATTRIBUTE, space); // 将逻辑空间绑定到当前请求
         request.setAttribute(SCOPE_ATTRIBUTE, scope); // 将权限档位绑定到当前请求
+        request.setAttribute(CAPABILITIES_ATTRIBUTE, capabilities == null ? "" : capabilities); // 保存工具声明的细粒度能力
     } // 密钥授权写入结束
 
     public static void clear(HttpServletRequest request) { // 显式清理全部请求身份与授权
@@ -59,5 +70,6 @@ public final class UserContext { // 提供不依赖线程局部变量的请求�
         request.removeAttribute(KEY_ID_ATTRIBUTE); // 清除密钥编号以免误判认证方式
         request.removeAttribute(SPACE_ATTRIBUTE); // 清除密钥绑定的空间
         request.removeAttribute(SCOPE_ATTRIBUTE); // 清除密钥的权限档位
+        request.removeAttribute(CAPABILITIES_ATTRIBUTE); // 清除工具能力声明
     } // 请求身份清理结束
 } // 用户上下文工具结束

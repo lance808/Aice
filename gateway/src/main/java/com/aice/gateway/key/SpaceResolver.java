@@ -184,6 +184,72 @@ public class SpaceResolver { // 只解析配置白名单中的空间且阻止目
         } // 路径配置解析结束
     } // 相对目录验证结束
 
+    public boolean isConfigured(String space) { // 配置映射空间不允许通过接口重命名
+        return configured.containsKey(space);
+    } // 配置空间判断结束
+
+    public synchronized String renameSpace(String space, String newName) { // 只重命名自动发现的普通一级目录
+        if (configured.containsKey(space)) {
+            throw new HttpException(400, 40001, "配置型空间不支持重命名，请修改配置后重启");
+        } // 配置空间检查结束
+        if (!validSpaceId(newName) || newName.equalsIgnoreCase("pending") || newName.equalsIgnoreCase("conflicts")) {
+            throw new HttpException(400, 40001, "空间名称不合法");
+        } // 新名称检查结束
+        Map<String, String> current = spaces();
+        if (!current.containsKey(space)) {
+            throw forbidden(); // 不存在与未授权统一拒绝
+        } // 旧空间检查结束
+        if (current.containsKey(newName) || current.containsValue(newName)) {
+            throw new HttpException(409, 40901, "空间已存在");
+        } // 重名检查结束
+        Path source = vaultRoot.resolve(space);
+        Path target = vaultRoot.resolve(newName);
+        try {
+            if (!Files.isDirectory(source, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(source)) {
+                throw forbidden(); // 只允许普通目录
+            } // 源目录检查结束
+            if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+                throw new HttpException(409, 40901, "目标目录已存在");
+            } // 目标检查结束
+            try {
+                Files.move(source, target, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            } catch (java.nio.file.AtomicMoveNotSupportedException error) {
+                Files.move(source, target); // 同卷文件系统回退到普通移动
+            } // 移动结束
+            discoveredAt = 0; // 立即失效发现缓存
+            return newName;
+        } catch (IOException | SecurityException error) {
+            throw new HttpException(500, 50084, "重命名空间失败，请检查记忆库目录权限");
+        } // 移动异常处理结束
+    } // 空间重命名结束
+
+    public synchronized void deleteEmptySpace(String space) { // 只删除空目录或仅含 index.md 的目录
+        if (configured.containsKey(space)) {
+            throw new HttpException(400, 40001, "配置型空间不能删除");
+        } // 配置空间检查结束
+        if (!spaces().containsKey(space)) {
+            throw forbidden(); // 不存在与未授权统一拒绝
+        } // 空间存在性检查结束
+        Path directory = vaultRoot.resolve(space);
+        try {
+            if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(directory)) {
+                throw forbidden(); // 链接与普通文件不能当空间删除
+            } // 目录检查结束
+            try (DirectoryStream<Path> entries = Files.newDirectoryStream(directory)) {
+                for (Path entry : entries) {
+                    if (Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS) || !entry.getFileName().toString().equalsIgnoreCase("index.md")) {
+                        throw new HttpException(409, 40901, "空间非空，请先删除其中的文档与目录");
+                    } // 只允许唯一索引文档
+                } // 目录项遍历结束
+            } // 目录句柄关闭
+            Files.deleteIfExists(directory.resolve("index.md"));
+            Files.deleteIfExists(directory);
+            discoveredAt = 0; // 立即失效发现缓存
+        } catch (IOException | SecurityException error) {
+            throw new HttpException(500, 50085, "删除空间失败，请检查记忆库目录权限");
+        } // 删除异常处理结束
+    } // 空间删除结束
+
     static HttpException forbidden() { // 集中生成统一空间与权限错误
         return new HttpException(403, 40301, "无权访问该空间或权限不足"); // 未知空间、跨空间与权限不足不披露内部差异
     } // 权限异常构造结束
