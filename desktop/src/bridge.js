@@ -167,6 +167,9 @@
   let bootFailed = false;
   let bootCancelled = false;
   let bootPhaseKey = '';
+  let bootFlow = false; // 启动页是否仍处于同一次启动流程；只有新流程才允许重置进度
+  let bootStepsShown = 0; // 已展示的最大步骤，避免状态抖动让进度退回第一项
+  let bootProgressShown = 0; // 已展示的最大进度，只允许前进
   function setBootVisible(visible) {
     const layer = $el('#loginLayer');
     if (layer) { layer.classList.remove('is-hidden'); layer.style.display = ''; }
@@ -174,6 +177,7 @@
     const boot = $el('#bootCard');
     if (login) login.hidden = visible;
     if (boot) boot.hidden = !visible;
+    if (!visible) bootFlow = false; // 离开启动页即结束本次启动流程
   }
   function bootLog(text, isError = false) {
     if (!text || text === bootLastLog) return;
@@ -210,14 +214,24 @@
     let done = 0;
     let active = 0;
     let progress = 8;
-    if (ready) { done = BOOT_STEPS.length; active = -1; progress = 100; }
-    else if (failed || phase === 'error') { done = 3; active = 3; progress = 55; }
-    else if (phase === 'stopped') { done = 0; active = 0; progress = 8; }
-    else { // 启动中：按真实等待时间推进步骤，不提前宣称完成
+    if (ready) { // 就绪：全部完成
+      done = BOOT_STEPS.length; active = -1; progress = 100;
+      bootStepsShown = done; bootProgressShown = progress;
+    } else if (failed || phase === 'error') { // 失败：本次流程结束，重试时重新从第一项开始
+      done = 3; active = 3; progress = 55;
+      bootFlow = false;
+      bootStepsShown = 3; bootProgressShown = 55;
+    } else if (phase === 'stopped' || phase === 'stopping') { // 启动途中状态短暂回落到停止：沿用已展示的步骤，不能跳回第一项
+      done = Math.max(0, bootStepsShown);
+      active = done;
+      progress = Math.max(8, bootProgressShown);
+    } else { // 启动中：按真实等待时间推进步骤，不提前宣称完成
       const advanced = Math.min(BOOT_STEPS.length - 1, Math.floor(elapsedSec / 0.8));
-      done = advanced;
-      active = advanced;
-      progress = Math.min(92, Math.round(((advanced + 0.5) / BOOT_STEPS.length) * 100));
+      done = Math.max(bootStepsShown, advanced);
+      active = done;
+      progress = Math.max(bootProgressShown, Math.min(92, Math.round(((advanced + 0.5) / BOOT_STEPS.length) * 100)));
+      bootStepsShown = done;
+      bootProgressShown = progress;
     }
     BOOT_STEPS.forEach((step, index) => {
       if (index < done && bootStepTimes[index] == null) bootStepTimes[index] = `${elapsedSec.toFixed(1)}s`;
@@ -241,17 +255,24 @@
       }
     }
   }
-  function showBoot(status) {
-    bootShownAt = Date.now();
-    bootLastLog = '';
-    bootStepTimes = [];
-    bootActiveKey = '';
-    bootPhaseKey = status?.phase || 'starting';
-    const log = $el('#bootLog'); if (log) log.innerHTML = '';
+  function showBoot(status, keep = false) { // keep 为真表示同一次启动流程已展示过启动页，只更新状态不重置进度
+    if (!keep) {
+      bootShownAt = Date.now();
+      bootLastLog = '';
+      bootStepTimes = [];
+      bootActiveKey = '';
+      bootPhaseKey = status?.phase || 'starting';
+      bootStepsShown = 0;
+      bootProgressShown = 0;
+      const log = $el('#bootLog'); if (log) log.innerHTML = '';
+    }
+    bootFlow = true;
     setBootVisible(true);
-    bootLog(`本地服务 ${status?.phase || 'starting'} · 端口 ${status?.port || api.currentPort()}`);
-    bootLog(status?.message || '正在等待本地服务就绪');
-    renderBoot(status, 0);
+    if (!keep) {
+      bootLog(`本地服务 ${status?.phase || 'starting'} · 端口 ${status?.port || api.currentPort()}`);
+      bootLog(status?.message || '正在等待本地服务就绪');
+    }
+    renderBoot(status, Date.now() - bootShownAt);
     clearInterval(bootTimer);
     bootTimer = setInterval(() => {
       const elapsedMs = Date.now() - bootShownAt;
@@ -260,9 +281,9 @@
   }
   async function bootUntilReady(initial, cold = true, opts = {}) {
     bootCancelled = false;
-    showBoot(initial);
+    showBoot(initial, bootFlow); // 已在启动页时不重置已推进的步骤和日志
     if (initial?.phase !== 'starting') {
-      try { await api.invoke('start_local'); } catch (error) { /* 由轮询显示失败 */ }
+      api.invoke('start_local').catch(() => { /* 失败由状态轮询显示 */ }); // 启动在后台完成，避免等待命令返回时界面冻结
     }
     for (let attempt = 0; attempt < 240; attempt += 1) {
       if (bootCancelled) return null; // 用户选择稍后启动后不再自动跳转登录
@@ -270,6 +291,7 @@
       if (bootCancelled) return null;
       let status;
       try { status = await api.invoke('local_status'); } catch (error) { continue; }
+      if (cold && status.phase === 'stopped') status = { ...status, message: '正在启动本地服务。' }; // 启动命令尚未落到控制文件时按启动中展示
       const elapsed = Date.now() - bootShownAt;
       if (status.phase === 'ready') {
         api.setPort(status.port);
@@ -310,6 +332,7 @@
   function showSetupWizard(status, mode = 'setup') {
     const reset = mode === 'reset';
     clearInterval(bootTimer); // 配置向导接管界面时停止启动进度刷新
+    bootFlow = false; // 配置向导不是启动流程，离开后重新进入应重置启动页
     state.loggedIn = false;
     const layer = $el('#loginLayer');
     if (layer) { layer.classList.add('is-hidden'); layer.style.display = 'none'; }
