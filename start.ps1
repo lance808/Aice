@@ -148,6 +148,15 @@ function Get-ProcessRecord([string]$Kind, $Process) { # 写入系统报告的实
     if ($null -eq $info -or [string]::IsNullOrWhiteSpace($info.CommandLine) -or [string]::IsNullOrWhiteSpace($info.ExecutablePath)) { throw '无法读取新建进程身份，启动中止。' } # 身份不完整时不写入不可靠状态。
     return [ordered]@{ kind = $Kind; pid = $Process.Id; startedUtc = $Process.StartTime.ToUniversalTime().ToString('o'); executable = [string]$info.ExecutablePath; marker = $(if ($Kind -eq 'gateway') { $jarPath } else { $venvPython }); commandLine = [string]$info.CommandLine } # 只记录启动命令，无环境及凭证。
 } # 结束新建进程身份记录。
+function Test-ProcessExists([int]$Id) { # 区分“进程已经退出”与“当前无权读取进程”，避免把不可读的存活进程当作已退出。
+    try { $null = [System.Diagnostics.Process]::GetProcessById($Id); return $true } # 编号仍对应系统中的一个实际进程。
+    catch [ArgumentException] { } # 进程对象不可见时不能直接判定已退出，继续用系统监听表确认。
+    catch { throw "无法确认进程 $Id 是否存在，拒绝删除运行记录；请人工核实后停止。" } # 权限不足等情况保留记录，避免留下无人管理的服务进程。
+    $listening = @() # 只读取系统监听表，不终止任何进程。
+    try { $listening = @(& netstat.exe -ano -p tcp 2>$null | Select-String -Pattern ('LISTENING\s+' + $Id + '\s*$')) } catch { $listening = @() } # 网络栈仍能看到无权限查询的进程。
+    if ($listening.Count -gt 0) { return $true } # 同一编号仍在监听，说明进程实际存活。
+    return $false # 进程对象与监听表都无法证明其存在，才允许清理记录。
+} # 结束进程存在性判定。
 function Resolve-OwnedProcess($Record) { # 停止前同时检查固定路径、进程标识与创建时间。
     foreach ($field in @('kind', 'pid', 'startedUtc', 'executable', 'marker', 'commandLine')) { if ($null -eq $Record.PSObject.Properties[$field]) { throw '进程记录缺少身份字段，拒绝停止；请人工核实旧记录。' } } # 旧记录不猜测升级。
     if ($Record.kind -notin @('gateway', 'capability')) { throw '进程记录类型不合法，拒绝停止。' } # 不允许记录扩展为任意命令。
@@ -155,7 +164,10 @@ function Resolve-OwnedProcess($Record) { # 停止前同时检查固定路径、�
     $expected = if ($Record.kind -eq 'gateway') { $jarPath } else { $venvPython } # 固定项目路径由脚本重新计算。
     if (-not [string]::Equals([string]$Record.marker, $expected, [StringComparison]::OrdinalIgnoreCase)) { throw '进程记录不属于当前项目，拒绝停止。' } # 防止复制其他项目的状态文件。
     $candidate = Get-Process -Id ([int]$Record.pid) -ErrorAction SilentlyContinue # 已退出的旧进程无需处理。
-    if ($null -eq $candidate) { return $null } # 不因无进程而报错。
+    if ($null -eq $candidate) { # 读不到进程句柄时必须确认它确实已经退出。
+        if (Test-ProcessExists ([int]$Record.pid)) { throw '记录中的进程仍存在却无法读取，拒绝删除运行记录；请人工核实后停止。' } # 不把权限不足当成进程已退出。
+        return $null # 进程确实已经退出，允许调用方清理失效记录。
+    } # 结束进程缺失分支。
     if ($candidate.StartTime.ToUniversalTime().ToString('o') -ne [string]$Record.startedUtc) { throw '进程编号已经复用，拒绝停止并保留记录。' } # 绝不只凭 PID 终止进程。
     $info = Get-CimInstance Win32_Process -Filter "ProcessId = $($candidate.Id)" # 获取操作系统提供的实际命令与可执行路径。
     if ($null -eq $info -or [string]::IsNullOrWhiteSpace($info.CommandLine) -or [string]::IsNullOrWhiteSpace($info.ExecutablePath)) { throw '无法核实进程命令，拒绝停止。' } # 缺少证据时不猜测身份。
