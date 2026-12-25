@@ -130,6 +130,10 @@
 
 原生打开先local_status，无配置且无用户时显示setup-form；填写管理员、两次密码和setup-port默认1008，点击保存并启动，顺序调用initialize_local与start_local并轮询真实健康。成功清空初始密码，回到登录；日常服务停止时点击启动，退出后可点击停止。改service-port后保存端口，仅无运行记录时原生才接受，错误占用可选空闲端口恢复。完整操作与数据保护见[首次向导指南](../docs/first-run.md)。 <!-- 操作流程 -->
 
+## 托盘常驻与退出回收
+
+原生窗口的关闭按钮在捕获阶段由桥接层接管，只调用 `window_close` 隐藏到托盘，不再触发原型脚本的旧退出确认框；最小化仍调用 `window_minimize` 到任务栏。托盘图标左键恢复窗口，右键菜单提供显示主窗口、随状态切换的启动/停止服务、重启本地服务、开机自启和退出。Rust 宿主以同一状态机禁用操作中的菜单项并更新悬停提示；托盘或前端发起的启停成功后通过 `aice-service-changed` 事件刷新窗口状态。退出菜单先等待 `ServiceManager` 的变更 helper 结束，再执行 `desktop_setup.py stop`，由 `start.ps1 -Stop` 核验归属后停止两服务；停服失败或超时会留在托盘并给出原生提示，不直接强退。开机自启默认关闭，Rust 读取 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `Aice` 值应答 `get_autostart`；设置页或托盘修改后由 `set_autostart` 统一写入并发送 `aice-autostart-changed` 同步另一处。 <!-- 原生托盘行为 -->
+
 ## 运行说明
 
 以下命令从桌面目录执行。前三条检查直接使用已有 Node，无需安装依赖；开发与发布命令要求已有 Tauri CLI 及 Windows 桌面构建环境。

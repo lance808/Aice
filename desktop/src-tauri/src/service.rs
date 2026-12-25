@@ -8,6 +8,8 @@ use tauri::State; // 只允许原生命令使用受管理的固定路径。
 #[cfg(windows)] // Windows 后台子进程不弹控制台窗口。
 use std::os::windows::process::CommandExt; // 设置创建窗口标志而不调用 shell。
 
+pub(crate) const BUSY_MESSAGE: &str = "另一个本地配置或启停操作正在进行，请稍后重试。"; // 网页与托盘共用同一互斥提示。
+
 #[cfg(windows)] // 由系统外壳打开目录，使用资源管理器自身的默认窗口尺寸。
 #[link(name = "shell32")] // ShellExecuteW 属于 Windows 外壳库。
 extern "system" { // 只声明一个固定系统函数，不引入额外依赖 crate。
@@ -33,6 +35,9 @@ impl ServiceManager { // 供主程序在启动阶段注册状态。
     pub fn new(home: PathBuf, code_root: PathBuf) -> Self { // 接收已由宿主确定的两个根目录。
         Self { home, code_root, child: Arc::new(Mutex::new(None)) } // 不启动服务、不创建配置也不下载依赖。
     } // 状态构造结束。
+    pub(crate) fn is_busy(&self) -> bool { // 托盘退出前只等待原生宿主自己发起的变更 helper 完成。
+        self.child.lock().map(|guard| guard.is_some()).unwrap_or(true) // 锁不可用时按仍在执行处理。
+    }
 } // 状态实现结束。
 
 #[derive(Debug, Serialize, Deserialize)] // 标准输出只接受明确无秘密的状态字段。
@@ -106,7 +111,7 @@ fn invoke(manager: ServiceManager, action: &'static str, mut payload: Vec<u8>) -
         let guard = manager.child.lock().map_err(|_| "本地服务管理状态不可用。".to_string())?; // 锁异常不暴露内部数据。
         if guard.is_some() { // 避免前端重复提交多个启停动作。
             payload.fill(0); // 拒绝路径也清除敏感序列化数据。
-            return Err("另一个本地配置或启停操作正在进行，请稍后重试。".into()); // helper 另有跨进程锁保护多 exe。
+            return Err(BUSY_MESSAGE.into()); // helper 另有跨进程锁保护多 exe。
         } // 变更操作并发检测结束。
         Some(guard) // 保持占位锁到完成子进程创建。
     } else { None }; // 只读状态可在启动期间独立运行。
@@ -159,9 +164,23 @@ async fn dispatch(manager: ServiceManager, action: &'static str, payload: Vec<u8
     tauri::async_runtime::spawn_blocking(move || invoke(manager, action, payload)).await.map_err(|_| "本地后台任务未能完成。".to_string())? // 不输出阻塞线程异常对象。
 } // 异步分派结束。
 
+pub(crate) async fn status_now(manager: ServiceManager) -> Result<ServiceStatus, String> { // 托盘与网页只读查询共用。
+    dispatch(manager, "status", b"{}".to_vec()).await
+}
+pub(crate) async fn start_now(manager: ServiceManager) -> Result<ServiceStatus, String> { // 固定启动动作。
+    dispatch(manager, "start", b"{}".to_vec()).await
+}
+pub(crate) async fn stop_now(manager: ServiceManager) -> Result<ServiceStatus, String> { // 固定停止动作，仍由脚本核验归属。
+    dispatch(manager, "stop", b"{}".to_vec()).await
+}
+pub(crate) async fn restart_now(manager: ServiceManager) -> Result<ServiceStatus, String> { // 先停止再启动，两个步骤都走同一互斥与归属核验。
+    stop_now(manager.clone()).await.map_err(|error| format!("停止服务失败：{error}"))?;
+    start_now(manager).await.map_err(|error| format!("启动服务失败：{error}"))
+}
+
 #[tauri::command] // 仅原生宿主暴露状态查询。
-pub async fn local_status(state: State<'_, ServiceManager>) -> Result<ServiceStatus, String> { // 启动过程中可并行调用。
-    dispatch(state.inner().clone(), "status", b"{}".to_vec()).await // 不访问任意用户指定路径。
+pub async fn local_status(app: tauri::AppHandle, state: State<'_, ServiceManager>) -> Result<ServiceStatus, String> { // 启动过程中可并行调用。
+    crate::tray::status_for_frontend(&app, state.inner().clone()).await // 不访问任意用户指定路径，并顺带同步托盘菜单状态。
 } // 状态命令结束。
 
 #[tauri::command] // 前端必须以 input 对象提交首次配置。
@@ -172,13 +191,13 @@ pub async fn initialize_local(mut input: SetupInput, state: State<'_, ServiceMan
 } // 首次配置命令结束。
 
 #[tauri::command] // 启动参数不由前端决定。
-pub async fn start_local(state: State<'_, ServiceManager>) -> Result<ServiceStatus, String> { // 等待启动时前端独立轮询状态。
-    dispatch(state.inner().clone(), "start", b"{}".to_vec()).await // 固定 DesktopMode 和 SkipBuild 由 helper 构造。
+pub async fn start_local(app: tauri::AppHandle, state: State<'_, ServiceManager>) -> Result<ServiceStatus, String> { // 等待启动时前端独立轮询状态。
+    crate::tray::run_frontend_action(&app, crate::tray::Activity::Start, start_now(state.inner().clone())).await // 固定 DesktopMode 和 SkipBuild 由 helper 构造。
 } // 启动命令结束。
 
 #[tauri::command] // 停止只复用启动脚本的归属核验。
-pub async fn stop_local(state: State<'_, ServiceManager>) -> Result<ServiceStatus, String> { // 不接受 PID 或任意脚本名。
-    dispatch(state.inner().clone(), "stop", b"{}".to_vec()).await // 所有记录核验由固定项目脚本执行。
+pub async fn stop_local(app: tauri::AppHandle, state: State<'_, ServiceManager>) -> Result<ServiceStatus, String> { // 不接受 PID 或任意脚本名。
+    crate::tray::run_frontend_action(&app, crate::tray::Activity::Stop, stop_now(state.inner().clone())).await // 所有记录核验由固定项目脚本执行。
 } // 停止命令结束。
 
 #[tauri::command] // 端口变更入口只接受整数。
@@ -188,10 +207,8 @@ pub async fn set_local_port(port: u16, state: State<'_, ServiceManager>) -> Resu
 } // 端口变更命令结束。
 
 #[tauri::command] // 重启复用固定停止与启动顺序。
-pub async fn restart_local(state: State<'_, ServiceManager>) -> Result<ServiceStatus, String> { // 不接受脚本、PID 或任意参数。
-    let manager = state.inner().clone();
-    dispatch(manager.clone(), "stop", b"{}".to_vec()).await.map_err(|error| format!("停止服务失败：{error}"))?;
-    dispatch(manager, "start", b"{}".to_vec()).await.map_err(|error| format!("启动服务失败：{error}"))
+pub async fn restart_local(app: tauri::AppHandle, state: State<'_, ServiceManager>) -> Result<ServiceStatus, String> { // 不接受脚本、PID 或任意参数。
+    crate::tray::run_frontend_action(&app, crate::tray::Activity::Restart, restart_now(state.inner().clone())).await
 } // 结束重启命令。
 
 #[tauri::command] // 本地管理员忘记密码时的受控重置入口。
@@ -224,25 +241,52 @@ pub async fn open_path(target: String, state: State<'_, ServiceManager>) -> Resu
     }
 } // 结束打开目录命令。
 
-#[tauri::command] // 开机自启仅写当前用户注册表 Run 键。
-pub async fn set_autostart(enabled: bool) -> Result<bool, String> { // 不接受自定义命令或路径。
-    #[cfg(windows)] // 仅 Windows 实现。
-    {
-        let exe = std::env::current_exe().map_err(|_| "无法定位程序路径。".to_string())?;
-        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-        let mut command = std::process::Command::new("reg");
-        if enabled {
-            command.args(["add", key, "/v", "Aice", "/t", "REG_SZ", "/d"]).arg(&exe).args(["/f"]);
-        } else {
-            command.args(["delete", key, "/v", "Aice", "/f"]);
-        }
-        command.creation_flags(0x08000000); // 后台命令不弹出控制台窗口。
-        let status = command.status().map_err(|_| "无法修改开机自启设置。".to_string())?;
-        if status.success() || !enabled { Ok(enabled) } else { Err("无法修改开机自启设置。".to_string()) }
+#[cfg(windows)] // 仅当前用户注册表 Run 键，不写系统级启动项。
+pub(crate) fn autostart_enabled() -> Result<bool, String> { // 未写入即默认关闭，托盘勾选与设置页都以这里为准。
+    let mut command = std::process::Command::new("reg");
+    command.args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "Aice"]).creation_flags(0x08000000); // 后台命令不弹出控制台窗口。
+    let output = command.output().map_err(|_| "无法读取开机自启设置。".to_string())?;
+    if output.status.success() {
+        Ok(true)
+    } else if output.status.code() == Some(1) {
+        Ok(false) // reg query 找不到值时返回 1，按默认关闭处理。
+    } else {
+        Err("无法读取开机自启设置。".to_string())
     }
-    #[cfg(not(windows))] // 非 Windows 构建明确不支持。
-    {
-        let _ = enabled;
-        Err("当前平台不支持开机自启。".to_string())
+}
+
+#[cfg(not(windows))] // 非 Windows 构建明确不支持。
+pub(crate) fn autostart_enabled() -> Result<bool, String> {
+    Err("当前平台不支持开机自启。".to_string())
+}
+
+#[cfg(windows)] // 开机自启仅写当前用户注册表 Run 键。
+pub(crate) fn write_autostart(enabled: bool) -> Result<bool, String> { // 不接受自定义命令或路径。
+    let exe = std::env::current_exe().map_err(|_| "无法定位程序路径。".to_string())?;
+    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    let mut command = std::process::Command::new("reg");
+    if enabled {
+        command.args(["add", key, "/v", "Aice", "/t", "REG_SZ", "/d"]).arg(&exe).args(["/f"]);
+    } else {
+        command.args(["delete", key, "/v", "Aice", "/f"]);
     }
-} // 结束开机自启命令。
+    command.creation_flags(0x08000000); // 后台命令不弹出控制台窗口。
+    let status = command.status().map_err(|_| "无法修改开机自启设置。".to_string())?;
+    if status.success() || !enabled { Ok(enabled) } else { Err("无法修改开机自启设置。".to_string()) }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn write_autostart(enabled: bool) -> Result<bool, String> {
+    let _ = enabled;
+    Err("当前平台不支持开机自启。".to_string())
+}
+
+#[tauri::command] // 设置页修改开机自启后同步托盘勾选状态。
+pub async fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
+    crate::tray::apply_autostart(&app, enabled)
+}
+
+#[tauri::command] // 设置页启动时读取真实注册表状态，未设置时为关闭。
+pub fn get_autostart() -> Result<bool, String> {
+    autostart_enabled()
+}

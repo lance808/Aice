@@ -9,7 +9,7 @@ import httpx  # MockTransport 复用真实 HTTP 请求构造和流解析。
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # 独立发现本文件时正确导入生产模块。
 from aice import chat  # 测试实际聊天生成器而不替换业务逻辑。
 from aice import context_budget  # 验证自动预算与 DSH 阈值一致。
-from aice.prompt_builder import EXPLAIN, STRICT, build_general_prompt, build_prompt  # 验证提示词预算与固定拒答契约。
+from aice.prompt_builder import EXPLAIN, STRICT, assistant_rules, build_general_prompt, build_prompt  # 验证提示词预算与固定拒答契约。
 
 
 def chunk(number=1, text="资料中的可核实事实。", space="personal"):  # 所有用例只使用合成资料。
@@ -98,6 +98,22 @@ class PromptTest(unittest.TestCase):  # 验证提示分段、最近历史及真�
         self.assertLessEqual(len(result["messages"]) - 2, 4)  # 系统与本轮之外的历史被预算裁剪。
         self.assertEqual(result["messages"][-2], history[-1])  # 最近一条历史必须保留。
         self.assertNotIn(history[0], result["messages"])  # 更早的历史不进入提示词。
+    def test_custom_prompt_is_appended_after_hard_rules(self):  # 设置中的提示词只能作为附加要求。
+        result = build_prompt({}, [chunk()], "问题", extra=assistant_rules("回答尽量简短", False))  # 未放开写权限时只追加自定义要求。
+        self.assertTrue(result["system"].startswith("人设："))  # 事实与引用规则仍排在最前。
+        self.assertIn("用户自定义要求", result["system"])  # 明确标注为附加段落。
+        self.assertIn("回答尽量简短", result["system"])  # 用户要求真实进入提示词。
+        self.assertNotIn("aice-change", result["system"])  # 只读模式不暴露提交协议。
+    def test_change_guide_only_when_allowed(self):  # 受控提交协议只在网关放开时出现。
+        allowed = build_prompt({}, [chunk()], "问题", extra=assistant_rules("", True))  # 模拟可提交变更。
+        denied = build_prompt({}, [chunk()], "问题", extra=assistant_rules("", False))  # 模拟只读。
+        self.assertIn("aice-change", allowed["system"])  # 允许时明确提交格式。
+        self.assertIn("待审批区", allowed["system"])  # 权限边界写进系统提示。
+        self.assertNotIn("aice-change", denied["system"])  # 默认不告诉模型任何写协议。
+    def test_general_prompt_carries_extra_rules(self):  # 无本地资料时同样遵守设置与权限。
+        result = build_general_prompt({}, "问题", extra=assistant_rules("用要点回答", True))  # 联网通用回答。
+        self.assertIn("用要点回答", result["system"])  # 自定义要求有效。
+        self.assertIn("aice-change", result["system"])  # 提交协议不因缺少资料而消失。
     def test_context_budget_follows_model_window(self):  # 自动预算随模型上下文窗口缩放。
         small = context_budget.plan(8192, 0)  # 8K 窗口使用自动输出。
         large = context_budget.plan(131072, 0)  # 128K 窗口使用自动输出。

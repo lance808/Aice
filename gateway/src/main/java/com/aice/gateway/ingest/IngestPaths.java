@@ -129,10 +129,11 @@ public class IngestPaths { // 每次访问重新检查所有现存目录片段
         if (headings > 1) { // 契约允许零或一个一级标题
             throw new IllegalArgumentException("Markdown只能有至多一个一级标题"); // 拒绝双标题
         } // 结束标题数量检查
-        if (target.equals("_index.md") || target.endsWith("/_index.md")) { // 仅索引文档额外要求frontmatter
+        String fileName = target.substring(target.lastIndexOf('/') + 1); // 统一索引写法同时兼容旧 _index.md
+        if (fileName.equals("index.md") || fileName.equals("_index.md")) { // 仅索引文档额外要求frontmatter
             String[] lines = content.split("\\R", -1); // 逐行读取有限字段
             if (!lines[0].equals("---")) { // 索引必须以frontmatter开始
-                throw new IllegalArgumentException("_index.md必须包含frontmatter"); // 拒绝缺失导航字段
+                throw new IllegalArgumentException("index.md必须包含frontmatter"); // 拒绝缺失导航字段
             } // 结束起始分隔符检查
             Set<String> found = new HashSet<>(); // 禁止重复字段和额外字段
             boolean ended = false; // 必须存在结束分隔符

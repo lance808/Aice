@@ -1309,7 +1309,7 @@ function renderApprovals() {
       <td><span class="row-go">${icon('chev-r', 'ic ic-12')}</span></td>
     </tr>`).join('') : `<tr><td colspan="8"><div class="empty-mini">${state.approvalFilter === 'pending' ? '没有待处理的审批' : '暂无记录'}</div></td></tr>`;
   const pendingCount = approvals.filter((a) => a.status === 'pending').length;
-  if ($('#approvalTabCount')) $('#approvalTabCount').textContent = pendingCount;
+  if ($('#approvalTabCount')) { $('#approvalTabCount').textContent = pendingCount; $('#approvalTabCount').hidden = pendingCount === 0; }
   if ($('#approvalCount')) $('#approvalCount').textContent = state.approvalFilter === 'pending' ? `${pendingCount} 条待处理` : `${list.length} 条记录`;
   updateBulkBar(visiblePending);
   updateBadges();
@@ -1435,7 +1435,7 @@ function updateBadges() {
   if (nav) { nav.textContent = pending; nav.hidden = pending === 0; }
   if ($('#kpiPending')) $('#kpiPending').textContent = pending;
   if ($('#sbPending')) $('#sbPending').textContent = pending;
-  if ($('#approvalTabCount')) $('#approvalTabCount').textContent = pending;
+  if ($('#approvalTabCount')) { $('#approvalTabCount').textContent = pending; $('#approvalTabCount').hidden = pending === 0; }
   if ($('#apprStatPending')) $('#apprStatPending').textContent = pending;
 }
 
@@ -1461,7 +1461,7 @@ function renderTools() {
 function renderCalls() {
   const tbody = $('#callRows');
   if (!tbody) return;
-  tbody.innerHTML = calls.map((c) => `
+  tbody.innerHTML = calls.length ? calls.map((c) => `
     <tr>
       <td><span class="source-chip"><span class="source-logo" style="background:var(--panel-3)">${c.tool.slice(0, 1)}</span>${escapeHTML(c.tool)}</span></td>
       <td><span class="cap">${c.cap}</span></td>
@@ -1469,7 +1469,7 @@ function renderCalls() {
       <td><span class="log-time">${c.cost}</span></td>
       <td><span class="result-pill ${c.result === '成功' ? 'success' : c.result === '待审批' ? 'pending' : 'fail'}">${c.result}</span></td>
       <td><span class="log-time">${c.time}</span></td>
-    </tr>`).join('');
+    </tr>`).join('') : '<tr><td colspan="6"><div class="empty-mini">暂无工具调用，外部客户端通过 MCP 调用后会显示在这里</div></td></tr>';
 }
 
 function testToolConnection(id, btn) {
@@ -1848,6 +1848,7 @@ function openPersonaModal(id) {
 /* ---------------- 设置 ---------------- */
 const SETTINGS_META = {
   general: ['通用', '外观与启动偏好'],
+  chat: ['问答', '内置助手的会话、权限与提示词'],
   service: ['服务', '本地网关运行方式'],
   storage: ['存储', '数据与索引位置'],
   git: ['Git 远程', '远程仓库与上游分支'],
@@ -2422,16 +2423,6 @@ function bindEvents() {
     if (test) { testToolConnection(test.dataset.toolTest, test); return; }
     const cfg = e.target.closest('[data-tool-config]');
     if (cfg) openToolConfig(cfg.dataset.toolConfig);
-  });
-  $('#toolsGrid')?.addEventListener('change', (e) => {
-    const toggle = e.target.closest('[data-tool-toggle]');
-    if (!toggle) return;
-    const t = tools.find((x) => x.id === toggle.dataset.toolToggle);
-    if (!t) return;
-    t.status = toggle.checked ? 'connected' : 'paused';
-    t.last = toggle.checked ? '刚刚' : t.last;
-    renderTools();
-    toast(`${t.name} 已${toggle.checked ? '启用' : '暂停'}`, toggle.checked ? 'ok' : 'warn');
   });
   $('#openCallsLog')?.addEventListener('click', () => navigate('logs'));
 

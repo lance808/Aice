@@ -195,7 +195,7 @@ class WeekEightIntegrationTest { // 测试不会调用真实检索模型或实�
             MvcResult result = mvc.perform(options("/v1/ops/reindex").header("Origin", origin).header("Access-Control-Request-Method", "POST").header("Access-Control-Request-Headers", "Authorization,Content-Type,X-API-Key")).andReturn(); // 真实Filter直接完成合法预检
             assertThat(result.getResponse().getStatus()).isEqualTo(200); // 不会进入需要JWT的控制器
             assertThat(result.getResponse().getHeader("Access-Control-Allow-Origin")).isEqualTo(origin); // 精确返回请求匹配的源
-            assertThat(result.getResponse().getHeader("Access-Control-Allow-Methods")).contains("GET", "POST", "PUT", "DELETE", "OPTIONS"); // 方法与明确白名单一致
+            assertThat(result.getResponse().getHeader("Access-Control-Allow-Methods")).contains("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"); // 方法与明确白名单一致
             assertThat(result.getResponse().getHeader("Access-Control-Allow-Headers")).containsIgnoringCase("Authorization").containsIgnoringCase("Content-Type").containsIgnoringCase("X-API-Key"); // 所需认证头被允许
             assertThat(result.getResponse().getHeader("Access-Control-Max-Age")).isEqualTo("600"); // 合法预检只缓存十分钟
             assertThat(result.getResponse().getHeader("Access-Control-Allow-Credentials")).isNull(); // 不开放跨站Cookie凭证

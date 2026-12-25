@@ -5,6 +5,7 @@ import com.aice.gateway.common.HttpException; // 统一前置配置错误与流�
 import com.fasterxml.jackson.databind.DeserializationFeature; // 拒绝多个JSON根节点组成的事件数据
 import com.fasterxml.jackson.databind.JsonNode; // 校验事件形状但保留上游公共字段
 import com.fasterxml.jackson.databind.ObjectMapper; // 使用应用统一JSON编解码器
+import com.fasterxml.jackson.databind.node.ObjectNode; // 完成事件需要替换答案并追加提交结果
 import java.io.BufferedReader; // 按SSE空行边界流式读取事件
 import java.io.FilterInputStream; // 在读取期间限制上游总字节数
 import java.io.IOException; // 统一处理连接、读取与下游断连
@@ -37,15 +38,17 @@ public class ChatProxy { // 代理只转发受控事件并在合法完成时提�
     private final ObjectMapper json; // 保存共享JSON配置
     private final ConversationService conversations; // 保存成功历史追加和租约释放入口
     private final AuditService audit; // 保存单次业务审计入口
+    private final AssistantChanges changes; // 保存内置问答变更提交入口
     private final URI base; // 只允许配置提供的HTTP服务根地址
     private final String token; // 内部令牌绝不来自外部请求字段
     private final long timeoutSeconds; // 整个网络及流处理的总秒数限制
     private final HttpClient http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(Duration.ofSeconds(2)).followRedirects(HttpClient.Redirect.NEVER).build(); // 与 Uvicorn 固定 HTTP/1.1，避免 h2c 升级丢正文且禁止重定向
 
-    public ChatProxy(ObjectMapper json, ConversationService conversations, AuditService audit, @Value("${aice.capability.base-url:http://127.0.0.1:8000}") String baseUrl, @Value("${aice.capability.token:}") String token, @Value("${aice.chat.timeout-seconds:120}") long timeoutSeconds) { // 默认总超时为一百二十秒
+    public ChatProxy(ObjectMapper json, ConversationService conversations, AuditService audit, AssistantChanges changes, @Value("${aice.capability.base-url:http://127.0.0.1:8000}") String baseUrl, @Value("${aice.capability.token:}") String token, @Value("${aice.chat.timeout-seconds:120}") long timeoutSeconds) { // 默认总超时为一百二十秒
         this.json = json; // 沿用应用公共JSON契约
         this.conversations = conversations; // 所有历史持久化集中到会话服务
         this.audit = audit; // 所有完成路径统一写一次审计
+        this.changes = changes; // 内置问答提交与外部工具共用暂存边界
         this.base = checkedBase(baseUrl); // 无效配置延迟至请求前置校验返回JSON
         this.token = token; // 不提供内部认证材料公开访问器
         this.timeoutSeconds = timeoutSeconds; // 请求前拒绝非正数和异常大配置
@@ -57,7 +60,7 @@ public class ChatProxy { // 代理只转发受控事件并在合法完成时提�
         } // 配置边界检查结束
     } // 配置前置校验结束
 
-    public SseEmitter stream(long userId, Long keyId, String space, String query, int topK, String mode, String model, Map<String, Object> modelConfig, Map<String, String> persona, ConversationService.Prepared prepared, long started, boolean web) { // 参数都由控制器完成授权与校验
+    public SseEmitter stream(long userId, Long keyId, String space, String query, int topK, String mode, String model, Map<String, Object> modelConfig, Map<String, String> persona, ConversationService.Prepared prepared, long started, boolean web, String systemPrompt, boolean allowChanges) { // 参数都由控制器完成授权与校验
         HttpRequest request; // 必须在创建流之前完成请求编码
         try { // 编码失败仍由统一JSON异常处理器响应
             Map<String, Object> payload = new LinkedHashMap<>(); // 保留可空上游密钥并明确所有内部字段
@@ -70,12 +73,14 @@ public class ChatProxy { // 代理只转发受控事件并在合法完成时提�
             payload.put("persona", persona); // 只传所属人设
             payload.put("history", prepared.history()); // 不允许注入任意历史
             payload.put("web", web); // 联网开关只影响无本地资料时是否允许通用知识回答
+            payload.put("systemPrompt", systemPrompt == null ? "" : systemPrompt); // 设置中的自定义提示词只作为附加要求
+            payload.put("allowChanges", allowChanges); // 只有配置允许且登录身份调用时才放开提交
             request = HttpRequest.newBuilder(base.resolve("/chat")).timeout(Duration.ofSeconds(timeoutSeconds)).header("Content-Type", "application/json").header("Accept", "text/event-stream").header("X-Internal-Token", token).POST(HttpRequest.BodyPublishers.ofByteArray(json.writeValueAsBytes(payload))).build(); // 固定唯一内部路径和内部认证头
         } catch (IOException | IllegalArgumentException error) { // 请求构造错误不能泄露正文与配置
             throw new HttpException(503, 50301, "内部聊天请求配置不合法"); // 控制器负责回收尚未交接的租约
         } // 内部请求构造结束
         SseEmitter emitter = new SseEmitter(TimeUnit.SECONDS.toMillis(timeoutSeconds) + 1000); // 独立总截止线程先于容器兜底超时触发
-        Exchange exchange = new Exchange(emitter, prepared, userId, keyId, space, query, model, started); // 请求身份在异步任务启动前复制为可信字段
+        Exchange exchange = new Exchange(emitter, prepared, userId, keyId, space, query, model, started, allowChanges); // 请求身份在异步任务启动前复制为可信字段
         FutureTask<Void> worker = new FutureTask<>(() -> { // 将实际连接和逐事件解析放进可中断任务
             exchange.run(request); // 完整请求独占准备时持有的会话许可
             return null; // 工作结果通过SSE发送而非阻塞Servlet线程
@@ -109,6 +114,9 @@ public class ChatProxy { // 代理只转发受控事件并在合法完成时提�
         private final String query; // 保存最终成功追加所需的当前问题
         private final String model; // 保存本轮模型编号供历史展示
         private final long started; // 计算包含前置校验的完整业务耗时
+        private final boolean allowChanges; // 本轮是否允许把受控提案提交到待审批区
+        private final StringBuilder pendingLine = new StringBuilder(); // 流式过滤只缓冲未完成的一行
+        private boolean changeBlock; // 当前是否位于受控提案围栏内
         private final AtomicReference<InputStream> input = new AtomicReference<>(); // 任何生命周期线程都可关闭当前正文
         private final AtomicReference<FutureTask<Void>> future = new AtomicReference<>(); // 任何生命周期线程都可取消当前任务
         private final AtomicBoolean audited = new AtomicBoolean(); // 同一聊天请求无论多少回调只写一次审计
@@ -118,7 +126,7 @@ public class ChatProxy { // 代理只转发受控事件并在合法完成时提�
         private int status = 200; // 流内error.code将替换此审计状态
         private List<?> citations = List.of(); // 保存完整引用映射并由recordChat计算条数
 
-        private Exchange(SseEmitter emitter, ConversationService.Prepared prepared, long userId, Long keyId, String space, String query, String model, long started) { // 构建一次不可变身份快照
+        private Exchange(SseEmitter emitter, ConversationService.Prepared prepared, long userId, Long keyId, String space, String query, String model, long started, boolean allowChanges) { // 构建一次不可变身份快照
             this.emitter = emitter; // 绑定下游异步输出
             this.prepared = prepared; // 接收控制器已取得的租约
             this.userId = userId; // 不再依赖异步线程中的请求属性
@@ -127,6 +135,7 @@ public class ChatProxy { // 代理只转发受控事件并在合法完成时提�
             this.query = query; // 只在成功完成路径保存
             this.model = model; // 与事件和审计保持一致
             this.started = started; // 审计沿用入口单调时钟
+            this.allowChanges = allowChanges; // 决定是否解析并提交受控提案
         } // 请求状态构造结束
 
         private void run(HttpRequest request) { // 独占会话租约执行完整上游交换
@@ -219,23 +228,80 @@ public class ChatProxy { // 代理只转发受控事件并在合法完成时提�
                 if (!node.path("answer").isTextual() || !node.path("refused").isBoolean()) { // 防止缺省false导致假成功
                     throw new IOException("invalid done"); // 不完整done按照上游协议失败拒绝
                 } // 完成事件字段检查结束
+                boolean refused = node.get("refused").booleanValue(); // 拒答轮次不保存也不提交
+                String rawAnswer = node.get("answer").textValue(); // 上游完整回答
+                String answer = rawAnswer; // 默认展示原始回答
+                List<Map<String, Object>> submitted = List.of(); // 默认没有提交结果
+                if (!refused && !errorSeen && allowChanges) { // 只有成功轮次才解析受控提案
+                    AssistantChanges.Parsed parsed = AssistantChanges.parse(rawAnswer); // 解析并剥离受控围栏
+                    answer = parsed.cleaned(); // 用户看到的是不含提案的正文
+                    if (!parsed.proposals().isEmpty()) { // 只有真实提案才进入暂存
+                        submitted = changes.submit(userId, space, parsed.proposals()); // 全部进入待审批
+                    } // 提案提交结束
+                    if (answer.isBlank() && !parsed.proposals().isEmpty()) { // 模型只提交变更时保留可读说明
+                        answer = "已提交变更到待审批区，请在「审批」页确认。"; // 不写入空历史
+                    } // 空正文兜底结束
+                } // 受控提案处理结束
                 if (!node.get("refused").booleanValue() && !errorSeen) { // 只有真实成功完成才保存完整问答
-                    if (node.get("answer").textValue().isBlank()) { // 空答案不能作为成功回合持久化
+                    if (answer.isBlank()) { // 空答案不能作为成功回合持久化
                         throw new IOException("empty successful answer"); // 返回明确拒答终态而不保存空历史
                     } // 成功答案检查结束
                     String citationsJson = json.writeValueAsString(citations); // 完整引用映射随消息持久化
                     long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started); // 记录本轮真实耗时
-                    conversations.append(userId, keyId, space, prepared, query, node.get("answer").textValue(), citationsJson, model, false, elapsed); // 短事务CAS写入最后确认的完整答案
+                    conversations.append(userId, keyId, space, prepared, query, answer, citationsJson, model, false, elapsed); // 短事务CAS写入最后确认的完整答案
                 } // 成功回合持久化结束
-                send(event, data); // 透传原始JSON使客户端以done.answer覆盖暂态token
+                ObjectNode done = (ObjectNode) node; // 完成事件已经验证为对象
+                done.put("answer", answer); // 覆盖为剥离提案后的正文
+                if (!submitted.isEmpty()) { // 只有真实提交才追加结果字段
+                    done.set("changes", json.valueToTree(submitted)); // 前端可展示每条暂存状态
+                } // 提交结果写入结束
+                send(event, done.toString()); // 透传完整对象使客户端以done.answer覆盖暂态token
                 terminal = true; // 标记显式合法完成防止重复终态
                 finishAudit(); // 在emitter完成回调前提交一次真实结果审计
                 emitter.complete(); // 触发下游完成及上游资源回收
                 return true; // 不再等待已完成请求的上游EOF
             } // 事件分类处理结束
+            if ("token".equals(event) && allowChanges) { // 流式阶段也移除受控提案块
+                JsonNode text = node.get("text"); // token事件必须带文本
+                if (text != null && text.isTextual()) { // 非法形状继续沿用既有一致性检查
+                    String visible = filter(text.textValue()); // 只转发正文行
+                    if (visible.isEmpty()) { // 提案块内容不实时显示
+                        return false; // 继续读取后续事件
+                    } // 空可见内容检查结束
+                    send(event, Map.of("text", visible)); // 只发送过滤后的文本
+                    return false; // 继续读取
+                } // 文本检查结束
+            } // 流式过滤结束
             send(event, data); // token、citations与error逐事件实时原样透传
             return false; // 继续读取下一个真实上游事件
         } // 单事件分派结束
+
+        private String filter(String text) { // 按行过滤受控提案并保留其余正文
+            pendingLine.append(text); // 合并跨事件的部分行
+            StringBuilder visible = new StringBuilder(); // 本轮可立即发送的文本
+            int start = 0; // 已消费到当前行首
+            while (true) { // 只处理已经完整的一行
+                int end = pendingLine.indexOf("\n", start); // 行结束位置
+                if (end < 0) { // 剩余不完整行继续缓冲
+                    break; // 等待后续事件补全
+                } // 行结束检查结束
+                String line = pendingLine.substring(start, end); // 不含换行符的完整行
+                start = end + 1; // 下一行起点
+                if (changeBlock) { // 提案块内不展示任何正文
+                    if (AssistantChanges.isClosing(line)) { // 结束围栏关闭块
+                        changeBlock = false; // 回到正文状态
+                    } // 结束围栏处理结束
+                    continue; // 块内行不进入可见正文
+                } // 提案块检查结束
+                if (AssistantChanges.isOpening(line)) { // 开始围栏进入受控块
+                    changeBlock = true; // 后续行全部隐藏
+                    continue; // 开始围栏本身也不展示
+                } // 开始围栏处理结束
+                visible.append(line).append('\n'); // 普通行保留换行
+            } // 逐行处理结束
+            pendingLine.delete(0, start); // 丢弃已消费部分
+            return visible.toString(); // 返回可发送文本
+        } // 流式过滤结束
 
         private synchronized void fail(int code, String message) { // 为流开始后的所有代理故障补明确拒答终态
             if (cancelled || terminal) { // 已完成或已断连时不追加重复事件

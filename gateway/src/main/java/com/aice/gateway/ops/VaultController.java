@@ -3,6 +3,7 @@ package com.aice.gateway.ops; // 声明第八周只读记忆库管理接口
 import com.aice.gateway.auth.UserContext; // 只信任既有认证链路建立的身份
 import com.aice.gateway.common.ApiResponse; // 沿用统一接口响应外壳
 import com.aice.gateway.common.HttpException; // 返回不含磁盘路径的业务错误
+import com.aice.gateway.ingest.GitExecutor; // 目录删除与 Git 提交串行
 import com.aice.gateway.ingest.IngestPaths; // 复用Markdown路径边界与摘要规则
 import com.aice.gateway.key.ScopeChecker; // 复用逻辑空间访问校验
 import com.aice.gateway.key.SpaceResolver; // 目录与展示名称只来自空间白名单
@@ -19,9 +20,11 @@ import java.nio.file.Path; // 使用经过校验的文件系统路径
 import java.nio.file.StandardOpenOption; // 文件通道仅允许只读打开
 import java.util.ArrayList; // 收集有限的目录树节点
 import java.util.Comparator; // 使目录树的展示顺序保持确定
+import java.util.LinkedHashMap; // 目录删除响应同时保留提交与同步字段
 import java.util.List; // 表达空间列表与树节点列表
 import java.util.Map; // 返回明确白名单字段
 import java.util.Set; // 指定安全打开选项
+import java.util.UUID; // 目录删除提交标识
 import org.slf4j.Logger; // 记录受控目录创建失败的固定分类
 import org.slf4j.LoggerFactory; // 建立不输出用户路径的日志句柄
 import org.springframework.web.bind.annotation.DeleteMapping; // 开放受控目录删除
@@ -47,8 +50,10 @@ public class VaultController { // 只向登录用户展示授权空间内的Mark
     private final com.aice.gateway.audit.AuditService audit; // 记录外部读取正文的行为
     private final SpaceAdminService spaceAdmin; // 空间重命名与删除
     private final DirectoryIndexService directoryIndex; // 目录索引自动维护
+    private final GitExecutor git; // 目录删除与 Git 提交串行
+    private final GitControlService gitControl; // 目录删除提交后自动推送云端
 
-    public VaultController(SpaceResolver resolver, ScopeChecker scopes, IngestPaths paths, DocumentCatalogService catalog, DocumentHashService hashes, com.aice.gateway.audit.AuditService audit, SpaceAdminService spaceAdmin, DirectoryIndexService directoryIndex) { // 只注入现有共享组件
+    public VaultController(SpaceResolver resolver, ScopeChecker scopes, IngestPaths paths, DocumentCatalogService catalog, DocumentHashService hashes, com.aice.gateway.audit.AuditService audit, SpaceAdminService spaceAdmin, DirectoryIndexService directoryIndex, GitExecutor git, GitControlService gitControl) { // 只注入现有共享组件
         this.resolver = resolver; // 不复制或扩大空间白名单
         this.scopes = scopes; // 保持其他业务一致的授权语义
         this.paths = paths; // 共享所有路径片段的链接检查
@@ -57,6 +62,8 @@ public class VaultController { // 只向登录用户展示授权空间内的Mark
         this.audit = audit; // 复用异步审计
         this.spaceAdmin = spaceAdmin; // 复用空间管理服务
         this.directoryIndex = directoryIndex; // 复用目录索引维护
+        this.git = git; // 复用仓库互斥锁
+        this.gitControl = gitControl; // 复用推送实现
     } // 结束控制器初始化
 
     @GetMapping("/v1/spaces") // 列表只允许JWT管理身份
@@ -224,6 +231,20 @@ public class VaultController { // 只向登录用户展示授权空间内的Mark
         scopes.require(request, space, "write"); // 删除目录属于写入操作
         Path root = resolver.resolve(space); // 取得授权空间根目录
         Path target = paths.directory(space, path); // 复用路径穿越与链接边界校验
+        Path index = target.resolve("index.md"); // 允许一并清理自动生成的目录索引
+        List<Path> submitted = new ArrayList<>(); // 本次删除涉及且允许提交的路径
+        DirectoryIndexService.IndexRefresh refresh = null; // 父级自动索引刷新快照
+        String originalIndex = null; // 删除失败时恢复目录索引
+        boolean indexExisted = false; // 目录内是否存在可删除的索引
+        boolean indexRemoved = false; // 索引是否已被本次删除
+        boolean directoryRemoved = false; // 目录是否已被本次删除
+        GitExecutor.Lease lease = null; // 与审批提交串行
+        String head = null; // 失败时撤销暂存需要
+        String commit = null; // 成功后的删除提交
+        boolean trackedIndex = false; // 只有已跟踪的索引才能通过删除提交到 Git
+        GitControlService.AutoPush sync = null; // 自动推送结果
+        boolean repository = Files.isDirectory(paths.root().resolve(".git"), LinkOption.NOFOLLOW_LINKS)
+                && !Files.isSymbolicLink(paths.root().resolve(".git")); // 仅普通 Git 仓库参与提交
         try { // 文件系统异常不暴露绝对路径
             checked(root, target); // 删除前再次验证真实路径仍在空间内
             if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) { // 已不存在的目录明确报告
@@ -235,7 +256,6 @@ public class VaultController { // 只向登录用户展示授权空间内的Mark
             if (target.equals(root)) { // 空间根目录只能通过删除空间处理
                 throw forbidden(); // 不允许直接删除整个空间
             } // 根目录检查结束
-            Path index = target.resolve("index.md"); // 允许一并清理自动生成的目录索引
             try (DirectoryStream<Path> entries = Files.newDirectoryStream(target)) { // 删除前检查目录内容
                 for (Path entry : entries) { // 逐个判断是否可安全删除
                     if (!entry.equals(index) || Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)) { // 只允许唯一 index.md 文件
@@ -243,15 +263,104 @@ public class VaultController { // 只向登录用户展示授权空间内的Mark
                     } // 内容检查结束
                 } // 目录遍历结束
             } // 目录句柄关闭
-            Files.deleteIfExists(index); // 先删除可再生的目录索引
+            indexExisted = Files.isRegularFile(index, LinkOption.NOFOLLOW_LINKS);
+            if (indexExisted) {
+                originalIndex = Files.readString(index, StandardCharsets.UTF_8);
+            }
+            if (repository) { // 未初始化 Git 的记忆树仍允许维护目录
+                lease = git.lock(); // 目录删除与审批提交、索引刷新串行
+                git.checkTarget(indexExisted ? index : target); // 目标自身存在未提交删除或冲突时先拒绝
+                head = git.head(); // 空仓库在 checkTarget 建立基线后也有 HEAD
+                trackedIndex = indexExisted && head != null && git.isTracked(index); // 新建但从未提交的目录索引不属于删除提交
+            }
+            if (indexExisted) {
+                Files.delete(index); // 先删除可再生的目录索引
+                indexRemoved = true;
+                if (trackedIndex) {
+                    submitted.add(index);
+                }
+            }
             Files.delete(target); // 最后删除已确认空的目录
+            directoryRemoved = true;
+            refresh = directoryIndex.refreshForCommit(space, parentPath(path)); // 父目录索引移除该目录，并与删除同一提交
+            for (Path changedIndex : refresh.changed()) {
+                if (!submitted.contains(changedIndex)) {
+                    submitted.add(changedIndex);
+                }
+            }
+            if (repository && head != null && !submitted.isEmpty()) {
+                commit = git.commitPaths(submitted, "delete-folder-" + UUID.randomUUID().toString().substring(0, 12)); // 目录索引与父索引同一个删除提交
+            }
+            if (lease != null) { // 推送前释放仓库锁；锁释放失败也不影响已经生效的删除
+                try {
+                    lease.close();
+                } catch (IOException ignored) {
+                    // 继续按已提交结果返回
+                }
+                lease = null;
+            }
+            if (commit != null) { // 只有真正生成删除提交才需要同步云端
+                sync = gitControl.pushAfterCommit(UserContext.currentId(request), "删除目录后自动同步云端"); // 推送失败不回滚已生效的本地删除
+            }
             catalog.invalidate(); // 文档列表下一次请求立即重新扫描
-            directoryIndex.refreshCascade(space, parentPath(path)); // 父目录索引同步移除该目录
-            return ApiResponse.ok(Map.of("space", space, "path", path.replace('\\', '/'), "deleted", true)); // 只返回空间内相对路径
-        } catch (IOException | SecurityException error) { // 权限或路径状态失败
-            LOG.warn("删除目录失败: {}: {}", error.getClass().getSimpleName(), error.getMessage()); // 只记录异常类型与系统消息用于定位
-            throw new HttpException(500, 50085, "删除目录失败，请检查记忆树目录权限"); // 保持脱敏错误
-        } // 删除异常处理结束
+            Map<String, Object> result = new LinkedHashMap<>(); // 保留原有响应字段并补充提交与同步结果
+            result.put("space", space);
+            result.put("path", path.replace('\\', '/'));
+            result.put("deleted", true);
+            result.put("commitHash", commit);
+            result.put("pushed", sync != null && sync.pushed());
+            result.put("syncStatus", sync != null ? sync.status() : (repository ? "NO_CHANGES" : "LOCAL_ONLY"));
+            result.put("syncMessage", sync != null ? sync.message() : (repository ? "该目录未纳入 Git 版本控制，仅删除本地目录" : "记忆树未初始化 Git 仓库，仅删除本地目录"));
+            return ApiResponse.ok(result); // 只返回空间内相对路径
+        } catch (IOException | RuntimeException error) { // 权限、路径、Git 或索引失败统一回滚
+            if (commit != null) { // 提交已经生效后不得恢复文件，否则本地与 Git 将不一致
+                throw new HttpException(500, 50085, "目录已删除并提交，但同步状态读取失败，请在 Git 同步中核对");
+            }
+            boolean restored = true; // 记录现场是否完整恢复
+            try {
+                if (indexRemoved || directoryRemoved) { // 恢复被删除的目录与索引原文
+                    Files.createDirectories(target);
+                    if (indexExisted && originalIndex != null) {
+                        Files.writeString(index, originalIndex, StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
+                    }
+                }
+            } catch (IOException restoreError) {
+                restored = false;
+            }
+            if (refresh != null && !directoryIndex.rollback(refresh)) {
+                restored = false; // 外部已修改的父索引不覆盖
+            }
+            if (lease != null && head != null && !submitted.isEmpty()) {
+                try {
+                    git.unstagePaths(submitted, head); // 只撤销本次目录及其派生索引的暂存
+                } catch (IOException ignored) {
+                    restored = false;
+                }
+            }
+            if (error instanceof HttpException http) {
+                throw http; // 参数、权限、目录非空与仓库忙等业务错误保持原始语义
+            }
+            String detail = error.getMessage() == null ? "" : error.getMessage();
+            LOG.warn("删除目录失败: {}, restored={}: {}", error.getClass().getSimpleName(), restored, detail); // 只记录异常类型与系统消息用于定位
+            if (detail.contains("正忙") || detail.contains("正被")) {
+                throw new HttpException(409, 40900, "仓库正忙或不可用，请稍后重试");
+            }
+            if (detail.contains("拒绝访问") || detail.contains("权限")) {
+                throw new HttpException(500, 50083, "删除目录失败，请检查记忆树目录权限"); // 保持脱敏错误
+            }
+            if (detail.contains("冲突") || detail.contains("未提交") || detail.contains("目标文档状态异常")) {
+                throw new HttpException(400, 40072, "目录存在未提交变更或冲突，请先处理后再删除");
+            }
+            throw new HttpException(500, 50085, restored ? "删除目录失败，请检查记忆树 Git 与目录权限" : "删除目录失败且回滚不完整，请检查记忆树目录与 Git 状态");
+        } finally {
+            if (lease != null) {
+                try {
+                    lease.close(); // 未提交/失败路径释放仓库锁
+                } catch (IOException ignored) {
+                    // 不掩盖原始结果
+                }
+            }
+        }
     } // 目录删除端点结束
 
     private static String parentPath(String path) { // 相对路径的父目录，根目录返回空串

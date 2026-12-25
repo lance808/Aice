@@ -7,7 +7,10 @@ import java.nio.file.Files; // 读取进程输出与仓库元数据
 import java.nio.file.Path; // 表达已验证的仓库路径
 import java.nio.file.StandardOpenOption; // 创建应用专属锁文件
 import java.util.ArrayList; // 组合固定命令参数列表
+import java.util.Collection; // 同一次提交关联的受限路径集合
+import java.util.LinkedHashSet; // 去重并保持路径顺序
 import java.util.List; // 不通过shell传递参数
+import java.util.Set; // 校验提交只包含允许路径
 import java.util.concurrent.TimeUnit; // 给Git进程设置明确超时
 import org.springframework.stereotype.Component; // 注册唯一Git执行器
 import org.slf4j.Logger; // 仅记录固定子命令和耗时诊断
@@ -102,22 +105,50 @@ public class GitExecutor { // 不提供任意命令或任意仓库参数的公�
         } // 结束写入
     } // 结束本地排除补齐
     public void onlyTargetChanged(Path target) throws IOException { // 写入之后只验证本次目标，其他用户改动不阻塞直接导入
-        String relative = relative(target); // 以字面路径确定本次唯一允许变化项
-        String output = command(List.of("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"), false); // NUL格式避免中文引号与空格歧义
-        boolean seen = false; // 必须真实检测到目标变更
-        for (String entry : output.split("\\u0000")) { // 每个状态记录独立检查
-            if (entry.length() < 4 || !entry.substring(3).equals(relative)) { // 其他路径的本地变更不影响单目标提交
-                continue; // 继续检查剩余状态项
-            } // 目标项判断结束
-            if (!(entry.startsWith(" M ") || entry.startsWith("?? ") || entry.startsWith("M  ") || entry.startsWith("MM") || entry.startsWith("A  "))) { // 目标删除、冲突或类型变化不能自动提交
-                throw new IOException("目标文档存在未提交删除或冲突"); // 需要人工确认后再导入
-            } // 目标状态限制结束
-            seen = true; // 记录已出现合法目标变更
-        } // 结束全部状态检查
-        if (!seen) { // 内容未变化时Git不会报告变更
-            throw new IOException("未检测到目标文档变更"); // 调用方回退到无需提交路径
-        } // 目标缺失检查结束
+        onlyPathsChanged(List.of(target)); // 原有单目标行为保持不变
     } // 结束单目标变化校验
+
+    public void onlyPathsChanged(Collection<Path> targets) throws IOException { // 正文与本次生成的目录索引只能产生约定变化
+        requireChanged(targets, List.of(), "目标文档存在未提交删除或冲突", "未检测到目标文档变更");
+    }
+
+    public void onlyPathsDeleted(Path deleted, Collection<Path> indexes) throws IOException { // 删除正文时可同时修改已生成的索引
+        requireChanged(indexes, List.of(deleted), "目标文档状态异常，无法提交删除", "未检测到目标删除项");
+    }
+
+    private void requireChanged(Collection<Path> normal, Collection<Path> deleted, String abnormal, String missing) throws IOException {
+        Set<String> normalExpected = new LinkedHashSet<>();
+        for (Path path : normal) {
+            normalExpected.add(relative(path));
+        }
+        Set<String> deletedExpected = new LinkedHashSet<>();
+        for (Path path : deleted) {
+            deletedExpected.add(relative(path));
+        }
+        Set<String> seenNormal = new LinkedHashSet<>();
+        Set<String> seenDeleted = new LinkedHashSet<>();
+        String output = command(List.of("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"), false); // NUL格式避免中文路径歧义
+        for (String entry : output.split("\\u0000")) { // 每个状态记录独立检查
+            if (entry.length() < 4) {
+                continue;
+            }
+            String path = entry.substring(3);
+            if (deletedExpected.contains(path)) {
+                if (!(entry.startsWith(" D ") || entry.startsWith("D  "))) {
+                    throw new IOException(abnormal);
+                }
+                seenDeleted.add(path);
+            } else if (normalExpected.contains(path)) {
+                if (!(entry.startsWith(" M ") || entry.startsWith("?? ") || entry.startsWith("M  ") || entry.startsWith("MM") || entry.startsWith("A  "))) {
+                    throw new IOException(abnormal);
+                }
+                seenNormal.add(path);
+            }
+        }
+        if (!seenNormal.containsAll(normalExpected) || !seenDeleted.containsAll(deletedExpected)) {
+            throw new IOException(missing);
+        }
+    }
     public void checkTarget(Path target) throws IOException { // 直接导入只要求目标自身没有本地未提交删除或冲突
         ensureInternalExcludes(); // 保证内部目录被本仓库本地忽略，不修改用户工作树
         baselineIfNeeded(); // 尚无提交的空仓库先建立可追溯基线
@@ -138,43 +169,60 @@ public class GitExecutor { // 不提供任意命令或任意仓库参数的公�
         } // 结束所有派生目录检查
     } // 结束单目标前置检查
     public void onlyTargetDeleted(Path target) throws IOException { // 删除之后只允许目标工作树出现删除项
-        String relative = relative(target); // 以字面路径确定本次唯一允许变化项
-        String output = command(List.of("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"), false); // NUL格式避免中文引号与空格歧义
-        boolean seen = false; // 必须真实检测到目标删除
-        for (String entry : output.split("\\u0000")) { // 每个状态记录必须独立验证
-            if (entry.length() < 4 || !entry.substring(3).equals(relative)) { // 其他路径的本地变更不影响单目标删除
-                continue; // 继续检查剩余状态项
-            } // 目标项判断结束
-            if (!entry.startsWith(" D ") && !entry.startsWith("D  ")) { // 目标删除只能来自本次操作
-                throw new IOException("目标文档状态异常，无法提交删除"); // 需要人工确认后再处理
-            } // 目标状态限制结束
-            seen = true; // 记录已出现目标删除项
-        } // 结束全部状态检查
-        if (!seen) {
-            throw new IOException("未检测到目标删除项");
-        }
+        requireChanged(List.of(), List.of(target), "目标文档状态异常，无法提交删除", "未检测到目标删除项");
     }
+    public boolean isTracked(Path target) throws IOException { // 只有已纳入版本控制的路径才能通过删除提交到 Git
+        String relative = relative(target);
+        return run(List.of("ls-files", "--error-unmatch", "--", relative)).code() == 0;
+    } // 结束版本控制检查
     public String head() throws IOException { // 允许新初始化且还没有提交的仓库
         Result result = run(List.of("rev-parse", "--verify", "HEAD")); // 只读取本仓库当前提交
         return result.code() == 0 ? result.output().trim() : null; // 空仓库以空HEAD表示
     } // 结束HEAD读取
     public String commit(Path target, String id) throws IOException { // 仅将本次目标路径加入并提交
-        String relative = relative(target); // 目标必须是vault中的安全相对路径
-        command(List.of("add", "--", relative), false); // 不允许点号或整个工作树暂存
+        return commitPaths(List.of(target), id);
+    }
+
+    public String commitPaths(Collection<Path> targets, String id) throws IOException { // 正文与派生索引进入同一个提交
+        List<String> relatives = new ArrayList<>();
+        for (Path target : targets) {
+            relatives.add(relative(target)); // 每个路径必须是vault中的安全相对路径
+        }
+        if (relatives.isEmpty()) {
+            throw new IOException("没有可提交路径");
+        }
+        List<String> add = new ArrayList<>(List.of("add", "--"));
+        add.addAll(relatives); // 不允许点号或整个工作树暂存
+        command(add, false);
         List<String> arguments = new ArrayList<>(); // 身份参数只在本次命令生效
         if (run(List.of("config", "--local", "--get", "user.name")).code() != 0 || run(List.of("config", "--local", "--get", "user.email")).code() != 0) { // 仓库没有完整本地身份时使用单次备用值
             arguments.addAll(List.of("-c", "user.name=Aice", "-c", "user.email=aice@localhost")); // 不运行git config写入用户全局配置
         } // 结束备用身份配置
-        arguments.addAll(List.of("commit", "--only", "-m", "Aice ingest " + id, "--", relative)); // 固定提交消息绑定服务器UUID且只提交自己的目标
+        arguments.addAll(List.of("commit", "--only", "-m", "Aice ingest " + id, "--")); // 固定提交消息绑定服务器UUID且只提交本次路径
+        arguments.addAll(relatives);
         command(arguments, false); // 提交失败必须交给上层恢复原文件
         return command(List.of("rev-parse", "--verify", "HEAD"), false).trim(); // 返回实际生效的Git提交编号
     } // 结束目标提交
     public void unstage(Path target, String originalHead) throws IOException { // 失败时只撤销自己的目标暂存
-        String relative = relative(target); // 再验证待清理的单一路径
+        unstagePaths(List.of(target), originalHead);
+    }
+
+    public void unstagePaths(Collection<Path> targets, String originalHead) throws IOException { // 失败时只撤销本次目标与索引暂存
+        List<String> relatives = new ArrayList<>();
+        for (Path target : targets) {
+            relatives.add(relative(target));
+        }
+        if (relatives.isEmpty()) {
+            return;
+        }
         if (originalHead == null) { // 空仓库没有可恢复的HEAD条目
-            command(List.of("rm", "--cached", "--ignore-unmatch", "--", relative), false); // 只清除自己新加的索引项且保留文件
+            List<String> args = new ArrayList<>(List.of("rm", "--cached", "--ignore-unmatch", "--"));
+            args.addAll(relatives);
+            command(args, false); // 只清除自己新加的索引项且保留文件
         } else { // 已有仓库只将目标索引恢复到此前HEAD
-            command(List.of("reset", "-q", originalHead, "--", relative), false); // 绝不执行hard reset或清理其他路径
+            List<String> args = new ArrayList<>(List.of("reset", "-q", originalHead, "--"));
+            args.addAll(relatives);
+            command(args, false); // 绝不执行hard reset或清理其他路径
         } // 结束初始仓库分支
     } // 结束单目标暂存撤销
     public String recover(StagedIngest row, Path target) throws IOException { // 数据库失败后以Git对象本身证明已生效提交
@@ -184,8 +232,23 @@ public class GitExecutor { // 不提供任意命令或任意仓库参数的公�
                 continue; // 忽略非Git对象编号
             } // 结束提交编号检查
             String message = command(List.of("show", "-s", "--format=%s", commit), false).trim(); // 再精确检查提交主题避免部分匹配
-            String changed = command(List.of("diff-tree", "--root", "--no-commit-id", "--name-only", "-r", commit), false).trim(); // 证明该提交只改动约定目标
-            if (message.equals("Aice ingest " + row.id()) && changed.equals(relative(target)) && run(List.of("merge-base", "--is-ancestor", commit, "HEAD")).code() == 0) { // 只恢复当前分支已包含的本次唯一目标提交
+            String relativeTarget = relative(target);
+            String rawChanged = command(List.of("diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", commit), false); // 证明该提交只改动目标与派生索引
+            Set<String> changed = new LinkedHashSet<>();
+            for (String path : rawChanged.split("\\u0000")) {
+                if (!path.isBlank()) {
+                    changed.add(path);
+                }
+            }
+            Set<String> allowed = new LinkedHashSet<>();
+            allowed.add(relativeTarget);
+            int slash = relativeTarget.lastIndexOf('/');
+            while (slash > 0) { // 同一空间的当前目录及所有父目录 index.md
+                allowed.add(relativeTarget.substring(0, slash) + "/index.md");
+                slash = relativeTarget.lastIndexOf('/', slash - 1);
+            }
+            boolean onlyAllowed = !changed.isEmpty() && changed.contains(relativeTarget) && allowed.containsAll(changed);
+            if (message.equals("Aice ingest " + row.id()) && onlyAllowed && run(List.of("merge-base", "--is-ancestor", commit, "HEAD")).code() == 0) { // 只恢复当前分支已包含的本次提交
                 Result content = run(List.of("show", commit + ":" + relative(target))); // 从Git对象读取真实提交正文
                 Result latest = run(List.of("show", "HEAD:" + relative(target))); // 恢复不得把更晚提交的文档摘要回退成旧版本
                 if (content.code() == 0 && latest.code() == 0 && row.contentHash().equals(IngestPaths.hash(content.bytes())) && row.contentHash().equals(IngestPaths.hash(latest.bytes()))) { // 提交证据与当前分支目标正文必须同时匹配数据库摘要
@@ -217,7 +280,7 @@ public class GitExecutor { // 不提供任意命令或任意仓库参数的公�
         } // 结束输出解码
     } // 结束进程结果类型
     private static String operation(List<String> arguments) { // 日志操作名称只允许内部固定枚举
-        java.util.Set<String> names = java.util.Set.of("status", "check-ignore", "rev-parse", "add", "config", "commit", "rm", "reset", "log", "show", "diff-tree", "merge-base"); // 不把任何动态路径识别为日志字段
+        java.util.Set<String> names = java.util.Set.of("status", "check-ignore", "rev-parse", "add", "config", "commit", "rm", "reset", "log", "show", "diff-tree", "merge-base", "ls-files"); // 不把任何动态路径识别为日志字段
         int index = 0; // 备用身份可能在子命令前加入固定配置项
         while (index < arguments.size() && arguments.get(index).equals("-c")) { // 跳过明确的单次配置键值对
             index += 2; // 配置值永远不写日志

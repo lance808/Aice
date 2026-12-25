@@ -2,6 +2,9 @@ package com.aice.gateway.auth; // 包声明：认证模块中的请求用户上�
 
 import com.aice.gateway.common.HttpException; // 引入统一未认证异常
 import jakarta.servlet.http.HttpServletRequest; // 引入请求对象以保存请求级身份
+import java.util.Collections; // 引入不可变映射包装
+import java.util.LinkedHashMap; // 保留授权空间顺序
+import java.util.Map; // 保存按空间分配的权限
 
 public final class UserContext { // 提供不依赖线程局部变量的请求身份工具
 
@@ -10,6 +13,18 @@ public final class UserContext { // 提供不依赖线程局部变量的请求�
     private static final String SPACE_ATTRIBUTE = UserContext.class.getName() + ".space"; // 保存密钥绑定的逻辑空间
     private static final String SCOPE_ATTRIBUTE = UserContext.class.getName() + ".scope"; // 保存密钥允许的权限档位
     private static final String CAPABILITIES_ATTRIBUTE = UserContext.class.getName() + ".capabilities"; // 保存工具声明的细粒度能力
+    private static final String SPACE_GRANTS_ATTRIBUTE = UserContext.class.getName() + ".spaceGrants"; // 保存按空间拆分的最小权限
+
+    public record SpaceGrant(String space, boolean canRead, boolean canWrite, boolean canDelete) { // 单个空间的稳定权限快照
+        public boolean permits(String requiredScope) { // 统一解释读取、写入与删除的包含关系
+            return switch (requiredScope) {
+                case "read" -> canRead || canWrite || canDelete;
+                case "write" -> canWrite || canDelete;
+                case "delete" -> canDelete;
+                default -> false;
+            };
+        } // 结束权限判断
+    } // 结束空间权限记录
 
     private UserContext() { // 隐藏构造器以明确静态工具用途
     } // 私有构造器结束
@@ -50,11 +65,30 @@ public final class UserContext { // 提供不依赖线程局部变量的请求�
         return value instanceof String capabilities ? capabilities : null; // 普通 Key 返回空值
     } // 认证能力读取结束
 
+    public static Map<String, SpaceGrant> spaceGrants(HttpServletRequest request) { // 读取按空间权限；旧令牌返回空映射
+        Object value = request.getAttribute(SPACE_GRANTS_ATTRIBUTE); // 读取认证阶段写入的可信映射
+        if (!(value instanceof Map<?, ?> map)) { // 普通 Key 与登录令牌没有按空间拆分
+            return Map.of();
+        } // 结束映射类型检查
+        Map<String, SpaceGrant> grants = new LinkedHashMap<>();
+        map.forEach((space, grant) -> {
+            if (space instanceof String id && grant instanceof SpaceGrant item) {
+                grants.put(id, item);
+            }
+        });
+        return Collections.unmodifiableMap(grants);
+    } // 按空间权限读取结束
+
     public static void setKey(HttpServletRequest request, long keyId, String space, String scope) { // 兼容只带粗粒度档位的内部调用
         setKey(request, keyId, space, scope, null); // 缺少工具能力时退化为空能力集合
     } // 兼容重载结束
 
     public static void setKey(HttpServletRequest request, long keyId, String space, String scope, String capabilities) { // 在用户身份已建立后补充经过验证的密钥授权
+        setKey(request, keyId, space, scope, capabilities, Map.of());
+    } // 结束兼容重载
+
+    public static void setKey(HttpServletRequest request, long keyId, String space, String scope, String capabilities,
+            Map<String, SpaceGrant> spaceGrants) { // 写入完整认证上下文
         currentId(request); // 要求密钥授权始终依附于已经认证的用户身份
         if (keyId <= 0 || space == null || space.isBlank() || !("read".equals(scope) || "write".equals(scope))) { // 防止内部调用写入不完整或非法密钥身份
             throw new IllegalArgumentException("密钥上下文参数不合法"); // 只提示内部参数错误而不输出实际输入
@@ -63,6 +97,7 @@ public final class UserContext { // 提供不依赖线程局部变量的请求�
         request.setAttribute(SPACE_ATTRIBUTE, space); // 将逻辑空间绑定到当前请求
         request.setAttribute(SCOPE_ATTRIBUTE, scope); // 将权限档位绑定到当前请求
         request.setAttribute(CAPABILITIES_ATTRIBUTE, capabilities == null ? "" : capabilities); // 保存工具声明的细粒度能力
+        request.setAttribute(SPACE_GRANTS_ATTRIBUTE, spaceGrants == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(spaceGrants))); // 保存不可变空间权限
     } // 密钥授权写入结束
 
     public static void clear(HttpServletRequest request) { // 显式清理全部请求身份与授权
@@ -71,5 +106,6 @@ public final class UserContext { // 提供不依赖线程局部变量的请求�
         request.removeAttribute(SPACE_ATTRIBUTE); // 清除密钥绑定的空间
         request.removeAttribute(SCOPE_ATTRIBUTE); // 清除密钥的权限档位
         request.removeAttribute(CAPABILITIES_ATTRIBUTE); // 清除工具能力声明
+        request.removeAttribute(SPACE_GRANTS_ATTRIBUTE); // 清除按空间最小权限
     } // 请求身份清理结束
 } // 用户上下文工具结束

@@ -274,18 +274,44 @@ API Key 在原有接口之外新增三类只读能力，正文与管理面仍仅
 
 - `GET /v1/ingest` 与 `GET /v1/ingest/{id}`：返回当前 Key 自己提交的 `STAGED/COMMITTED/REJECTED/CONFLICT` 元数据，字段不含 `beforeContent`、`afterContent` 与 `diff`；其他 Key 或不存在统一 `404 40471`。<!-- 审批结果可见但不泄露正文 -->
 - `GET /v1/vault/hash?space=personal&path=个人/笔记.md`：返回 `path`、`exists`、`hash`，不返回正文；新文件 `exists=false` 且 `hash=null`，用于 `POST /v1/ingest` 的 `baseHash`。<!-- 解决更新已有文档拿不到基线 -->
-- `POST /mcp`：JSON-RPC 2.0，接受 JWT 或 `X-API-Key`；支持 `initialize`、`ping`、`tools/list`、`tools/call`，通知类请求返回 202。工具为 `aice_search`、`aice_document_hash`、`aice_ingest`、`aice_ingest_status`，失败以 `isError=true` 的文本返回。<!-- 最小 MCP 服务端 -->
+- `POST /mcp`：JSON-RPC 2.0，接受 JWT、`X-API-Key`，以及只配置了 `Authorization` 字段的客户端所使用的 `Authorization: Bearer <API Key>`；Bearer 形式的 Key 仅对 `/mcp` 生效，不能进入版本化管理接口。支持 `initialize`、`ping`、`tools/list`、`tools/call`，通知类请求返回 202。工具为 `aice_whoami`、`aice_search`、`aice_list_tree`、`aice_document_hash`、`aice_get_document`、`aice_ingest`、`aice_ingest_status`，失败以 `isError=true` 的文本返回。<!-- 最小 MCP 服务端并兼容客户端认证头 -->
 
-空间绑定允许 `"*"`：表示该 Key 可访问所有**配置白名单内**的空间；单空间 Key 仍不能跨空间。工具能力只接受 `read`、`write`、`delete`，`sql/script/network` 返回 `400 40001`；`DELETE` 操作要求显式的 `delete` 能力，只有 `write` 的 Key 提交删除返回 `403`。工具令牌的 `rateLimitPerMin` 现在换算为令牌桶补充速度（十秒突发），普通 Key 继续使用 `aice.api-key.rate-limit.*`。<!-- 说明空间、能力与限流语义 -->
+空间绑定允许旧格式 `"*"`（全部配置白名单）或单空间，也支持 `spacePermissions:[{"space":"规范","caps":["read","delete"]},{"space":"personal","caps":["write"]}]` 按空间最小授权（`api_key_space` 表，随旧库自动建表迁移）；未列出的空间拒绝访问，权限更新全量替换，轮换令牌保留授权，空间重命名/删除同步迁移/清理授权。工具能力只接受 `read`、`write`、`delete`，`sql/script/network` 返回 `400 40001`；写入隐含读取，删除沿用高危写入子集。`DELETE` 操作要求目标空间显式 `delete` 能力，只有 `write` 的 Key 提交删除返回 `403`。工具令牌的 `rateLimitPerMin` 现在换算为令牌桶补充速度（十秒突发），普通 Key 继续使用 `aice.api-key.rate-limit.*`。<!-- 说明空间、能力与限流语义 -->
+
+`aice_whoami` 无参数，返回 `authType`、`binding`（`space`/`scope`/`capabilities`）、`defaultSpace` 和 `spaces:[{id,name,read,write,delete}]`；只列当前凭据实际获准的空间。`aice_search`、`aice_list_tree`、`aice_document_hash`、`aice_get_document`、`aice_ingest` 和 `aice_ingest_status` 的 schema 都声明可选 `space`：单空间 Key 省略时回退绑定；多空间 Key 读取省略时只有获准 personal 才默认该空间，否则要求显式传入；多空间 Key 写入/删除省略返回 `400 40480`（文本以 `SPACE_REQUIRED` 开头），不会隐式写入 personal。成功结果回显解析后的 `space`（列表类工具还带 `spaceSource`；暂存状态带记录自身的 `space`）。`aice_list_tree` 只读，支持 `folder`、`depth`（0–10，默认 3）、`includeIndexes`、`limit`（1–500，默认 200）、`after`；返回 `entries`（`path`、`type`、`title`、`summary`、`updatedAt`、文件夹 `hasIndex` 或文件 `sizeBytes`）、`count`、`total`、`truncated`、`nextAfter`，跳过隐藏项、符号链接和内部目录，单次扫描最多 5000 项。<!-- 身份、空间解析与目录枚举 -->
 
 `GET /v1/vault/document` 已对 `read` Key 开放（仍在 2 MiB 上限与路径边界内，并记录审计），但 `GET /v1/vault/tree` 继续仅限 JWT。<!-- 整篇正文读取边界 -->
 
 结构化只读不开放任意 SQL：`GET /v1/data/overview` 返回当前空间文档数、自己提交的状态计数与最近更新时间；`GET /v1/data/documents` 返回文档路径、状态与摘要；`GET /v1/data/pending` 返回自己提交的脱敏审批状态。全部仅返回本人、绑定空间字段。<!-- SQL 能力的受控替代 -->
 ## 空间、Git 与目录索引 <!-- 第 9 周：管理面补充 -->
 
-- PATCH /v1/spaces/{space}（仅 JWT）：重命名自动发现空间，目录移动后级联 doc/staged_ingest/conversation/index_task/document_meta/api_key，并排队重建索引；配置型空间返回 400。
+- PATCH /v1/spaces/{space}（仅 JWT）：重命名自动发现空间，目录移动后级联 doc/staged_ingest/conversation/index_task/document_meta/api_key 与 `api_key_space`，刷新自动生成的根索引并排队重建索引；配置型空间返回 400。
 - DELETE /v1/spaces/{space}?confirm=（仅 JWT）：只允许删除空目录或仅含 index.md 的空间；personal、仍被工具绑定、非空或确认名不符分别返回 400/409。
 - GET/POST /v1/git/status|log|commit|push|pull（仅 JWT）：固定参数执行 Git，commit 使用 dd -A，push 要求 upstream，pull 仅 --ff-only；不接受 force、任意远程或分支参数。
+- 人工删除文档、空目录或空空间后，先把删除及其自动索引变化形成一个本地 Git 提交，再尽力推送到当前 upstream（包括此前尚未推送的本地提交）；推送失败不回滚已经生效的删除，响应通过 `commitHash`、`pushed`、`syncStatus`（`PUSHED`/`NO_UPSTREAM`/`FAILED`/`NO_CHANGES`/`LOCAL_ONLY`）与 `syncMessage` 告知结果，前端提示“已同步到云端”或失败原因。`POST /v1/git/pull` 成功时返回 `pulled`（实际快进的提交数），本地领先或已是最新时为 0，不会重建已推送删除的文档。<!-- 删除同步与拉取语义 -->
 - GET/POST /v1/git/remote、PUT/DELETE /v1/git/remote/{name}、POST /v1/git/remote/{name}/test、POST /v1/git/upstream（仅 JWT）：支持多个远程；地址只接受 https/ssh/git/file、user@host:path 或本地绝对路径，拒绝内嵌用户名密码与控制字符；凭据交给系统 Git 凭证管理器；test 只执行 ls-remote --heads。
 - GET /v1/vault/reveal（仅 JWT）：在资源管理器中定位授权空间内的文档。
-- 目录 index.md 由程序按 <!-- auto-index --> 标记自动生成路由表；手写索引不覆盖；GET /v1/documents 默认隐藏，includeIndex=true 显示。
+- 目录统一使用 `index.md`（带 `<!-- auto-index -->` 标记），`IngestPaths.markdown()` 对 `index.md` 与旧 `_index.md` 都校验三个 frontmatter 字段；旧 `_index.md` 仅兼容读取/暂存，不再生成。手写索引（无自动标记）不覆盖；GET /v1/documents 默认隐藏，includeIndex=true 显示。新建目录、删除目录后立即刷新指定目录及父级；正文**通过审批提交**、人工直接导入或直接删除时，在持有提交锁并写入正文之后、创建 Git 提交之前刷新所在目录及所有父级索引，并把正文/删除与本次变化的索引放进同一个 Git 提交；Git 失败时正文与索引一起回滚，Git 已成功则不再回滚。自动索引保留已有摘要/tags 与未变化的行，正文提交成功后无需另跑刷新。<!-- 索引规则与刷新时机 -->
+
+## Git 初始化与推送凭据 <!-- 第 9 周：补齐仓库创建与推送认证 -->
+
+以下路由全部仅接受 JWT，API Key 一律 `403 40301`；路径固定为 `aice.vault.path`，不接受客户端指定目录。<!-- 说明权限与作用域 -->
+
+- `POST /v1/git/init`：只在尚未初始化时执行 `git init --initial-branch=main`，随后补齐 `.git/info/exclude` 的 `pending/`、`conflicts/`、`.index/`；不自动提交现有文件。已有普通 `.git` 返回 `409 40901`，非普通 `.git`（文件或链接）同样拒绝。<!-- 只初始化不提交 -->
+- `GET /v1/git/status` 增加 `initialized` 字段；未初始化时返回空工作区外壳（`branch=未初始化`），不执行任何 Git 子命令。<!-- 空目录也能安全展示 -->
+- `GET /v1/git/credentials`：返回 `https.helper`（系统助手名称或 null）、`https.saved`、`https.host`、`https.username` 与 `ssh.keyExists/configured/keyPath/publicKey`；已保存的 HTTPS 凭据只回显是否存在与用户名（截至 `origin` 的 HTTP(S) 主机，`git credential fill` 以非交互方式只读探测），密码与私钥永不返回。<!-- 只暴露状态、用户名与公钥 -->
+- `POST /v1/git/credentials/https`：请求体 `{remote?, username, password}`，默认远程 `origin`；字段拒绝控制字符与超长值，远程必须是 HTTP(S)。密码仅通过标准输入交给 `git credential approve`，由系统 Git 凭据管理器保存；Aice 不写数据库、不写文件、不记录日志与审计正文。未配置 helper 或远程不是 HTTP(S) 返回 `400`。<!-- 凭据一次性转交系统助手 -->
+- `POST /v1/git/credentials/https/revoke`：请求体 `{remote?, username?}`，调用 `git credential reject` 请求系统助手清除；清除按用户名匹配，未填用户名时由助手按主机处理。<!-- 清除由系统助手执行 -->
+- `POST /v1/git/credentials/ssh`：在 `runtime/git-ssh/`（可用 `aice.git.ssh-dir` 覆盖）生成 ed25519，只设置本仓库的 `core.sshCommand`（`IdentitiesOnly=yes`、`StrictHostKeyChecking=accept-new`），返回公钥供粘贴到远程仓库；已存在返回 `409`，未初始化仓库返回 `409`。<!-- 密钥只绑定本仓库 -->
+- `DELETE /v1/git/credentials/ssh`：删除本应用生成的私钥与公钥，并移除仓库级 `core.sshCommand`；删除前需要界面二次确认。<!-- 管理本应用生成的密钥 -->
+
+安全边界：私钥路径为应用数据根下的 `runtime/git-ssh`，Windows 下生成后用 `icacls` 移除继承并只给当前用户完全控制；HTTPS 密码不进入审计、日志或响应，接口只回显助手名称与掩码式状态。<!-- 说明凭据与私钥的落点 -->
+
+## 工具接入管理 <!-- 工具开关、删除与最近调用 -->
+
+工具管理接口均只接受 JWT，普通 API Key 与工具令牌访问返回 `403 40301`。桌面来源的跨域预检已允许 `PATCH`，工具开关不再出现 `Failed to fetch`。<!-- 管理面与跨域边界 -->
+
+- `PATCH /v1/tools/{id}`：请求体 `{status}`，取 `connected`、`paused` 或 `disconnected`；暂停或断开的工具令牌立即无法调用 `/mcp`（返回 `401`），重新启用后恢复，不必轮换令牌。<!-- 开关立即生效 -->
+- `DELETE /v1/tools/{id}`：永久删除当前用户的工具，同时吊销其全部 `api_key`、清理能力配置；已产生的 `tool_call` 调用历史继续保留并显示为“已删除工具”，重复删除或删除他人工具返回 `404 40401`。<!-- 删除与审计保留 -->
+- `GET /v1/tools/calls?toolId=&page=1&size=20`：返回 `total` 与按时间倒序的 `items`，字段为 `tool`、`capability`、`target`、`durationMs`、`result`（`SUCCESS`/`PENDING`/`FAIL`）和 `at`。每次 `/mcp` 的 `tools/call` 都会记录一行：`aice_whoami`、`aice_search`、`aice_list_tree`、`aice_document_hash`、`aice_get_document`、`aice_ingest_status` 记为 `read`，`aice_ingest` 按操作记为 `write`/`delete`，成功的 `aice_ingest` 记为 `PENDING`，权限拒绝、参数错误与未知工具记为 `FAIL`。目标只保存工具参数摘要（最长 200 字），不保存正文。<!-- 最近调用的来源 -->
+- `GET /v1/tools/stats`：近 24 小时的 `calls`、`tools` 与 `errorRate`，随真实调用记录更新。<!-- 顶部统计 -->

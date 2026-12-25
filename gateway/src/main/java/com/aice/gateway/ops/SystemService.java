@@ -270,7 +270,21 @@ public class SystemService {
                 throw new HttpException(400, 40001, "未知设置项：" + entry.getKey());
             }
             String value = String.valueOf(entry.getValue() == null ? "" : entry.getValue());
-            if (value.length() > 500) {
+            if (RuntimeSettings.CHAT_PERMISSION.equals(entry.getKey()) && !Set.of("read", "write").contains(value)) {
+                throw new HttpException(400, 40001, "问答权限只能为 read 或 write"); // 只允许真实实现的两档能力
+            }
+            if (RuntimeSettings.JWT_TTL.equals(entry.getKey())) {
+                try { // 会话有效期必须是明确整数秒
+                    long seconds = Long.parseLong(value.trim()); // 解析保存值
+                    if (seconds < RuntimeSettings.MIN_JWT_TTL || seconds > RuntimeSettings.MAX_JWT_TTL) { // 与读取侧共同约束区间
+                        throw new NumberFormatException(); // 统一走参数错误分支
+                    }
+                } catch (NumberFormatException error) {
+                    throw new HttpException(400, 40001, "会话有效期必须是 300 到 2592000 之间的整数秒"); // 不保存不可用配置
+                }
+            }
+            int limit = RuntimeSettings.CHAT_PROMPT.equals(entry.getKey()) ? RuntimeSettings.MAX_PROMPT_CHARS : 500; // 提示词允许更长正文
+            if (value.length() > limit) {
                 throw new HttpException(400, 40001, "设置值过长");
             }
             jdbc.update("INSERT INTO app_setting(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at", entry.getKey(), value, Instant.now().toString());
@@ -308,6 +322,8 @@ public class SystemService {
         values.put("security.auditRetention", "180");
         values.put("security.requireApproval", "true");
         values.put("security.apiAccess", "true");
+        values.put("chat.permission", "read");
+        values.put("chat.systemPrompt", "");
         return values;
     }
 

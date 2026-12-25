@@ -49,51 +49,68 @@ public class IngestController { // 外部Key只能暂存且永远不可批准
         String space = body == null ? "" : body.space(); // 即使参数为空也有安全审计空间
         return audited(request, space, "stage", 201, () -> { // 记录权限失败、参数错误与落盘结果
             scopes.require(request, space, "write"); // 正文中的空间必须再次验证
-            if (body.clientId() == null || body.clientId().isBlank() || body.clientId().length() > 200 || body.baseHash() != null && !body.baseHash().isEmpty() && !body.baseHash().matches("[0-9a-f]{64}")) { // 客户端标识有限且hash只允许精确规范SHA256
-                throw new IllegalArgumentException("clientId必填且最多200字，baseHash必须为空或SHA256"); // 不回显正文和任意标识
-            } // 结束请求字段校验
-            Path target = paths.target(space, body.targetPath()); // 校验相对md路径、隐藏目录与所有链接
-            IngestPaths.markdown(body.targetPath(), body.content()); // 验证正文和索引导航格式
-            String operation = body.operation() == null || body.operation().isBlank() ? "WRITE" : body.operation().toUpperCase(java.util.Locale.ROOT); // 操作类型决定风险
-            if (!java.util.Set.of("WRITE", "DELETE", "CONFIG").contains(operation)) { // 只允许明确操作类型
-                throw new IllegalArgumentException("operation必须为WRITE、DELETE或CONFIG");
-            }
+            String operation = operation(body); // 先归一化操作类型供删除能力与风险判断
             if ("DELETE".equals(operation)) { // 删除与写入拆分为不同能力
                 scopes.require(request, space, "delete"); // 只有显式 delete 能力的工具 Key 才能提交删除
             }
-            String risk = "DELETE".equals(operation) ? "HIGH" : java.nio.file.Files.exists(target, java.nio.file.LinkOption.NOFOLLOW_LINKS) ? "MEDIUM" : "LOW"; // 后端推导风险等级
             String sourceType = UserContext.keyId(request) == null ? "HUMAN" : "TOOL"; // 来源由认证方式决定
-            long user = UserContext.currentId(request); // owner仅来自认证上下文
-            String hash = IngestPaths.hash(body.content()); // 数据库只保存候选正文摘要
-            Long duplicate = documents.duplicate(user, space, body.targetPath(), hash); // 只检查同一实际路径的已提交内容
-            try { // 文件读取和原子暂存失败都返回明确服务器错误
-                if (duplicate != null && Files.isRegularFile(target, java.nio.file.LinkOption.NOFOLLOW_LINKS) && hash.equals(IngestPaths.hash(Files.readAllBytes(target)))) { // 数据库与真实正文必须同时证明去重
-                    return ResponseEntity.status(201).body(ApiResponse.ok(Map.<String, Object>of("status", "DEDUPLICATED", "docId", duplicate))); // 同一路径无需重复审批或重复Git提交
-                } // 结束已提交去重分支
-                String id = UUID.randomUUID().toString(); // 客户端无法指定磁盘文件名与暂存主键
-                StagedIngest row; // 数据库和JSON必须同时成功才能返回已暂存
-                try { // DB提交失败时清除本次已落盘的孤立JSON
-                    row = documents.stage(id, user, UserContext.keyId(request), body.clientId(), space, body.targetPath(), body.baseHash(), hash, body.reason(), risk, operation, sourceType, staged -> { // 短事务绑定数据库分配docId
-                        try { // Consumer内以非受检异常传播文件失败
-                            pending.write(new PendingStore.Payload(id, user, UserContext.keyId(request), body.clientId(), space, body.targetPath(), body.baseHash(), hash, staged.docId(), body.content())); // 在数据库提交前完整原子落盘正文
-                        } catch (IOException error) { // 文件失败必须使数据库事务回滚
-                            throw new UncheckedIOException(error); // 不吞掉正文落盘失败
-                        } // 结束文件写入错误处理
-                    }); // 结束数据库与JSON共同暂存
-                } catch (RuntimeException failure) { // 数据库提交失败不保留无主JSON
-                    try { // 清理失败作为附加异常而不覆盖原始失败
-                        pending.delete(id); // 只删除本次生成并已核验的UUID文件
-                    } catch (IOException cleanup) { // 权限或文件系统异常同样可见
-                        failure.addSuppressed(cleanup); // 保留补偿失败供日志定位
-                    } // 结束清理异常处理
-                    throw failure; // 保持数据库失败语义
-                } // 结束暂存事务失败补偿
-                return ResponseEntity.status(201).body(ApiResponse.ok(CommitterService.result(row, "STAGED", null, false))); // 只有磁盘和数据库均成功才响应201
-            } catch (IOException | UncheckedIOException error) { // 不向客户端披露真实目录和原文
-                throw new HttpException(500, 50072, "暂存文件保存失败"); // 文件失败不可伪造已暂存成功
-            } // 结束暂存文件异常处理
+            return stageCore(UserContext.currentId(request), UserContext.keyId(request), body, space, operation, sourceType); // 共享暂存实现
         }); // 结束stage审计包装
     } // 结束暂存端点
+
+    public ResponseEntity<ApiResponse<Map<String, Object>>> stageForAssistant(long userId, String space, IngestRequest body) { // 内置问答在网关内以当前登录用户身份提交候选
+        return auditedAs(userId, space, "assistant_stage", 201, () -> { // 与外部写入共用同一暂存、审计与人工审批边界
+            scopes.requireTrusted(space, "write"); // 只要求目标空间在配置白名单内且具备写档位
+            if (body == null || !space.equals(body.space())) { // 内部调用不能借请求字段改换空间
+                throw new IllegalArgumentException("问答提交的空间与请求不一致"); // 不扩大当前问答的空间边界
+            } // 空间一致性检查结束
+            return stageCore(userId, null, body, space, "WRITE", "ASSISTANT"); // 内置问答只提交新增或更新候选
+        }); // 结束内置问答提交审计
+    } // 结束内置问答提交入口
+
+    private static String operation(IngestRequest body) { // 归一化操作类型且不信任客户端大小写
+        return body == null || body.operation() == null || body.operation().isBlank() ? "WRITE" : body.operation().toUpperCase(java.util.Locale.ROOT); // 缺省为新增或更新
+    } // 操作类型归一化结束
+
+    private ResponseEntity<ApiResponse<Map<String, Object>>> stageCore(long user, Long keyId, IngestRequest body, String space, String operation, String sourceType) { // 已完成权限判断的共享暂存实现
+        if (body.clientId() == null || body.clientId().isBlank() || body.clientId().length() > 200 || body.baseHash() != null && !body.baseHash().isEmpty() && !body.baseHash().matches("[0-9a-f]{64}")) { // 客户端标识有限且hash只允许精确规范SHA256
+            throw new IllegalArgumentException("clientId必填且最多200字，baseHash必须为空或SHA256"); // 不回显正文和任意标识
+        } // 结束请求字段校验
+        if (!java.util.Set.of("WRITE", "DELETE", "CONFIG").contains(operation)) { // 只允许明确操作类型
+            throw new IllegalArgumentException("operation必须为WRITE、DELETE或CONFIG");
+        }
+        Path target = paths.target(space, body.targetPath()); // 校验相对md路径、隐藏目录与所有链接
+        IngestPaths.markdown(body.targetPath(), body.content()); // 验证正文和索引导航格式
+        String risk = "DELETE".equals(operation) ? "HIGH" : java.nio.file.Files.exists(target, java.nio.file.LinkOption.NOFOLLOW_LINKS) ? "MEDIUM" : "LOW"; // 后端推导风险等级
+        String hash = IngestPaths.hash(body.content()); // 数据库只保存候选正文摘要
+        Long duplicate = documents.duplicate(user, space, body.targetPath(), hash); // 只检查同一实际路径的已提交内容
+        try { // 文件读取和原子暂存失败都返回明确服务器错误
+            if (duplicate != null && Files.isRegularFile(target, java.nio.file.LinkOption.NOFOLLOW_LINKS) && hash.equals(IngestPaths.hash(Files.readAllBytes(target)))) { // 数据库与真实正文必须同时证明去重
+                return ResponseEntity.status(201).body(ApiResponse.ok(Map.<String, Object>of("status", "DEDUPLICATED", "docId", duplicate))); // 同一路径无需重复审批或重复Git提交
+            } // 结束已提交去重分支
+            String id = UUID.randomUUID().toString(); // 客户端无法指定磁盘文件名与暂存主键
+            StagedIngest row; // 数据库和JSON必须同时成功才能返回已暂存
+            try { // DB提交失败时清除本次已落盘的孤立JSON
+                row = documents.stage(id, user, keyId, body.clientId(), space, body.targetPath(), body.baseHash(), hash, body.reason(), risk, operation, sourceType, staged -> { // 短事务绑定数据库分配docId
+                    try { // Consumer内以非受检异常传播文件失败
+                        pending.write(new PendingStore.Payload(id, user, keyId, body.clientId(), space, body.targetPath(), body.baseHash(), hash, staged.docId(), body.content())); // 在数据库提交前完整原子落盘正文
+                    } catch (IOException error) { // 文件失败必须使数据库事务回滚
+                        throw new UncheckedIOException(error); // 不吞掉正文落盘失败
+                    } // 结束文件写入错误处理
+                }); // 结束数据库与JSON共同暂存
+            } catch (RuntimeException failure) { // 数据库提交失败不保留无主JSON
+                try { // 清理失败作为附加异常而不覆盖原始失败
+                    pending.delete(id); // 只删除本次生成并已核验的UUID文件
+                } catch (IOException cleanup) { // 权限或文件系统异常同样可见
+                    failure.addSuppressed(cleanup); // 保留补偿失败供日志定位
+                } // 结束清理异常处理
+                throw failure; // 保持数据库失败语义
+            } // 结束暂存事务失败补偿
+            return ResponseEntity.status(201).body(ApiResponse.ok(CommitterService.result(row, "STAGED", null, false))); // 只有磁盘和数据库均成功才响应201
+        } catch (IOException | UncheckedIOException error) { // 不向客户端披露真实目录和原文
+            throw new HttpException(500, 50072, "暂存文件保存失败"); // 文件失败不可伪造已暂存成功
+        } // 结束暂存文件异常处理
+    } // 结束共享暂存实现
     @GetMapping("/v1/ingest") // 外部 AI 查询自己提交的审批状态列表，永不含正文
     public ApiResponse<List<Map<String, Object>>> statusList(HttpServletRequest request) { // 仅返回脱敏元数据
         long user = UserContext.currentId(request); // 身份只来自认证上下文
@@ -269,4 +286,22 @@ public class IngestController { // 外部Key只能暂存且永远不可批准
             audit.recordIngest(user, UserContext.keyId(request), recordedSpace, operation, status, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start), status == success ? 1 : 0); // 异步失败由现有AuditService计数和日志保留
         } // 结束统一审计路径
     } // 结束审计包装
+
+    private <T> T auditedAs(long user, String space, String operation, int success, Supplier<T> action) { // 内部可信身份沿用同一审计语义
+        long start = System.nanoTime(); // 使用单调时钟计算耗时
+        int status = 500; // 未知失败默认是服务器错误
+        try { // 正常与所有异常共享最终审计路径
+            T value = action.get(); // 执行已授权业务
+            status = success; // 成功才标记规定HTTP结果
+            return value; // 保持与外部入口一致的响应对象
+        } catch (HttpException error) { // 授权与冲突保留实际状态
+            status = error.getStatus(); // 记录最终HTTP状态
+            throw error; // 不吞掉任何业务失败
+        } catch (IllegalArgumentException error) { // 参数错误映射与全局处理器一致
+            status = 400; // 非法Markdown和字段均为400
+            throw error; // 返回参数错误而非成功
+        } finally { // 不把原始正文或提示词写入审计
+            audit.recordIngest(user, null, space == null ? "" : space, operation, status, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start), status == success ? 1 : 0); // 与外部来源使用同一统计表
+        } // 结束内部审计路径
+    } // 结束内部审计包装
 } // 结束暂存与人工审批控制器

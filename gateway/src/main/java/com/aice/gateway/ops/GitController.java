@@ -18,9 +18,11 @@ import org.springframework.web.bind.annotation.RestController; // 控制器
 @RestController // 仅 JWT 可控制仓库写操作
 public class GitController {
     private final GitControlService git; // 固定命令服务
+    private final GitCredentialService credentials; // 推送凭据与 SSH 密钥服务
 
-    public GitController(GitControlService git) {
+    public GitController(GitControlService git, GitCredentialService credentials) {
         this.git = git;
+        this.credentials = credentials;
     }
 
     @GetMapping("/v1/git/status") // 分支、远程、ahead/behind 与工作区变更
@@ -103,6 +105,48 @@ public class GitController {
         return ApiResponse.ok(git.setUpstream(userId, body.remote(), body.branch()));
     }
 
+    @PostMapping("/v1/git/init") // 只初始化已配置的记忆树目录
+    public ApiResponse<Map<String, Object>> init(HttpServletRequest request) {
+        long userId = user(request);
+        return ApiResponse.ok(git.initRepository(userId));
+    }
+
+    @GetMapping("/v1/git/credentials") // 凭据助手与 SSH 密钥状态
+    public ApiResponse<Map<String, Object>> credentialStatus(HttpServletRequest request) {
+        user(request);
+        return ApiResponse.ok(credentials.status());
+    }
+
+    @PostMapping("/v1/git/credentials/https") // 一次性交给系统 Git 助手
+    public ApiResponse<Map<String, Object>> saveHttps(HttpServletRequest request,
+            @RequestBody(required = false) HttpsCredentialRequest body) {
+        long userId = user(request);
+        if (body == null) {
+            throw new HttpException(400, 40001, "username 与 password 必填");
+        }
+        return ApiResponse.ok(credentials.saveHttps(userId, body.remote(), body.username(), body.password()));
+    }
+
+    @PostMapping("/v1/git/credentials/https/revoke") // 请求系统助手清除
+    public ApiResponse<Map<String, Object>> revokeHttps(HttpServletRequest request,
+            @RequestBody(required = false) RevokeCredentialRequest body) {
+        long userId = user(request);
+        return ApiResponse.ok(credentials.revokeHttps(userId,
+                body == null ? null : body.remote(), body == null ? null : body.username()));
+    }
+
+    @PostMapping("/v1/git/credentials/ssh") // 生成 ed25519 并只绑定本仓库
+    public ApiResponse<Map<String, Object>> generateSsh(HttpServletRequest request) {
+        long userId = user(request);
+        return ApiResponse.ok(credentials.generateSsh(userId));
+    }
+
+    @DeleteMapping("/v1/git/credentials/ssh") // 删除本应用生成的密钥
+    public ApiResponse<Map<String, Object>> deleteSsh(HttpServletRequest request) {
+        long userId = user(request);
+        return ApiResponse.ok(credentials.deleteSsh(userId));
+    }
+
     public record RemoteRequest(String name, String url) {
     }
 
@@ -110,6 +154,12 @@ public class GitController {
     }
 
     public record UpstreamRequest(String remote, String branch) {
+    }
+
+    public record HttpsCredentialRequest(String remote, String username, String password) {
+    }
+
+    public record RevokeCredentialRequest(String remote, String username) {
     }
 
     public record CommitRequest(String message) {

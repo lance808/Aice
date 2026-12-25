@@ -126,7 +126,19 @@ class WeekSixIntegrationTest { // 证明网关流代理与会话行为而不声�
         assertThat(captured.token()).isEqualTo(INTERNAL_TOKEN).isNotEqualTo(token); // 只向Python发送服务间认证头
         assertThat(captured.path()).isEqualTo("/chat"); // 内部路径固定不能来自外部任意URL
         assertThat(captured.method()).isEqualTo("POST"); // 内部聊天使用约定提交方法
-        assertThat(captured.body()).isEqualTo(json.valueToTree(Map.of("query", "正常问题", "space", "personal", "top_k", 5, "mode", "rrf", "model", model, "modelConfig", Map.of("model", model, "baseUrl", "", "apiKey", "", "maxTokens", 2048, "contextWindow", 8192, "timeoutSeconds", 60, "temperature", 0.3), "persona", Map.of("name", "默认人设", "tone", "温和", "citationPolicy", "REQUIRED", "refusalPolicy", "STRICT"), "history", List.of(), "web", false))); // 精确核对默认策略、上下文窗口与蛇形字段
+        java.util.Map<String, Object> expectedBody = new java.util.LinkedHashMap<>(); // 超过 Map.of 十个键值对上限时保留完整字段
+        expectedBody.put("query", "正常问题"); // 外部问题原样转发
+        expectedBody.put("space", "personal"); // 已授权空间
+        expectedBody.put("top_k", 5); // 默认检索条数
+        expectedBody.put("mode", "rrf"); // 默认融合模式
+        expectedBody.put("model", model); // 数据库模型编号
+        expectedBody.put("modelConfig", Map.of("model", model, "baseUrl", "", "apiKey", "", "maxTokens", 2048, "contextWindow", 8192, "timeoutSeconds", 60, "temperature", 0.3)); // 数据库真实上游配置
+        expectedBody.put("persona", Map.of("name", "默认人设", "tone", "温和", "citationPolicy", "REQUIRED", "refusalPolicy", "STRICT")); // 默认人设
+        expectedBody.put("history", List.of()); // 新会话没有历史
+        expectedBody.put("web", false); // 默认不联网
+        expectedBody.put("systemPrompt", ""); // 默认没有自定义提示词
+        expectedBody.put("allowChanges", false); // 默认只读，不开放提交变更
+        assertThat(captured.body()).isEqualTo(json.valueToTree(expectedBody)); // 精确核对默认策略、上下文窗口与问答设置字段
         assertThat(messageContents(result.id())).containsExactly("正常问题", "最终完整回答[1]"); // 只保存最终确认答案而不是暂态token
         assertAudit(200, 1, null); // 完整引用JSON与命中条数恰好记录一次
     } // 成功代理与落库用例结束

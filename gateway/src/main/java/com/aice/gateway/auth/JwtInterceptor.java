@@ -57,7 +57,12 @@ public class JwtInterceptor implements HandlerInterceptor { // 为版本化接�
             if (authorization.length() <= 7 || !authorization.regionMatches(true, 0, "Bearer ", 0, 7)) { // 验证持有者令牌格式
                 throw unauthorized(); // 不接受其他认证方案或空令牌
             } // 登录认证方案检查结束
-            long userId = jwtUtil.parseUserId(authorization.substring(7)); // 验证完整登录令牌并读取用户主键
+            String credential = authorization.substring(7); // 取得 Bearer 后的完整凭证
+            if ("POST".equals(method) && "/mcp".equals(path) && credential.matches("ak_[A-Za-z0-9_-]{43}")) { // MCP 客户端常用 Bearer 头承载 API Key，前缀可无歧义区分 JWT
+                authenticateKey(request, response, path, method, List.of(credential)); // 复用密钥认证、空间、限流与审计链路，不扩大管理接口权限
+                return true; // Bearer 形式的 MCP 工具令牌认证成功
+            } // MCP Bearer API Key 兼容分支结束
+            long userId = jwtUtil.parseUserId(credential); // 验证完整登录令牌并读取用户主键
             requireUser(userId); // 删除用户后令牌立即失效
             UserContext.set(request, userId); // 仅在验证成功后写入请求上下文
             return true; // 允许受保护接口继续执行
@@ -81,7 +86,7 @@ public class JwtInterceptor implements HandlerInterceptor { // 为版本化接�
         ApiKeyService.Identity identity = apiKeyService.authenticate(headers.getFirst()); // 检查格式、摘要、吊销状态与空间配置
         requireUser(identity.userId()); // 密钥拥有者删除后立即拒绝该密钥
         UserContext.set(request, identity.userId()); // 建立与登录身份一致的当前用户属性
-        UserContext.setKey(request, identity.id(), identity.space(), identity.scope(), identity.capabilities()); // 绑定经数据库验证的密钥编号、空间、档位与工具能力
+        UserContext.setKey(request, identity.id(), identity.space(), identity.scope(), identity.capabilities(), identity.spaceGrants()); // 绑定经数据库验证的密钥编号、空间、档位、工具能力与按空间权限
         boolean models = "GET".equals(method) && "/v1/models".equals(path); // 模型发现仅允许读取请求
         boolean retrieve = "POST".equals(method) && "/v1/retrieve".equals(path); // 检索接口仅允许规定的提交方法
         boolean ingest = "POST".equals(method) && "/v1/ingest".equals(path); // 写入接口仅允许规定的提交方法
