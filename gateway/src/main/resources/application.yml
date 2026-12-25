@@ -14,6 +14,8 @@ spring: # Spring 框架配置根节点
 aice: # 项目专属运行配置
   vault: # Markdown 唯一真相源与空间目录
     path: ${AICE_VAULT_PATH:../memory-vault} # 默认使用独立记忆树仓库
+  git: # 仓库初始化与推送凭据
+    ssh-dir: ${AICE_GIT_SSH_DIR:} # 空表示应用根 runtime/git-ssh，测试或迁移可覆盖
   spaces: # 对外空间编号到记忆树相对目录的白名单
     personal: ${AICE_SPACES_PERSONAL:主空间} # 主空间目录可由启动脚本从 AICE_SPACES 同步，未知编号一律拒绝
   chat: # 流式问答的总时限与历史预算

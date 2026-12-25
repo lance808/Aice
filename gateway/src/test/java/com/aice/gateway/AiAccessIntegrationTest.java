@@ -183,6 +183,19 @@ class AiAccessIntegrationTest {
                 .andExpect(status().isAccepted()); // 通知不需要响应正文
     }
 
+    @Test // 只提供 Authorization 的 MCP 客户端也能使用 Aice 工具令牌
+    void mcpAcceptsBearerApiKeyOnlyOnRpcRoute() throws Exception {
+        String key = createTool(adminToken(), "personal", new String[]{"read"}).path("key").asText();
+        MvcResult result = mvc.perform(post("/mcp")
+                        .header("Authorization", "Bearer " + key)
+                        .contentType("application/json")
+                        .content("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"initialize\"}"))
+                .andExpect(status().isOk()).andReturn();
+        JsonNode init = json.readTree(result.getResponse().getContentAsString(StandardCharsets.UTF_8));
+        assertThat(init.path("result").path("serverInfo").path("name").asText()).isEqualTo("aice-gateway");
+        call(get("/v1/tools").header("Authorization", "Bearer " + key), 401); // 同一凭据不能进入管理接口
+    }
+
     @Test // 未实现能力被拒绝，允许空间可以改为全部空间
     void unsupportedCapabilitiesAreRejectedAndSpaceCanBeWidened() throws Exception {
         String token = adminToken();

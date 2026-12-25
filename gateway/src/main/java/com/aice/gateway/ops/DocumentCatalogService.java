@@ -43,11 +43,13 @@ public class DocumentCatalogService {
     private final ReindexService reindex;
     private final ChangeLogService changes;
     private final DirectoryIndexService directoryIndex; // 自动维护目录索引
+    private final GitControlService gitControl; // 删除提交后自动推送到云端
     private final Set<String> indexedSpaces = ConcurrentHashMap.newKeySet(); // 只对新发现的空间排队一次索引
     private volatile long lastScan = 0; // 简单缓存避免每次列表都全量扫描
 
     public DocumentCatalogService(JdbcTemplate jdbc, SpaceResolver spaces, IngestPaths paths, CapabilityClient capability,
-            GitExecutor git, ReindexService reindex, ChangeLogService changes, DirectoryIndexService directoryIndex) {
+            GitExecutor git, ReindexService reindex, ChangeLogService changes, DirectoryIndexService directoryIndex,
+            GitControlService gitControl) {
         this.jdbc = jdbc;
         this.spaces = spaces;
         this.paths = paths;
@@ -56,6 +58,7 @@ public class DocumentCatalogService {
         this.reindex = reindex;
         this.changes = changes;
         this.directoryIndex = directoryIndex;
+        this.gitControl = gitControl;
     }
 
     public Map<String, Object> list(long userId, String space, String folder, String status, boolean favorite,
@@ -165,6 +168,10 @@ public class DocumentCatalogService {
         IngestPaths.markdown(path, content); // 校验导航元数据与正文
         String original = null;
         boolean existed = Files.exists(target, LinkOption.NOFOLLOW_LINKS);
+        boolean wrote = false;
+        String originalHead = null;
+        DirectoryIndexService.IndexRefresh indexRefresh = null;
+        List<Path> submittedPaths = new ArrayList<>();
         try {
             if (existed) {
                 original = Files.readString(target, StandardCharsets.UTF_8);
@@ -177,20 +184,24 @@ public class DocumentCatalogService {
                 } else { // 仅内容变化时进入单目标提交流程
                     lease = git.lock(); // 与审批共用一个串行写锁
                     git.checkTarget(target); // 只要求目标自身没有未提交删除或冲突，允许其他目录存在本地新增
+                    originalHead = git.head();
                     Files.createDirectories(target.getParent());
+                    wrote = true;
                     Files.writeString(target, content, StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
-                    git.onlyTargetChanged(target);
-                    commit = git.commit(target, "direct-" + UUID.randomUUID().toString().substring(0, 12));
+                    indexRefresh = directoryIndex.refreshForCommit(space, parentPath(path)); // 提交前刷新所在目录与所有父级
+                    submittedPaths.add(target);
+                    for (Path index : indexRefresh.changed()) {
+                        if (!submittedPaths.contains(index)) {
+                            submittedPaths.add(index);
+                        }
+                    }
+                    git.onlyPathsChanged(submittedPaths);
+                    commit = git.commitPaths(submittedPaths, "direct-" + UUID.randomUUID().toString().substring(0, 12)); // 正文与索引同一个提交
                 }
             } finally {
                 if (lease != null) {
                     lease.close();
                 }
-            }
-            try {
-                directoryIndex.refreshCascade(space, parentPath(path)); // 文档落盘后刷新所在目录与父目录索引
-            } catch (RuntimeException ignored) {
-                // 索引维护失败不影响已完成的 Git 提交
             }
             upsert(userId, space, path, content, "INDEXED", documentId(space, path), Instant.now().toString(), IngestPaths.hash(content.getBytes(StandardCharsets.UTF_8)), 0);
             changes.record(userId, "HUMAN", "人工", "直接导入文档", path, "SUCCESS", commit, ChangeLogService.TYPE_WRITE, message == null ? "人工直接导入" : message, null);
@@ -207,11 +218,34 @@ public class DocumentCatalogService {
             result.put("status", "COMMITTED");
             return result;
         } catch (IOException error) {
+            if (indexRefresh != null && !directoryIndex.rollback(indexRefresh)) {
+                LOG.warn("直接导入目录索引回滚受阻，path={}", path);
+            }
             if (existed && original != null && Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
                 try {
                     Files.writeString(target, original, StandardCharsets.UTF_8, StandardOpenOption.TRUNCATE_EXISTING); // 失败恢复原正文
                 } catch (IOException ignored) {
                     // 恢复失败也不能覆盖原始错误
+                }
+            } else if (!existed && wrote && Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(target)) {
+                try {
+                    if (IngestPaths.hash(Files.readAllBytes(target)).equals(IngestPaths.hash(content.getBytes(StandardCharsets.UTF_8)))) {
+                        Files.delete(target); // 新建目标提交失败时只删除本次写入的同一内容
+                    }
+                } catch (IOException ignored) {
+                    // 恢复失败也不能覆盖原始错误
+                }
+            }
+            if (wrote && originalHead != null) {
+                try {
+                    List<Path> unstage = new ArrayList<>();
+                    unstage.add(target);
+                    if (indexRefresh != null) {
+                        unstage.addAll(indexRefresh.changed());
+                    }
+                    git.unstagePaths(unstage, originalHead); // 只撤销本次正文与派生索引暂存
+                } catch (IOException ignored) {
+                    // 尽力恢复索引，不掩盖原始失败
                 }
             }
             String detail = error.getMessage() == null ? "" : error.getMessage();
@@ -241,14 +275,23 @@ public class DocumentCatalogService {
         String commit = null;
         String head = null;
         GitExecutor.Lease lease = null;
+        DirectoryIndexService.IndexRefresh indexRefresh = null;
+        List<Path> submittedPaths = new ArrayList<>();
         try {
             original = Files.readString(target, StandardCharsets.UTF_8);
-            head = git.head();
             lease = git.lock();
             git.checkTarget(target); // 只要求目标自身没有冲突，其他目录的本地变更不阻塞删除
+            head = git.head();
             Files.delete(target);
-            git.onlyTargetDeleted(target);
-            commit = git.commit(target, "delete-" + UUID.randomUUID().toString().substring(0, 12));
+            indexRefresh = directoryIndex.refreshForCommit(space, parentPath(path)); // 提交前刷新所在目录与所有父级
+            submittedPaths.add(target);
+            for (Path index : indexRefresh.changed()) {
+                if (!submittedPaths.contains(index)) {
+                    submittedPaths.add(index);
+                }
+            }
+            git.onlyPathsDeleted(target, indexRefresh.changed());
+            commit = git.commitPaths(submittedPaths, "delete-" + UUID.randomUUID().toString().substring(0, 12)); // 删除与索引同一个提交
         } catch (IOException error) {
             if (original != null && !Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
                 try {
@@ -257,9 +300,12 @@ public class DocumentCatalogService {
                     // 恢复失败不能覆盖原始错误
                 }
             }
+            if (indexRefresh != null && !directoryIndex.rollback(indexRefresh)) {
+                LOG.warn("直接删除目录索引回滚受阻，path={}", path);
+            }
             try {
-                if (head != null) {
-                    git.unstage(target, head);
+                if (head != null && !submittedPaths.isEmpty()) {
+                    git.unstagePaths(submittedPaths, head);
                 }
             } catch (IOException ignored) {
                 // 尽力恢复索引，不掩盖原始失败
@@ -284,22 +330,21 @@ public class DocumentCatalogService {
         }
         jdbc.update("DELETE FROM document_favorite WHERE user_id=? AND document_id=?", userId, id);
         jdbc.update("DELETE FROM document_meta WHERE user_id=? AND id=?", userId, id);
-        try {
-            directoryIndex.refreshCascade(space, parentPath(path)); // 删除后同步目录索引
-        } catch (RuntimeException ignored) {
-            // 索引维护失败不影响已完成的删除提交
-        }
         changes.record(userId, "HUMAN", "人工", "直接删除文档", path, "SUCCESS", commit, ChangeLogService.TYPE_WRITE, "人工确认删除并提交 Git", null);
         try {
             reindex.start(userId, space, false);
         } catch (RuntimeException ignored) {
             // 索引排队失败不影响已完成的删除提交
         }
+        GitControlService.AutoPush sync = gitControl.pushAfterCommit(userId, "删除文档后自动同步云端"); // 本地删除提交后同步云端，失败不回滚删除
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("id", id);
         result.put("path", path);
         result.put("status", "DELETED");
         result.put("commitHash", commit);
+        result.put("pushed", sync.pushed());
+        result.put("syncStatus", sync.status());
+        result.put("syncMessage", sync.message());
         return result;
     }
 

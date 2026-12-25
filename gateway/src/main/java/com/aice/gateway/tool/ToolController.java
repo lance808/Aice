@@ -6,6 +6,7 @@ import jakarta.servlet.http.HttpServletRequest; // 请求身份
 import java.util.List; // 列表
 import java.util.Map; // 对象
 import org.springframework.web.bind.annotation.GetMapping; // 查询
+import org.springframework.web.bind.annotation.DeleteMapping; // 删除工具
 import org.springframework.web.bind.annotation.PatchMapping; // 修改状态
 import org.springframework.web.bind.annotation.PathVariable; // 工具编号
 import org.springframework.web.bind.annotation.PostMapping; // 新增/测试/轮换
@@ -40,6 +41,11 @@ public class ToolController {
     public ApiResponse<Map<String, Object>> patch(HttpServletRequest request, @PathVariable String id,
             @RequestBody(required = false) Map<String, Object> body) {
         return ApiResponse.ok(tools.patch(user(request), id, body == null ? Map.of() : body));
+    }
+
+    @DeleteMapping("/v1/tools/{id}") // 永久删除工具并吊销其令牌
+    public ApiResponse<Map<String, Object>> delete(HttpServletRequest request, @PathVariable String id) {
+        return ApiResponse.ok(tools.delete(user(request), id));
     }
 
     @PutMapping("/v1/tools/{id}/capabilities") // 权限配置

@@ -342,7 +342,7 @@
                 <header class="chat-head">
                   <div class="chat-head-main">
                     <h2 id="chatTitle">新对话</h2>
-                    <div class="chat-meta"><span class="pill subtle tiny" id="chatModelPill">未配置模型</span><span id="chatMetaText">未开始</span></div>
+                    <div class="chat-meta"><span class="pill subtle tiny" id="chatModelPill">未配置模型</span><span class="pill subtle tiny" id="chatPermissionPill">只读</span><span id="chatMetaText">未开始</span></div>
                   </div>
                   <div class="chat-actions">
                     <button type="button" class="btn ghost sm" id="chatSourcesBtn"><svg class="ic ic-14"><use href="#i-quote"/></svg><span>引用</span><b id="chatSourceCount">3</b></button>
@@ -405,6 +405,7 @@
                   <button type="button" class="chip-btn" id="docIndexToggle" data-tip="显示目录索引"><svg class="ic ic-14"><use href="#i-layers"/></svg><span>索引</span></button>
                   <button type="button" class="select-like" id="docSortBtn"><svg class="ic ic-14"><use href="#i-sort"/></svg><span>最近更新</span><svg class="ic ic-12"><use href="#i-chev-d"/></svg></button>
                   <span class="spacer"></span>
+                  <button type="button" class="btn ghost" id="refreshDocsBtn" title="重新读取文档、目录与索引状态"><svg class="ic ic-14"><use href="#i-refresh"/></svg><span>刷新</span></button>
                   <button type="button" class="btn ghost" id="createFolderBtn"><svg class="ic ic-14"><use href="#i-folder"/></svg><span>新建目录</span></button>
                   <button type="button" class="btn ghost" id="createDocBtn"><svg class="ic ic-14"><use href="#i-plus"/></svg><span>新建</span></button>
                   <button type="button" class="btn primary" id="importDocBtn"><svg class="ic ic-14"><use href="#i-upload"/></svg><span>导入</span></button>
@@ -437,7 +438,7 @@
               <section class="card table-card">
                 <div class="table-toolbar">
                   <div class="seg" id="approvalTabs">
-                    <button type="button" data-status="pending" class="is-active">待处理 <em id="approvalTabCount">0</em></button>
+                    <button type="button" data-status="pending" class="is-active">待处理 <em id="approvalTabCount" hidden>0</em></button>
                     <button type="button" data-status="approved">已通过</button>
                     <button type="button" data-status="rejected">已拒绝</button>
                     <button type="button" data-status="conflict">冲突/失败</button>
@@ -477,7 +478,8 @@
                   <span class="field-label">访问令牌</span>
                   <div class="endpoint-value"><code id="toolToken">尚未接入工具</code><button type="button" class="mini-icon" id="copyToolToken" data-copy="" title="复制掩码"><svg class="ic ic-12"><use href="#i-copy"/></svg></button></div>
                 </div>
-                <div class="endpoint-meta"><span class="pill subtle" id="toolCountPill"><i></i>— 个工具</span><span class="muted" id="toolCallsText">今日 — 次调用</span></div>
+                  <div class="endpoint-meta"><span class="pill subtle" id="toolCountPill"><i></i>— 个工具</span><span class="muted" id="toolCallsText">今日 — 次调用</span></div>
+                <button type="button" class="btn ghost sm" id="toolAccessGuideBtn"><svg class="ic ic-14"><use href="#i-plug"/></svg><span>接入指南</span></button>
                 <button type="button" class="btn primary" id="addToolBtn"><svg class="ic ic-14"><use href="#i-plus"/></svg><span>新增工具</span></button>
               </section>
 
@@ -507,6 +509,7 @@
                   </select>
                   <div class="seg" id="logRange"><button type="button" data-range="today" class="is-active">今天</button><button type="button" data-range="7">7 天</button><button type="button" data-range="30">30 天</button></div>
                   <span class="spacer"></span>
+                  <button type="button" class="btn ghost sm" id="refreshLogsBtn" title="重新读取当前筛选的变更日志"><svg class="ic ic-14"><use href="#i-refresh"/></svg><span>刷新</span></button>
                   <button type="button" class="btn ghost sm" id="exportLogsBtn"><svg class="ic ic-14"><use href="#i-download"/></svg><span>导出</span></button>
                 </div>
                 <div class="log-summary">
@@ -599,6 +602,7 @@
               <aside class="card settings-nav">
                 <div class="settings-nav-title">设置</div>
                 <button type="button" class="settings-tab is-active" data-section="general"><svg class="ic ic-14"><use href="#i-set"/></svg><span>通用</span></button>
+                <button type="button" class="settings-tab" data-section="chat"><svg class="ic ic-14"><use href="#i-chat"/></svg><span>问答</span></button>
                 <button type="button" class="settings-tab" data-section="service"><svg class="ic ic-14"><use href="#i-server"/></svg><span>服务</span></button>
                 <button type="button" class="settings-tab" data-section="storage"><svg class="ic ic-14"><use href="#i-db"/></svg><span>存储</span></button>
                 <button type="button" class="settings-tab" data-section="git"><svg class="ic ic-14"><use href="#i-git"/></svg><span>Git 远程</span></button>
@@ -635,6 +639,17 @@
                     <div class="setting-row"><div class="setting-label"><b>开机自启</b><span>登录系统后自动启动 Aice（仅桌面版）</span></div><label class="switch"><input type="checkbox" id="settingAutostart"><i></i></label></div>
                   </section>
 
+                  <section class="settings-section" data-panel="chat">
+                    <div class="setting-row"><div class="setting-label"><b>会话有效期</b><span>JWT 过期时间；保存后对下一次登录生效，与「安全」中的同一项共用</span></div><select class="select" id="settingQaSessionTtl"><option>1 小时</option><option>8 小时</option><option>24 小时</option></select></div>
+                    <div class="setting-row"><div class="setting-label"><b>权限</b><span>内置问答能做什么；提交的变更只会进入待审批区，仍需你批准</span></div><select class="select" id="settingQaPermission"><option value="read">只读 · 仅检索与回答</option><option value="write">可提交变更 · 写入待审批</option></select></div>
+                    <div class="setting-row is-block">
+                      <div class="setting-label"><b>AI 提示词</b><span>附加到系统提示；不会覆盖事实、引用与权限规则</span></div>
+                      <textarea class="setting-textarea" id="settingQaPrompt" rows="6" maxlength="8000" placeholder="例如：回答尽量简短，先给结论再给依据；涉及时间时统一用本地日期。"></textarea>
+                      <div class="setting-hint" id="settingQaPromptCount">0 / 8000</div>
+                    </div>
+                    <div class="modal-note" style="margin-top:12px"><span>内置问答使用当前登录会话（JWT）。「可提交变更」只会把候选正文写入暂存区，审批仍由你在「审批」页完成；它不会直接改正文，也不能批准自己的提交。</span></div>
+                  </section>
+
                   <section class="settings-section" data-panel="service">
                     <div class="setting-row"><div class="setting-label"><b>监听端口</b><span>保存后需重启服务</span></div><div class="inline-field"><input class="input sm" type="number" id="settingPort" value="1008"><span class="muted">127.0.0.1</span></div></div>
                     <div class="setting-row"><div class="setting-label"><b>服务自动重启</b><span>异常退出后自动恢复</span></div><label class="switch"><input type="checkbox" id="settingAutoRestart"><i></i></label></div>
@@ -652,14 +667,23 @@
                   </section>
 
                   <section class="settings-section" data-panel="git">
+                    <div class="setting-row"><div class="setting-label"><b>仓库状态</b><span id="gitRepoState">正在读取…</span></div><button type="button" class="btn primary sm" id="gitInitBtn" hidden><svg class="ic ic-14"><use href="#i-git"/></svg><span>初始化 Git 仓库</span></button></div>
                     <div class="setting-row"><div class="setting-label"><b>当前分支</b><span id="gitRemoteBranch">正在读取…</span></div><button type="button" class="btn ghost sm" id="gitRemoteRefresh"><svg class="ic ic-12"><use href="#i-refresh"/></svg><span>刷新</span></button></div>
                     <div id="gitRemoteList" class="git-remote-list"><div class="muted">正在读取远程…</div></div>
                     <div class="form-row" style="margin-top:14px">
-                      <label class="field"><span>新远程名称</span><input type="text" id="gitRemoteName" placeholder="origin" maxlength="100"></label>
+                      <label class="field"><span>远程名称</span><input type="text" id="gitRemoteName" placeholder="origin" maxlength="100"></label>
                       <label class="field"><span>远程地址</span><input type="text" id="gitRemoteUrl" placeholder="https://github.com/you/aice-memory.git" maxlength="500"></label>
                     </div>
-                    <div class="setting-actions"><button type="button" class="btn primary" id="gitRemoteAdd"><svg class="ic ic-14"><use href="#i-plus"/></svg><span>添加远程</span></button></div>
-                    <div class="modal-note"><span>凭据不会保存在 Aice 中，推送/拉取由系统 Git 凭证管理器或 SSH 处理；地址不能内嵌用户名密码。</span></div>
+                    <div class="setting-actions"><button type="button" class="btn primary" id="gitRemoteAdd"><svg class="ic ic-14"><use href="#i-plus"/></svg><span>保存远程</span></button></div>
+                    <div class="setting-row" style="margin-top:18px"><div class="setting-label"><b>HTTPS 推送凭据</b><span id="gitHttpsHelper">正在读取…</span></div></div>
+                    <div class="form-row">
+                      <label class="field"><span>用户名</span><input type="text" id="gitHttpsUser" maxlength="200" autocomplete="off" spellcheck="false" placeholder="GitHub 账号或用户名"></label>
+                      <label class="field"><span>密码或令牌</span><input type="password" id="gitHttpsPassword" maxlength="4096" autocomplete="new-password" spellcheck="false" placeholder="个人访问令牌更安全"></label>
+                    </div>
+                    <div class="setting-actions"><button type="button" class="btn ghost" id="gitHttpsSave">保存到系统凭据管理器</button><button type="button" class="btn ghost danger-text" id="gitHttpsClear">清除</button></div>
+                    <div class="setting-row" style="margin-top:18px"><div class="setting-label"><b>SSH 推送密钥</b><span id="gitSshState">正在读取…</span></div></div>
+                    <label class="field"><span>公钥（复制到远程仓库的 SSH keys）</span><textarea id="gitSshPublic" rows="3" readonly spellcheck="false"></textarea></label>
+                    <div class="setting-actions"><button type="button" class="btn ghost" id="gitSshGen">生成 ed25519 密钥</button><button type="button" class="btn ghost" id="gitSshCopy">复制公钥</button><button type="button" class="btn ghost danger-text" id="gitSshDel">删除密钥</button></div>
                   </section>
 
                   <section class="settings-section" data-panel="security">
@@ -738,7 +762,6 @@
         <ul class="boot-steps" id="bootSteps"></ul>
         <div class="boot-log" id="bootLog"></div>
         <div class="boot-actions">
-          <button type="button" class="btn ghost" id="bootLater"><span>稍后启动</span></button>
           <button type="button" class="btn primary" id="bootRetry" hidden><svg class="ic ic-14"><use href="#i-refresh"/></svg><span>重试启动</span></button>
         </div>
         <div class="login-foot"><span>启动完成后自动进入登录</span><span>本地模式</span></div>
@@ -753,6 +776,8 @@
 
 <script src="app.js"></script>
 <script src="api.js"></script>
+<script src="markdown.js"></script>
+<script src="tool-access.js"></script>
 <script src="bridge.js"></script>
 </body>
 </html>

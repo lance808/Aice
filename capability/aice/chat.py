@@ -7,7 +7,7 @@ from contextlib import suppress  # 取消任务时清理预期的取消异常。
 import httpx  # 使用真实 OpenAI 兼容流式 HTTP 请求。
 from . import context_budget  # 复用按模型窗口计算的自动上下文与输出预算。
 from .config import Settings  # 复用既有授权空间与索引配置。
-from .prompt_builder import build_general_prompt, build_prompt, refusal_text  # 提示词与引用映射共享同一来源选择逻辑。
+from .prompt_builder import assistant_rules, build_general_prompt, build_prompt, refusal_text  # 提示词与引用映射共享同一来源选择逻辑。
 from .retrieve import Retriever  # 复用既有统一检索入口且不修改其他模块。
 
 
@@ -67,7 +67,13 @@ def _validate(body):  # 路由直接调用字典接口时同样校验输入契�
     web = body.get("web", False)  # 联网开关；关闭时保持原有严格拒答。
     if type(web) is not bool:  # 不接受字符串或数字造成的隐式真值。
         raise ChatError(422, "联网参数不合法")  # 在访问索引前返回稳定错误。
-    return query, space, top_k, mode, persona, history, model, config, web  # 返回规范化的完整调用参数。
+    system_prompt = body.get("systemPrompt", "")  # 设置中的自定义要求只能影响表达与组织方式。
+    if not isinstance(system_prompt, str) or len(system_prompt) > 8000:  # 与网关保存上限保持同一边界。
+        raise ChatError(422, "自定义提示词参数不合法")  # 不把异常结构送入提示词。
+    allow_changes = body.get("allowChanges", False)  # 只有网关依据权限设置显式放开才为真。
+    if type(allow_changes) is not bool:  # 不接受字符串或数字造成的隐式真值。
+        raise ChatError(422, "提交权限参数不合法")  # 在访问索引前返回稳定错误。
+    return query, space, top_k, mode, persona, history, model, config, web, system_prompt, allow_changes  # 返回规范化的完整调用参数。
 
 
 def _context_override():  # 显式环境变量仍可覆盖按模型窗口计算的自动预算。
@@ -222,7 +228,7 @@ async def stream_chat(body, request=None, retriever=None, upstream=None):  # 主
     stream, pending, watcher = None, None, None  # 保存所有资源供完成、失败与取消路径共同清理。
     persona = {}  # 无效输入也可以使用安全默认拒答。
     try:  # 所有业务错误都统一为 error 后显式 done。
-        query, space, top_k, mode, persona, history, model, config, web = _validate(body)  # 在访问索引与模型前验证输入。
+        query, space, top_k, mode, persona, history, model, config, web, system_prompt, allow_changes = _validate(body)  # 在访问索引与模型前验证输入。
         plan = context_budget.plan(config.get("contextWindow"), config.get("maxTokens"))  # 按模型上下文窗口自动计算资料、历史与输出预算。
         budget = _context_override()  # 显式环境变量仍可覆盖自动上下文。
         if budget is None:  # 未配置覆盖时使用自动预算。
@@ -239,7 +245,8 @@ async def stream_chat(body, request=None, retriever=None, upstream=None):  # 主
             return  # 上游尚未构造无需额外关闭。
         chunks = result.get("chunks", []) if isinstance(result, dict) else result  # 公共检索返回字典也支持显式测试列表。
         chunks = [item for item in chunks if isinstance(item, dict) and item.get("space") == space]  # 再次约束当前空间防止注入结果串空间。
-        prompt = build_prompt(persona, chunks, query, history, allow_general=web, budget=budget, history_budget=plan["historyChars"])  # 预算与定位校验由唯一构造函数执行。
+        extra = assistant_rules(system_prompt, allow_changes)  # 权限协议与自定义要求只追加在硬规则之后。
+        prompt = build_prompt(persona, chunks, query, history, allow_general=web, budget=budget, history_budget=plan["historyChars"], extra=extra)  # 预算与定位校验由唯一构造函数执行。
         unreferenced = False  # 标记本轮是否使用通用知识而非本地资料。
         if not prompt["selected_chunks"]:  # 空召回或所有资料超预算时不使用本地证据。
             if not web:  # 联网关闭时保持原有严格拒答。
@@ -248,7 +255,7 @@ async def stream_chat(body, request=None, retriever=None, upstream=None):  # 主
                 yield _event("citations", {"citations": []})  # 明确清空引用。
                 yield _event("done", {"answer": answer, "refused": True})  # 显式终止并阻止保存为成功历史。
                 return  # 空命中且不允许通用回答的路径结束。
-            prompt = build_general_prompt(persona, query, history, history_budget=plan["historyChars"])  # 联网开启时改用无资料提示词直接回答。
+            prompt = build_general_prompt(persona, query, history, history_budget=plan["historyChars"], extra=extra)  # 联网开启时改用无资料提示词直接回答。
             unreferenced = True  # 最终 done 事件必须让前端标注未使用本地资料。
         limit = _integer("AICE_LLM_MAX_CHARS", plan["answerChars"], 1, 1_000_000)  # 回答字符上限默认跟随输出预算。
         source = upstream(prompt, model) if callable(upstream) else upstream  # 注入函数接收实际提示词和请求模型名。

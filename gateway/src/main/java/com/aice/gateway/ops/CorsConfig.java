@@ -31,7 +31,7 @@ public class CorsConfig { // 默认仅允许桌面和本机开发源
             } // 结束源去重
         } // 结束CSV源验证
         cors.setAllowedOrigins(origins); // 未列出的Origin不会得到允许源响应头
-        cors.setAllowedMethods(List.of("GET", "POST", "PUT", "DELETE", "OPTIONS")); // 仅开放桌面实际需要的方法
+        cors.setAllowedMethods(List.of("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")); // 工具开关与空间重命名使用 PATCH，必须列入预检白名单
         cors.setAllowedHeaders(List.of("Authorization", "Content-Type", "X-API-Key")); // 显式允许登录令牌与业务Key头
         cors.setAllowCredentials(false); // 身份只使用请求头且不依赖跨站Cookie
         cors.setMaxAge(600L); // 浏览器可缓存合法预检十分钟

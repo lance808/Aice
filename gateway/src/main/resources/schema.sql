@@ -40,6 +40,16 @@ CREATE TABLE IF NOT EXISTS api_key ( -- Day 7：预留第 3 周 API Key 元数�
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), -- 创建时间
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')) -- 生命周期变更时间
 ); -- 结束 Key 表
+CREATE TABLE IF NOT EXISTS api_key_space ( -- 按空间配置工具令牌的最小权限
+    key_id INTEGER NOT NULL REFERENCES api_key(id), -- 归属的单一工具令牌
+    space TEXT NOT NULL, -- 逻辑空间编号，不接受通配符
+    can_read INTEGER NOT NULL DEFAULT 0 CHECK (can_read IN (0,1)), -- 是否允许检索与读取
+    can_write INTEGER NOT NULL DEFAULT 0 CHECK (can_write IN (0,1)), -- 是否允许写入暂存区
+    can_delete INTEGER NOT NULL DEFAULT 0 CHECK (can_delete IN (0,1)), -- 是否允许提交删除候选
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), -- 首次授权时间
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), -- 权限变更时间
+    PRIMARY KEY(key_id, space) -- 同一令牌对同一空间只有一组权限
+); -- 结束按空间权限表
 CREATE TABLE IF NOT EXISTS doc ( -- Day 7：预留文档元数据，正文仍在记忆树
     id INTEGER PRIMARY KEY AUTOINCREMENT, -- 文档编号
     user_id INTEGER NOT NULL REFERENCES user(id), -- 文档归属

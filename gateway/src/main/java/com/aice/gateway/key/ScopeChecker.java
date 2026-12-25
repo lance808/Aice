@@ -2,6 +2,8 @@ package com.aice.gateway.key; // 声明统一空间与最小权限校验组件�
 
 import com.aice.gateway.auth.UserContext; // 引入已经完成认证的用户与密钥属性
 import jakarta.servlet.http.HttpServletRequest; // 引入当前请求授权上下文类型
+import java.util.LinkedHashMap; // 按稳定顺序返回可访问空间
+import java.util.Map; // 读取按空间权限映射
 import org.springframework.stereotype.Component; // 引入容器组件注册注解
 
 @Component // 将未来业务接口共用的授权入口注册到容器
@@ -18,6 +20,13 @@ public class ScopeChecker { // 登录令牌可访问配置空间且密钥只能�
         if (UserContext.keyId(request) == null) { // 登录令牌拥有全部配置空间
             return; // 绑定检查只针对外部 Key
         } // 登录令牌检查结束
+        Map<String, UserContext.SpaceGrant> grants = UserContext.spaceGrants(request); // 新令牌按空间分别授权
+        if (!grants.isEmpty()) { // 任一空间满足当前能力即可通过前置检查，具体目标在业务入口再次验证
+            if (grants.values().stream().anyMatch(grant -> grant.permits(requiredScope))) {
+                return;
+            } // 至少一个空间允许当前能力即可继续
+            throw SpaceResolver.forbidden(); // 没有任何空间具备所需能力时统一拒绝
+        } // 按空间权限检查结束
         String bound = UserContext.space(request); // 认证阶段固定的绑定空间
         if (bound != null && !"*".equals(bound)) { // 单空间 Key 的绑定必须仍然存在于白名单
             resolver.requireAllowed(bound); // 配置移除空间后已有 Key 立即失效
@@ -34,6 +43,14 @@ public class ScopeChecker { // 登录令牌可访问配置空间且密钥只能�
         if (UserContext.keyId(request) == null) { // 已验证的登录令牌保留所有配置空间访问能力
             return; // 空间白名单检查完成后允许登录用户访问
         } // 登录令牌身份检查结束
+        Map<String, UserContext.SpaceGrant> grants = UserContext.spaceGrants(request); // 新令牌优先使用按空间权限
+        if (!grants.isEmpty()) { // 显式允许列表完全取代旧的绑定空间
+            UserContext.SpaceGrant grant = grants.get(space);
+            if (grant == null || !grant.permits(requiredScope)) {
+                throw SpaceResolver.forbidden(); // 未列出的空间或能力不足统一拒绝
+            }
+            return; // 通过目标空间与能力检查
+        } // 按空间权限检查结束
         String bound = UserContext.space(request); // 读取认证时固定的密钥空间绑定
         String grantedScope = UserContext.scope(request); // 读取认证时固定的密钥权限
         boolean spaceAllowed = "*".equals(bound) || space.equals(bound); // 全部空间绑定允许访问任意配置空间
@@ -51,6 +68,62 @@ public class ScopeChecker { // 登录令牌可访问配置空间且密钥只能�
             throw SpaceResolver.forbidden(); // 统一权限拒绝
         } // 权限档位检查结束
     } // 统一空间授权结束
+
+    public void requireTrusted(String space, String requiredScope) { // 网关内部已认证身份的受限授权入口
+        requireScope(requiredScope); // 只接受三档真实权限
+        if (space == null || space.isBlank() || "*".equals(space)) { // 通配符不是可访问的目标空间
+            throw SpaceResolver.forbidden(); // 未知空间统一拒绝
+        } // 目标空间格式检查结束
+        resolver.requireAllowed(space); // 未知空间与非法真实目录一律返回统一权限拒绝
+    } // 内部可信授权结束
+
+    public record SpaceCapability(String space, boolean read, boolean write, boolean delete) {
+        public boolean permits(String scope) { // 与业务授权使用同一包含关系
+            return switch (scope) {
+                case "read" -> read || write || delete;
+                case "write" -> write || delete;
+                case "delete" -> delete;
+                default -> false;
+            };
+        }
+    }
+
+    public Map<String, SpaceCapability> accessible(HttpServletRequest request) { // 只暴露当前身份真正可用的空间
+        UserContext.currentId(request);
+        Map<String, SpaceCapability> result = new LinkedHashMap<>();
+        if (UserContext.keyId(request) == null) { // 登录用户可按空间白名单管理全部空间
+            for (String space : resolver.spaces().keySet()) {
+                result.put(space, new SpaceCapability(space, true, true, true));
+            }
+            return result;
+        }
+        Map<String, UserContext.SpaceGrant> grants = UserContext.spaceGrants(request);
+        if (!grants.isEmpty()) { // 显式允许列表优先，未列出的空间不可见
+            Map<String, String> configured = resolver.spaces();
+            for (Map.Entry<String, UserContext.SpaceGrant> entry : grants.entrySet()) {
+                if (configured.containsKey(entry.getKey())) {
+                    UserContext.SpaceGrant grant = entry.getValue();
+                    result.put(entry.getKey(), new SpaceCapability(entry.getKey(), grant.canRead(), grant.canWrite(), grant.canDelete()));
+                }
+            }
+            return result;
+        }
+        String bound = UserContext.space(request);
+        boolean writer = "write".equals(UserContext.scope(request));
+        boolean deleter = writer && hasCapability(UserContext.capabilities(request), "delete");
+        if ("*".equals(bound)) { // 旧格式的全部空间 Key
+            for (String space : resolver.spaces().keySet()) {
+                result.put(space, new SpaceCapability(space, true, writer, deleter));
+            }
+        } else if (bound != null && resolver.spaces().containsKey(bound)) { // 旧格式的单空间 Key
+            result.put(bound, new SpaceCapability(bound, true, writer, deleter));
+        }
+        return result;
+    }
+
+    public String displayName(String space) { // 仅返回已配置空间的展示名
+        return resolver.spaces().getOrDefault(space, space);
+    }
 
     private static void requireScope(String requiredScope) { // 统一校验调用方声明的权限档位
         if (!("read".equals(requiredScope) || "write".equals(requiredScope) || "delete".equals(requiredScope))) { // 只接受三档最小权限

@@ -76,6 +76,7 @@ class ToolCreateIntegrationTest {
         call(post("/v1/tools").header("Authorization", bearer()).contentType("application/json").content(json.writeValueAsString(body)), 409);
     }
 
+
     @Test // HTTP 端点必须是可用的 http(s) 地址且不能带凭据
     void httpEndpointIsValidated() throws Exception {
         String base = "http-" + UUID.randomUUID();

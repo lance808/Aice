@@ -4,6 +4,7 @@ import com.aice.gateway.common.ApiResponse; // 引入项目现有统一响应结
 import com.aice.gateway.common.HttpException; // 引入带状态码的业务异常
 import com.aice.gateway.db.UserMapper; // 引入用户数据库访问组件
 import com.aice.gateway.db.UserMapper.User; // 引入数据库用户记录类型
+import com.aice.gateway.ops.RuntimeSettings; // 引入设置中的会话有效期
 import jakarta.servlet.http.HttpServletRequest; // 引入请求以读取认证上下文
 import org.springframework.web.bind.annotation.GetMapping; // 引入查询接口映射注解
 import org.springframework.web.bind.annotation.PostMapping; // 引入登录接口映射注解
@@ -18,11 +19,13 @@ public class AuthController { // 提供登录与当前用户查询能力
     private final UserMapper userMapper; // 保存用户查询组件
     private final PasswordService passwordService; // 保存密码校验服务
     private final JwtUtil jwtUtil; // 保存令牌签发工具
+    private final RuntimeSettings settings; // 保存可热更新的设置读取入口
 
-    public AuthController(UserMapper userMapper, PasswordService passwordService, JwtUtil jwtUtil) { // 使用构造器声明全部依赖
+    public AuthController(UserMapper userMapper, PasswordService passwordService, JwtUtil jwtUtil, RuntimeSettings settings) { // 使用构造器声明全部依赖
         this.userMapper = userMapper; // 保存数据库访问组件
         this.passwordService = passwordService; // 保存密码服务
         this.jwtUtil = jwtUtil; // 保存令牌工具
+        this.settings = settings; // 保存运行设置读取入口
     } // 控制器初始化结束
 
     @PostMapping("/login") // 暴露公开的账号密码登录接口
@@ -37,7 +40,8 @@ public class AuthController { // 提供登录与当前用户查询能力
             throw new HttpException(401, 40101, "用户名或密码错误"); // 不暴露账号是否存在
         } // 账号密码验证结束
         boolean remember = Boolean.TRUE.equals(input.remember()); // 勾选保持登录时签发较长有效期令牌
-        long ttl = remember ? jwtUtil.rememberTtlSeconds() : jwtUtil.ttlSeconds(); // 两种登录都返回实际签发的有效期
+        long configured = settings.jwtTtlSeconds(jwtUtil.ttlSeconds()); // 设置中的会话有效期对下一次登录立即生效
+        long ttl = remember ? Math.max(jwtUtil.rememberTtlSeconds(), configured) : configured; // 保持登录不能因新设置反而更短
         return ApiResponse.ok(new LoginResponse(jwtUtil.createToken(user.id(), ttl), "Bearer", ttl, remember)); // 返回签名令牌及有效期而不包含密码散列
     } // 登录接口结束
 

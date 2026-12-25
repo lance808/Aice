@@ -9,7 +9,9 @@ import java.nio.file.Files; // 读取原文并创建必要目录
 import java.nio.file.LinkOption; // 拒绝跟随链接访问目标
 import java.nio.file.Path; // 保存安全目标路径
 import java.nio.file.StandardOpenOption; // 明确现存和新建文件打开语义
+import java.util.ArrayList; // 组合本次提交的正文与索引路径
 import java.util.LinkedHashMap; // 响应包含可空的提交编号
+import java.util.List; // 同一提交涉及的目标与派生索引
 import java.util.Map; // 公开状态元数据响应
 import java.util.concurrent.CompletableFuture; // 控制器等待任务而不在请求线程执行Git
 import java.util.concurrent.ExecutorService; // 所有审批共享一个串行执行器
@@ -19,6 +21,7 @@ import org.slf4j.Logger; // 对数据库恢复和索引重试保留可观测日�
 import org.slf4j.LoggerFactory; // 构建无正文日志句柄
 import org.springframework.context.ApplicationEventPublisher; // 通过公共事件接入主代理索引服务
 import org.springframework.stereotype.Service; // 注册唯一提交者
+import com.aice.gateway.ops.DirectoryIndexService; // 正文写入同一提交前刷新目录索引
 @Service // 此服务构造时不扫描或自动提交STAGED记录
 public class CommitterService { // 审批、拒绝与恢复均排入同一全局队列
     private static final Logger LOG = LoggerFactory.getLogger(CommitterService.class); // 不在日志输出任何用户正文
@@ -28,12 +31,15 @@ public class CommitterService { // 审批、拒绝与恢复均排入同一全局
     private final IngestPaths paths; // 重新验证所有目标路径
     private final GitExecutor git; // 执行固定目标Git命令
     private final ApplicationEventPublisher events; // 提交成功后触发增量索引钩子
-    public CommitterService(DocumentService documents, PendingStore pending, IngestPaths paths, GitExecutor git, ApplicationEventPublisher events) { // 注入既有容器依赖
+    private final DirectoryIndexService directoryIndex; // 目录与父级索引自动维护
+    public CommitterService(DocumentService documents, PendingStore pending, IngestPaths paths, GitExecutor git,
+            ApplicationEventPublisher events, DirectoryIndexService directoryIndex) { // 注入既有容器依赖
         this.documents = documents; // 保存元数据服务
         this.pending = pending; // 保存暂存正文存储
         this.paths = paths; // 保存安全路径解析器
         this.git = git; // 保存固定Git执行器
         this.events = events; // 不直接依赖尚未实现的索引类
+        this.directoryIndex = directoryIndex; // 保存目录索引服务
     } // 结束构造
     public CompletableFuture<Map<String, Object>> approve(String id, long user) { // HTTP控制器必须先确认JWT人工身份
         return CompletableFuture.supplyAsync(() -> commit(id, user), executor); // 请求可等待future而所有写入仍由唯一线程执行
@@ -57,6 +63,8 @@ public class CommitterService { // 审批、拒绝与恢复均排入同一全局
         String committed = null; // 一旦Git成功便禁止回滚有效提交
         byte[] desired = null; // 回滚前验证文件仍属于本次写入
         GitExecutor.Lease lease = null; // 失败补偿结束前也必须持续持有仓库互斥
+        DirectoryIndexService.IndexRefresh indexRefresh = null; // 已写索引的原件快照供失败回滚
+        List<Path> submittedPaths = new ArrayList<>(); // 正文与本次索引变化组成同一个提交
         try { // 统一分类冲突、Git失败和元数据恢复
             target = paths.target(row.space(), row.targetPath()); // 不信任先前stage时的目录状态
             PendingStore.Payload payload = pending.read(row); // 必须与DB归属、空间、路径和contentHash完全一致
@@ -90,11 +98,18 @@ public class CommitterService { // 审批、拒绝与恢复均排入同一全局
                 if (!row.contentHash().equals(IngestPaths.hash(Files.readAllBytes(target)))) { // 外部写者抢占时停止提交
                     throw new IOException("目标在提交前被外部修改"); // 不把外部改动提交为本次正文
                 } // 结束提交前文件摘要校验
+                indexRefresh = directoryIndex.refreshForCommit(row.space(), parentPath(row.targetPath())); // 受影响目录与所有父级写入可回滚快照
+                submittedPaths.add(target);
+                for (Path index : indexRefresh.changed()) {
+                    if (!submittedPaths.contains(index)) {
+                        submittedPaths.add(index); // 正文与派生索引随同一个 Git 提交落盘
+                    }
+                }
                 if (!java.util.Objects.equals(originalHead, git.head())) { // 外部Git提交与本次审批并发时不能忽略分支移动
                     throw new IOException("Git HEAD已被外部修改"); // 不把意外历史当作本次提交基础
                 } // 结束提交前HEAD检查
-                git.onlyTargetChanged(target); // 写入之后再次确认没有其他用户dirty或staging变更
-                committed = git.commit(target, row.id()); // 只提交当前目标路径
+                git.onlyPathsChanged(submittedPaths); // 写入之后再次确认变化仅属于正文与本次索引
+                committed = git.commitPaths(submittedPaths, row.id()); // 正文与目录索引同一提交
                 return complete(row, committed); // Git成功后只处理元数据和索引，不回滚Git
             } // 释放仓库锁
         } catch (HttpException error) { // 预期冲突和路径拒绝保持HTTP语义
@@ -117,6 +132,16 @@ public class CommitterService { // 审批、拒绝与恢复均排入同一全局
                 return complete(row, committed); // 用实际Git证据终结元数据而不回滚已提交正文
             } // 结束Git已成功分支
             boolean restored = true; // 记录是否安全完成本次补偿
+            if (indexRefresh != null) {
+                try {
+                    if (!directoryIndex.rollback(indexRefresh)) {
+                        restored = false; // 外部已改索引时不覆盖对方内容
+                    }
+                } catch (RuntimeException rollback) {
+                    restored = false;
+                    LOG.error("目录索引回滚失败，ingestId={}", row.id());
+                }
+            }
             if (wrote && target != null && desired != null) { // 只回滚本次可能写过的文件
                 try { // 外部并发修改时停止补偿以免覆盖他人内容
                     paths.target(row.space(), row.targetPath()); // 恢复前再次验证真实路径
@@ -126,7 +151,6 @@ public class CommitterService { // 审批、拒绝与恢复均排入同一全局
                         } else { // 新文件失败时删除本次创建的目标
                             Files.delete(target); // 已验证该绝对目标当前仍属于本次写入
                         } // 结束原文恢复分支
-                        git.unstage(target, originalHead); // 只撤销自己的单目标暂存
                     } else { // 检测到外部编辑时保留现场而不覆盖
                         restored = false; // 将恢复受阻明确记录到数据库
                     } // 结束补偿归属检查
@@ -135,6 +159,19 @@ public class CommitterService { // 审批、拒绝与恢复均排入同一全局
                     LOG.error("暂存提交补偿失败，ingestId={}", row.id()); // 不在日志中附带文件内容
                 } // 结束补偿错误处理
             } // 结束写入后补偿
+            if (wrote && target != null) {
+                try {
+                    List<Path> unstage = new ArrayList<>();
+                    unstage.add(target);
+                    if (indexRefresh != null) {
+                        unstage.addAll(indexRefresh.changed());
+                    }
+                    git.unstagePaths(unstage, originalHead); // 只撤销本次正文与索引暂存
+                } catch (Exception rollback) {
+                    restored = false;
+                    LOG.error("暂存提交索引撤销失败，ingestId={}", row.id());
+                }
+            }
             markError(row, restored ? "COMMIT_FAILED" : "ROLLBACK_BLOCKED_EXTERNAL_CHANGE"); // 失败终结为ERROR且说明是否需要人工恢复
             throw new HttpException(500, 50071, restored ? "提交失败，原文已保留" : "提交失败，检测到外部变更需人工恢复"); // 不向客户端暴露Git钩子或文件系统细节
         } finally { // 原文补偿、元数据和恢复核验完成后才释放仓库互斥
@@ -179,6 +216,14 @@ public class CommitterService { // 审批、拒绝与恢复均排入同一全局
     private static boolean baseMatches(String base, byte[] current) { // 新文件与已有文件采用不同强度的基线约束
         return current == null ? base == null || base.isEmpty() : base != null && !base.isEmpty() && base.equals(IngestPaths.hash(current)); // 已有正文缺省hash永远不可覆盖
     } // 结束基线判断
+    private static String parentPath(String path) { // 目标所在目录，根目录为空串
+        if (path == null) {
+            return "";
+        }
+        String normalized = path.replace('\\', '/');
+        int slash = normalized.lastIndexOf('/');
+        return slash < 0 ? "" : normalized.substring(0, slash);
+    }
     private static void writeChecked(Path target, byte[] expected, byte[] desired) throws IOException { // 缩短检查与写入之间的竞态并拒绝链接
         if (expected == null) { // 新文件必须由本次操作独占创建
             try (FileChannel channel = FileChannel.open(target, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) { // 外部文件抢先出现则失败而非覆盖

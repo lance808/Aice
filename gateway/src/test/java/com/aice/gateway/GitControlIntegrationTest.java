@@ -38,6 +38,7 @@ class GitControlIntegrationTest {
     private static final Path DB = Path.of("target", "git-control-" + RUN + ".db").toAbsolutePath(); // 独立业务库
     private static final Path VAULT = Path.of("target", "git-control-vault-" + RUN).toAbsolutePath(); // 独立工作树
     private static final Path REMOTE = Path.of("target", "git-control-remote-" + RUN + ".git").toAbsolutePath(); // 独立裸远程
+    private static final Path SSH = Path.of("target", "git-control-ssh-" + RUN).toAbsolutePath(); // 隔离密钥目录
 
     @DynamicPropertySource // 在容器启动前准备真实 Git 仓库
     static void properties(DynamicPropertyRegistry registry) throws Exception {
@@ -46,6 +47,7 @@ class GitControlIntegrationTest {
         Files.createDirectories(REMOTE);
         registry.add("aice.db.path", () -> DB.toString());
         registry.add("aice.vault.path", () -> VAULT.toString());
+        registry.add("aice.git.ssh-dir", () -> SSH.toString());
         git(VAULT, "init");
         git(VAULT, "config", "user.name", "Test");
         git(VAULT, "config", "user.email", "test@localhost");
@@ -142,6 +144,37 @@ class GitControlIntegrationTest {
         if (data.path("remote").isTextual()) {
             assertThat(data.path("remote").asText()).doesNotContain("@");
         }
+    }
+
+    @Test // 凭据状态与 SSH 密钥只暴露存在性和公钥
+    void credentialsStatusAndSshKeyLifecycle() throws Exception {
+        String token = adminToken();
+        JsonNode status = call(authorized(get("/v1/git/credentials"), token), 200).path("data");
+        assertThat(status.path("https").has("helper")).isTrue();
+        assertThat(status.path("ssh").path("keyExists").asBoolean()).isFalse();
+
+        JsonNode generated = call(authorized(post("/v1/git/credentials/ssh"), token)
+                .contentType("application/json").content("{}"), 200).path("data");
+        assertThat(generated.path("ssh").path("keyExists").asBoolean()).isTrue();
+        assertThat(generated.path("ssh").path("configured").asBoolean()).isTrue(); // 只绑定本仓库
+        assertThat(generated.path("ssh").path("publicKey").asText()).startsWith("ssh-ed25519 "); // 公钥可复制
+
+        call(authorized(post("/v1/git/credentials/ssh"), token).contentType("application/json").content("{}"), 409); // 不静默覆盖
+
+        JsonNode deleted = call(authorized(delete("/v1/git/credentials/ssh"), token), 200).path("data");
+        assertThat(deleted.path("ssh").path("keyExists").asBoolean()).isFalse();
+        assertThat(deleted.path("ssh").path("configured").asBoolean()).isFalse(); // 仓库级命令同时移除
+    }
+
+    @Test // HTTPS 凭据只接受安全的字段组合与 HTTPS 远程
+    void httpsCredentialValidationRejectsUnsafeInput() throws Exception {
+        String token = adminToken();
+        call(authorized(post("/v1/git/credentials/https"), token).contentType("application/json")
+                .content("{\"username\":\"\",\"password\":\"x\"}"), 400);
+        call(authorized(post("/v1/git/credentials/https"), token).contentType("application/json")
+                .content("{\"username\":\"user\",\"password\":\"line\\nbreak\"}"), 400);
+        call(authorized(post("/v1/git/credentials/https"), token).contentType("application/json")
+                .content(json.writeValueAsString(Map.of("remote", "origin", "username", "user", "password", "token"))), 400); // 本地远程不属于 HTTP(S)
     }
 
     private String adminToken() {

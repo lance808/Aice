@@ -28,6 +28,8 @@ class ChatRequest(RetrieveRequest):  # 流式问答复用检索参数
     persona: dict = Field(default_factory=dict)  # 网关只发送所属人设配置
     history: list[HistoryMessage] = Field(default_factory=list, max_length=100)  # 历史只从服务器会话读取
     web: bool = False  # 联网开关：关闭时严格遵守本地资料拒答，开启时允许基于通用知识回答
+    systemPrompt: str = Field(default="", max_length=8000)  # 设置中的自定义要求，不得覆盖事实与引用规则
+    allowChanges: bool = False  # 是否允许按受控围栏提交待审批变更
 class IncrementalRequest(BaseModel):  # 提交后增量任务支持仅关键词或同时同步向量
     model_config = ConfigDict(extra="forbid")  # 禁止扩展到任意磁盘路径
     space: str | None = None  # 省略时只处理白名单中的全部空间

@@ -2,6 +2,7 @@
 (function () {
   'use strict';
   const api = window.AiceAPI;
+  const toolAccess = window.AiceToolAccess;
   const native = typeof window.__TAURI_INTERNALS__?.invoke === 'function';
   const $el = (selector, root = document) => root.querySelector(selector);
   const $all = (selector, root = document) => Array.from(root.querySelectorAll(selector));
@@ -23,6 +24,8 @@
   let toolStatsCache = {};
   let toolEndpointCache = {};
   let toolTokenCache = null;
+  let gitRemoteSnapshot = null; // 最近一次 /v1/git/remote 返回，用于把已保存设置回填到表单并判断添加或更新
+  let gitRemoteFormDirty = false; // 用户正在编辑远程表单时，后台刷新不覆盖输入
   let systemInfoCache = {};
   let vaultFolders = [];
   let treeOpen = null; // 目录树展开状态；null 表示按首次渲染自动展开全部
@@ -38,11 +41,30 @@
   let docFilterKey = '';
   let logFilterKey = '';
   let logSearchTimer = null;
+  let docsRefreshSignature = ''; // 自动刷新的数据指纹：无变化不重绘文档列表
+  let logsRefreshSignature = ''; // 无变化不重绘日志表格
+  let homeRefreshSignature = ''; // 无变化不重绘概览图表与 KPI
+  let pendingRefreshSignature = ''; // 无变化不重绘审批列表与角标
+  let docsAutoBusy = false;
+  let logsAutoBusy = false;
+  let homeAutoBusy = false;
+  let approvalsAutoBusy = false;
+  let pendingRefreshInFlight = null;
+  let notificationReadKeys = new Set(); // 已在本次会话点开看过的通知，后台轮询不重复点亮铃铛
   const DOC_PAGE_SIZE = 20;
   const LOG_PAGE_SIZE = 20;
 
   function esc(value) {
     return String(value == null ? '' : value).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+  function renderMarkdown(text, citations) { // 回答、历史消息与文档预览共用 Markdown 渲染，缺失渲染器时退回转义纯文本
+    const source = String(text == null ? '' : text);
+    const lib = window.AiceMarkdown;
+    if (lib && typeof lib.render === 'function') {
+      const html = lib.render(source, { citations: Array.isArray(citations) ? citations : [] });
+      if (html) return html;
+    }
+    return source.trim() ? `<p>${esc(source).replace(/\n/g, '<br>')}</p>` : '';
   }
   function fmtBytes(bytes) {
     const value = Number(bytes || 0);
@@ -165,7 +187,6 @@
   let bootActiveKey = '';
   let bootStatus = null;
   let bootFailed = false;
-  let bootCancelled = false;
   let bootPhaseKey = '';
   let bootFlow = false; // 启动页是否仍处于同一次启动流程；只有新流程才允许重置进度
   let bootStepsShown = 0; // 已展示的最大步骤，避免状态抖动让进度退回第一项
@@ -280,15 +301,12 @@
     }, 250);
   }
   async function bootUntilReady(initial, cold = true, opts = {}) {
-    bootCancelled = false;
     showBoot(initial, bootFlow); // 已在启动页时不重置已推进的步骤和日志
     if (initial?.phase !== 'starting') {
       api.invoke('start_local').catch(() => { /* 失败由状态轮询显示 */ }); // 启动在后台完成，避免等待命令返回时界面冻结
     }
     for (let attempt = 0; attempt < 240; attempt += 1) {
-      if (bootCancelled) return null; // 用户选择稍后启动后不再自动跳转登录
       await new Promise((resolve) => setTimeout(resolve, 500));
-      if (bootCancelled) return null;
       let status;
       try { status = await api.invoke('local_status'); } catch (error) { continue; }
       if (cold && status.phase === 'stopped') status = { ...status, message: '正在启动本地服务。' }; // 启动命令尚未落到控制文件时按启动中展示
@@ -439,7 +457,13 @@
       setInterval(async () => {
         if (!state.loggedIn) return;
         try { applySystemStatus(await api.request('/v1/system/status')); } catch (error) { /* 状态刷新失败不打断工作台 */ }
+        if (state.view === 'tools') refreshToolsLive(); // 停留在工具页时同步外部调用记录与开关状态
       }, 10000);
+      setInterval(() => { autoRefreshDocs(); }, 15000); // 文档页静默自动刷新
+      setInterval(() => { autoRefreshLogs(); }, 20000); // 变更日志静默自动刷新（仅第 1 页）
+      setInterval(() => { autoRefreshApprovals(); }, 15000); // 审批页静默自动刷新，保留勾选与筛选
+      setInterval(() => { autoRefreshHome(); }, 30000); // 概览静默自动刷新，无变化不重绘
+      setInterval(() => { autoRefreshGlobalPending(); }, 30000); // 任意页面同步待审批角标与通知
     }
     await loadAll();
   }
@@ -589,6 +613,115 @@
     return { items, total, page: 1, size: 100, loaded: items.length };
   }
 
+  async function loadVaultFolders(spaceList) { // 读取各空间真实目录树，供侧栏目录与新建文档下拉使用
+    const folders = [];
+    for (const space of spaceList) {
+      try {
+        const tree = await api.request(`/v1/vault/tree?space=${encodeURIComponent(space.id)}`);
+        const collect = (nodes) => (nodes || []).forEach((node) => {
+          if (node.type !== 'directory') return; // 文件不进入目录树
+          const path = node.path || node.name;
+          folders.push({ space: space.id, spaceName: space.name, folder: path, path });
+          collect(node.children);
+        });
+        collect(tree);
+      } catch (error) { /* 单个空间目录不可读时继续使用其他空间 */ }
+    }
+    return folders;
+  }
+
+  async function refreshDocsLive(options = {}) { // 自动刷新文档页：重新读取文档、空间、目录树与索引统计，保留当前筛选和分页
+    const silent = options?.silent === true;
+    const [spacePayload, docPayload] = await Promise.all([
+      api.request('/v1/spaces'),
+      loadAllDocs(),
+    ]);
+    const nextSpaces = (spacePayload || []).map((item) => ({ id: item.id, name: item.name }));
+    const nextFolders = await loadVaultFolders(nextSpaces);
+    const stats = await api.request('/v1/documents/stats').catch(() => null);
+    const signature = JSON.stringify([nextSpaces, nextFolders, docPayload || {}, stats || null]);
+    if (silent && signature === docsRefreshSignature) return false; // 无变化不重绘列表和目录树
+    docsRefreshSignature = signature;
+    spaces = nextSpaces;
+    vaultFolders = nextFolders;
+    fillDocs(docPayload || { items: [], total: 0 });
+    if (stats) { docStatsCache = stats; applyDocStats(stats); }
+    if (state.docFilter.space !== 'all' && !spaces.some((space) => space.id === state.docFilter.space)) {
+      state.docFilter.space = 'all';
+      state.space = null;
+    }
+    if (state.docFilter.folder !== 'all') { // 当前文件夹已不存在时退回全部，否则保留目录筛选
+      const parsed = parseFolderKey(state.docFilter.folder);
+      const node = parsed ? folderTreeData().get(parsed.spaceId) : null;
+      if (!parsed || !node || (parsed.path && !node.dirs.has(parsed.path))) state.docFilter.folder = 'all';
+    }
+    renderDocs(); // 保留当前筛选与页码；文档数量减少时由 renderDocs 收敛到有效页
+    return true;
+  }
+
+  async function refreshHomeLive(options = {}) { // 自动刷新概览：同步仪表盘、运行状态、存储、文档与待审批，不重置其他页面状态
+    const silent = options?.silent === true;
+    const results = await Promise.allSettled([
+      api.request('/v1/dashboard/overview?days=30'),
+      api.request('/v1/system/status'),
+      api.request('/v1/system/health'),
+      api.request('/v1/system/storage'),
+      api.request('/v1/documents/stats'),
+      loadAllDocs(),
+      api.request('/v1/pending'),
+      api.request('/v1/pending/stats'),
+    ]);
+    if (results[0].status !== 'fulfilled') throw results[0].reason || new Error('加载概览失败');
+    const value = (index) => results[index].status === 'fulfilled' ? results[index].value : null;
+    const signature = JSON.stringify([results[0].value, value(2), value(3), value(4), value(5), value(6), value(7)]);
+    if (silent && signature === homeRefreshSignature) return false; // 无变化不重绘图表，也不触发数字滚动
+    homeRefreshSignature = signature;
+    const statusData = value(1);
+    overview = results[0].value || { kpi: {}, trend: [], spaces: [] };
+    if (results[2].status === 'fulfilled') fillHealth(value(2));
+    if (results[3].status === 'fulfilled') storageCache = value(3) || {};
+    if (results[4].status === 'fulfilled') { docStatsCache = value(4) || {}; applyDocStats(docStatsCache); }
+    if (results[5].status === 'fulfilled') fillDocs(value(5) || { items: [], total: 0 });
+    if (results[6].status === 'fulfilled') fillApprovals(value(6) || []);
+    if (results[7].status === 'fulfilled') state.pendingStats = value(7) || state.pendingStats;
+    fillOverview(statusData, !silent); // 静默刷新直接更新数值，不播放数字增长动画
+    refreshStaticStats();
+    updateBadges();
+    return true;
+  }
+
+  function canAutoRefreshView(view) { // 页面激活、窗口可见且没有弹窗时自动刷新不打断操作
+    return state.loggedIn && !document.hidden && state.view === view && !$el('#modalRoot')?.classList.contains('is-open');
+  }
+  async function autoRefreshDocs() { // 文档页每 15 秒静默刷新
+    if (docsAutoBusy || !canAutoRefreshView('docs')) return;
+    docsAutoBusy = true;
+    try { await refreshDocsLive({ silent: true }); } catch (error) { /* 保留当前内容，下个周期重试 */ }
+    finally { docsAutoBusy = false; }
+  }
+  async function autoRefreshHome() { // 概览每 30 秒静默刷新
+    if (homeAutoBusy || !canAutoRefreshView('home')) return;
+    homeAutoBusy = true;
+    try { await refreshHomeLive({ silent: true }); } catch (error) { /* 保留当前内容，下个周期重试 */ }
+    finally { homeAutoBusy = false; }
+  }
+  async function autoRefreshApprovals() { // 审批页每 15 秒静默刷新列表、统计与角标
+    if (approvalsAutoBusy || !canAutoRefreshView('approvals')) return;
+    approvalsAutoBusy = true;
+    try { await refreshPendingLive({ silent: true }); } catch (error) { /* 保留当前内容，下个周期重试 */ }
+    finally { approvalsAutoBusy = false; }
+  }
+  async function autoRefreshLogs() { // 日志页每 20 秒静默刷新；只在第 1 页自动刷新，避免翻阅历史页时记录移位
+    if (logsAutoBusy || logPage !== 1 || !canAutoRefreshView('logs')) return;
+    logsAutoBusy = true;
+    try { await loadLogs({ silent: true }); } catch (error) { /* 保留当前内容，下个周期重试 */ }
+    finally { logsAutoBusy = false; }
+  }
+  async function autoRefreshGlobalPending() { // 全局每 30 秒读取待审批与通知，不在该页也能保持角标最新
+    if (!state.loggedIn || document.hidden) return;
+    await refreshPendingLive({ silent: true });
+  }
+
   async function loadAll() {
     const results = await Promise.allSettled([
       api.request('/v1/dashboard/overview?days=30'),
@@ -621,19 +754,7 @@
     const statusData = value(2);
     const rawSpaces = value(3) || [];
     spaces = rawSpaces.map((item) => ({ id: item.id, name: item.name }));
-    vaultFolders = [];
-    for (const space of spaces) {
-      try {
-        const tree = await api.request(`/v1/vault/tree?space=${encodeURIComponent(space.id)}`); // 读取每个空间真实目录树
-        const collect = (nodes) => (nodes || []).forEach((node) => { // 递归收集全部层级目录
-          if (node.type !== 'directory') return; // 文件不进入目录树
-          const path = node.path || node.name; // 目录使用空间内完整相对路径
-          vaultFolders.push({ space: space.id, spaceName: space.name, folder: path, path }); // 保留空间归属避免同名目录混淆
-          collect(node.children); // 继续收集子目录
-        });
-        collect(tree);
-      } catch (error) { /* 单个空间目录不可读时继续使用其他空间 */ }
-    }
+    vaultFolders = await loadVaultFolders(spaces);
     fillConversations(value(4) || []);
     fillDocs(value(5) || { items: [], total: 0 });
     fillApprovals(value(6) || []);
@@ -683,6 +804,41 @@
     }
   }
 
+  const ROOT_FOLDER = '根目录'; // 文档位于空间根目录时的内部目录标识
+  function rootFolderKey(spaceId) { // 树节点筛选键：空间编号 + 空目录路径
+    return `${spaceId}::`;
+  }
+  function parseFolderKey(key) { // 拆分「空间编号::目录路径」；空路径代表空间根目录
+    const value = String(key == null ? '' : key);
+    const cut = value.indexOf('::');
+    if (cut <= 0) return null;
+    const path = value.slice(cut + 2);
+    return { spaceId: value.slice(0, cut), path, folder: path || ROOT_FOLDER };
+  }
+  function folderChoicesFor(spaceId) { // 读取某个空间内真实存在的全部文件夹
+    const node = folderTreeData().get(spaceId);
+    return node ? [...node.dirs].sort((a, b) => a.localeCompare(b, 'zh')) : [];
+  }
+  function selectDocFolder(key) { // 选中目录：根目录与普通目录共用同一筛选，不把根目录文档漏掉
+    const value = key || 'all';
+    if (value === 'all') {
+      state.docFilter.folder = 'all';
+    } else {
+      const parsed = parseFolderKey(value);
+      if (!parsed) return;
+      state.docFilter.folder = value;
+      state.docFilter.space = parsed.spaceId; // 目录所属空间同步成为当前空间，避免与顶部空间筛选冲突
+      state.space = parsed.spaceId;
+      if (parsed.path) { // 选中深层目录时确保所有祖先在侧栏中展开
+        if (!treeOpen) treeOpen = new Set();
+        const parts = parsed.path.split('/');
+        for (let index = 1; index <= parts.length; index += 1) treeOpen.add(`${parsed.spaceId}::${parts.slice(0, index).join('/')}`);
+      }
+    }
+    docPage = 1;
+    renderDocs();
+  }
+
   function folderTreeData() { // 汇总空间内真实目录的层级结构
     const map = new Map(); // spaceId -> { name, dirs: Set<相对路径> }
     const ensure = (spaceId, name) => {
@@ -701,7 +857,7 @@
     return map;
   }
 
-  function renderFolderNodes(spaceId, node) { // 按层级渲染可折叠目录
+  function renderFolderNodes(spaceId, node, depthStart = 0) { // 按层级渲染可折叠目录
     const byParent = new Map(); // 父路径 -> 直接子路径
     [...node.dirs].sort().forEach((path) => {
       const cut = path.lastIndexOf('/');
@@ -727,7 +883,7 @@
         if (open && children.length) walk(path, depth + 1); // 只渲染已展开的子级
       });
     };
-    walk('', 0);
+    walk('', depthStart);
     return rows.join('');
   }
 
@@ -750,9 +906,15 @@
         <button type="button" class="tree-arrow is-leaf"></button>
         <button type="button" class="tree-item" data-folder="all">${icon('folder', 'ic ic-14')}<span>全部</span></button>
       </div>`;
-      const groups = [...data.entries()].filter(([, node]) => node.dirs.size > 0).map(([spaceId, node]) => {
-        const rows = renderFolderNodes(spaceId, node);
-        return `<div class="tree-group"><div class="tree-space">${esc(node.name)}</div>${rows}</div>`;
+      const groups = [...data.entries()].map(([spaceId, node]) => { // 每个空间的根目录本身也是可点击目录，即使没有子文件夹
+        const rootKey = rootFolderKey(spaceId);
+        const rootActive = state.docFilter.folder === rootKey;
+        const rootCount = docs.filter((doc) => doc.spaceId === spaceId && doc.folder === ROOT_FOLDER).length;
+        const rows = renderFolderNodes(spaceId, node, 1); // 子文件夹缩进一级，体现根目录与子级的从属关系
+        return `<div class="tree-group"><div class="tree-row tree-root-row${rootActive ? ' is-active' : ''}" style="--tree-depth:0">
+          <button type="button" class="tree-arrow is-leaf"></button>
+          <button type="button" class="tree-item tree-root-item" data-folder="${esc(rootKey)}" title="查看 ${esc(node.name)} 的根目录">${icon('folder', 'ic ic-12')}<span>${esc(node.name)}</span>${rootCount ? `<em>${rootCount}</em>` : ''}</button>
+        </div>${rows}</div>`;
       }).join('');
       tree.innerHTML = `<div class="tree-title">目录</div>${allRow}${groups || '<div class="tree-empty">还没有目录</div>'}`;
     }
@@ -783,15 +945,7 @@
     if (node) node.textContent = `本周 ${week} 次对话`;
   }
   function messageHtml(text, citations) {
-    let safe = esc(text).replace(/\n/g, '<br>');
-    if (Array.isArray(citations)) {
-      citations.forEach((citation) => {
-        if (citation && citation.number) {
-          safe = safe.split(`[${citation.number}]`).join(`<button type="button" class="cite" data-cite-num="${citation.number}">${citation.number}</button>`);
-        }
-      });
-    }
-    return `<p>${safe}</p>`;
+    return renderMarkdown(text, citations); // 历史会话与实时回答使用同一套 Markdown 渲染
   }
   function fillMessages(detail) {
     const list = [];
@@ -906,10 +1060,12 @@
   function fillTools(items) {
     tools.length = 0;
     items.forEach((item, index) => {
+      const isHttp = item.kind === 'HTTP';
+      const fallbackMcp = `http://127.0.0.1:${state.service.appliedPort || api.currentPort()}/mcp`;
       tools.push({
         id: item.id,
         name: item.name,
-        kind: (item.kind === 'HTTP' ? 'HTTP 接入' : 'MCP 客户端'),
+        kind: toolAccess.accessCategory(item),
         icon: (item.name || 'T').slice(0, 2).toUpperCase(),
         color: ['#151a23', '#9a6b3f', '#6c4fd3', '#4d6bfe'][index % 4],
         status: item.status === 'paused' ? 'paused' : item.status === 'disconnected' ? 'disconnected' : 'connected',
@@ -917,9 +1073,11 @@
         capsRaw: item.caps || [],
         calls: String(item.calls || 0),
         last: item.lastUsedAt ? relTime(item.lastUsedAt) : '从未连接',
-        endpoint: item.endpoint || 'mcp://local',
+        endpoint: toolAccess.endpointForTool(item, isHttp ? item.endpoint : (toolEndpointCache?.url || fallbackMcp)),
+        authHint: toolAccess.authHint(item),
         rateLimitPerMin: item.rateLimitPerMin || 120,
         space: item.space || 'personal',
+        spacePermissions: Array.isArray(item.spacePermissions) ? item.spacePermissions : [],
       });
     });
   }
@@ -948,6 +1106,25 @@
       copyToken.title = toolTokenCache?.masked ? '复制掩码' : '尚无工具令牌';
     }
   }
+  async function refreshToolsLive() { // 轻量刷新工具页：外部 MCP 调用后无需重载整个工作台即可看到最近调用
+    if (!state.loggedIn) return;
+    try {
+      const [list, callPayload, stats, endpoint] = await Promise.all([
+        api.request('/v1/tools'),
+        api.request('/v1/tools/calls?size=30'),
+        api.request('/v1/tools/stats'),
+        api.request('/v1/tools/endpoint'),
+      ]);
+      toolStatsCache = stats || {};
+      toolEndpointCache = endpoint || {};
+      try { toolTokenCache = await api.request('/v1/tools/token'); } catch (error) { toolTokenCache = null; } // 删除全部工具后令牌接口返回 404
+      fillTools(list || []);
+      fillCalls(callPayload || { items: [] });
+      fillToolSummary();
+      renderTools();
+      renderCalls();
+    } catch (error) { /* 自动刷新失败保留当前显示，下一次导航或轮询再重试 */ }
+  }
   function fillCalls(payload) {
     calls.length = 0;
     (payload.items || []).forEach((item) => {
@@ -955,7 +1132,7 @@
         tool: item.tool || item.tool_id || '工具',
         cap: mapToolCaps([item.capability])[0] || item.capability || '调用',
         target: item.target || '—',
-        cost: item.durationMs ? item.durationMs + ' ms' : '—',
+        cost: item.durationMs != null ? item.durationMs + ' ms' : '—',
         result: item.result === 'FAIL' ? '失败' : item.result === 'PENDING' ? '待审批' : '成功',
         time: hhmm(item.at) || relTime(item.at),
       });
@@ -1112,7 +1289,7 @@
       pending: dateSeries(approvals, 'createdAt', () => 1, 14),
     };
   }
-  function fillOverview(statusData) {
+  function fillOverview(statusData, animate = true) {
     const kpi = overview.kpi || {};
     const pending = Number(kpi.pending || 0);
     state.kpi = { chat: Number(kpi.chatToday || 0), docs: Number(kpi.docs || 0), chunks: Number(kpi.chunks || 0), pending };
@@ -1126,7 +1303,7 @@
       donutData.push({ label: spaceName(item.id), value: Number(item.chunks || 0), color: palette[index % palette.length] });
     });
     applyStorage(storageCache.usedBytes != null ? storageCache : (overview.storage || {}));
-    renderKpis(true);
+    renderKpis(animate);
     renderTrendChart();
     renderDonut();
     renderHealth();
@@ -1245,16 +1422,21 @@
     const pending = approvals.filter((item) => item.status === 'pending').length;
     const nav = $el('#navApprovalBadge');
     if (nav) { nav.textContent = String(pending); nav.hidden = pending === 0; }
-    ['#kpiPending', '#sbPending', '#approvalTabCount', '#apprStatPending'].forEach((selector) => {
+    ['#kpiPending', '#sbPending', '#apprStatPending'].forEach((selector) => {
       const node = $el(selector);
       if (node) node.textContent = String(pending);
     });
+    const tabCount = $el('#approvalTabCount');
+    if (tabCount) { tabCount.textContent = String(pending); tabCount.hidden = pending === 0; } // 没有待处理时不显示高亮蓝色数量点
     renderNotificationsBadge(pending);
     renderSyncStatus();
   };
   function renderNotificationsBadge(pendingCount) {
     const pending = pendingCount == null ? approvals.filter((item) => item.status === 'pending').length : pendingCount;
-    const unread = notificationsCache.filter((item) => !item.read).length;
+    const noticeKey = (item) => `${item?.type || ''}|${item?.title || ''}|${item?.body || ''}|${item?.link || ''}`;
+    const unread = state.notifRead
+      ? notificationsCache.filter((item) => !item.read && !notificationReadKeys.has(noticeKey(item))).length
+      : notificationsCache.filter((item) => !item.read).length;
     const badge = $el('#notifBtn i');
     if (badge) { badge.textContent = String(unread); badge.style.display = unread ? '' : 'none'; }
   }
@@ -1268,18 +1450,57 @@
     return conv;
   }
   function renderAnswer(message) {
-    let text = esc(message.plain || '').replace(/\n/g, '<br>');
-    (message.citations || []).forEach((citation) => {
-      if (citation && citation.number) {
-        text = text.split(`[${citation.number}]`).join(`<button type="button" class="cite" data-cite-num="${citation.number}">${citation.number}</button>`);
-      }
-    });
-    let html = `<p>${text}</p>`;
+    let html = renderMarkdown(message.plain || '', message.citations || []); // 标题、表格、代码块与列表按网页对话样式输出
     if (message.refused) html += `<p style="font-size:9px;color:var(--text-4);margin-top:6px">本次未找到足够证据，已明确拒答</p>`;
     if (message.unreferenced) html += `<p class="general-note">本回答未使用本地资料，来自模型通用知识，请自行核实</p>`; // 与本地引用回答明确区分
     if (message.truncated) html += `<p class="truncate-note">回答达到输出上限，可能不完整；可在模型设置中把「最大输出」设为 0（自动）或增大上限</p>`; // 截断不再整轮拒答
     if (message.error) html += `<p class="answer-error">${esc(message.error)}</p>`; // 保留真实失败原因，避免用户只看到固定拒答文案
+    if (Array.isArray(message.changes) && message.changes.length) {
+      html += `<div class="change-list">${message.changes.map((item) => {
+        const ok = item.status === 'STAGED' || item.status === 'DEDUPLICATED';
+        const label = item.status === 'DEDUPLICATED' ? '内容未变化，已复用' : ok ? '已提交待审批' : '未能提交';
+        return `<div class="change-item ${ok ? 'is-ok' : 'is-error'}"><span class="change-state">${esc(label)}</span><b>${esc(item.targetPath || '')}</b>${item.message ? `<p>${esc(item.message)}</p>` : ''}</div>`;
+      }).join('')}</div>`; // 只展示目标与状态，不重复粘贴正文
+    } // 提交结果展示结束
     return html;
+  }
+  async function refreshPendingAfterChange() {
+    try {
+      const [pending, stats] = await Promise.all([
+        api.request('/v1/pending'),
+        api.request('/v1/pending/stats'),
+      ]);
+      fillApprovals(pending || []);
+      state.pendingStats = stats || state.pendingStats;
+      updateBadges();
+    } catch (error) { /* 提交成功已由回答展示，刷新失败不打断对话 */ }
+  }
+  async function refreshPendingLive(options = {}) { // 审批列表 + 待审批统计 + 通知共用同一次读取，防止并发重复请求
+    const silent = options?.silent === true;
+    if (pendingRefreshInFlight) return pendingRefreshInFlight;
+    const task = (async () => {
+      try {
+        const [pending, stats, notices] = await Promise.all([
+          api.request('/v1/pending'),
+          api.request('/v1/pending/stats'),
+          api.request('/v1/notifications').catch(() => null),
+        ]);
+        const signature = JSON.stringify([pending || [], stats || {}, notices || null]);
+        if (silent && signature === pendingRefreshSignature) return false; // 无变化不重绘
+        pendingRefreshSignature = signature;
+        fillApprovals(pending || []);
+        state.pendingStats = stats || state.pendingStats;
+        if (Array.isArray(notices)) notificationsCache = notices;
+        if (state.view === 'approvals' && !$el('#modalRoot')?.classList.contains('is-open')) renderApprovals();
+        else updateBadges();
+        return true;
+      } catch (error) {
+        if (!silent) throw error;
+        return false; // 自动刷新失败保留现有显示，下个周期重试
+      }
+    })();
+    pendingRefreshInFlight = task.finally(() => { pendingRefreshInFlight = null; });
+    return pendingRefreshInFlight;
   }
   sendChat = function () {
     if (state.chatGenerating) { toast('正在生成，请先停止或稍候', 'warn'); return; }
@@ -1290,7 +1511,7 @@
     let conv = conversations.find((item) => item.id === state.currentConv);
     if (!conv) conv = appendTempConversation(text);
     conv.messages.push({ role: 'user', text });
-    const reply = { role: 'assistant', streaming: true, plain: '', html: '', reasoning: '', sources: 0, citations: [], meta: '', followUps: [] };
+    const reply = { role: 'assistant', streaming: true, plain: '', html: '', reasoning: '', sources: 0, citations: [], changes: [], meta: '', followUps: [] };
     conv.messages.push(reply);
     conv.preview = '正在生成回答…';
     conv.time = '刚刚';
@@ -1310,7 +1531,7 @@
     const paint = () => {
       reply.plain = streamed;
       reply.reasoning = reasoning;
-      reply.html = `<p>${esc(streamed).replace(/\n/g, '<br>')}${reply.streaming ? '<span class="stream-caret"></span>' : ''}</p>`;
+      reply.html = renderMarkdown(streamed, reply.citations); // 流式过程同样按 Markdown 渲染，样式不在结束后跳变
       renderChat();
     };
     const schedule = () => {
@@ -1351,6 +1572,12 @@
           reply.refused = parsed.refused === true;
           reply.unreferenced = parsed.unreferenced === true; // 联网回答没有本地资料时不再提示引用缺失
           reply.truncated = parsed.truncated === true; // 输出达到上限时保留部分回答并提示
+          if (Array.isArray(parsed.changes) && parsed.changes.length) { // 内置问答提交到待审批的结果
+            reply.changes = parsed.changes;
+            refreshPendingAfterChange(); // 审批页与状态栏立即反映新提交
+          } else {
+            reply.changes = [];
+          }
           reply.html = renderAnswer(reply);
           reply.sources = (reply.citations || []).length;
           lastAnswer = streamed;
@@ -1369,7 +1596,7 @@
       if (error.name === 'AbortError') {
         reply.streaming = false;
         reply.plain = streamed;
-        reply.html = `<p>${esc(streamed || '已停止生成')}…</p><p style="font-size:9px;color:var(--text-4);margin-top:6px">已停止生成</p>`;
+        reply.html = `${renderMarkdown(streamed || '已停止生成')}<p style="font-size:9px;color:var(--text-4);margin-top:6px">已停止生成</p>`;
         reply.meta = '生成已停止';
         reply.sources = 0;
         conv.preview = '生成已停止';
@@ -1381,7 +1608,7 @@
       }
       reply.streaming = false;
       reply.plain = streamed;
-      reply.html = `<p>${esc(streamed || '生成失败')}</p><p style="font-size:9px;color:var(--danger);margin-top:6px">${esc(error.message || '生成失败')}</p>`;
+      reply.html = `${renderMarkdown(streamed || '生成失败')}<p style="font-size:9px;color:var(--danger);margin-top:6px">${esc(error.message || '生成失败')}</p>`;
       if (error.status === 404 && payload.conversationId) { // 会话已被清理时下一次提问重新建立
         conv.id = 'temp-' + Date.now();
         state.currentConv = conv.id;
@@ -1470,8 +1697,8 @@
           <div class="msg-name"><b>Aice</b><span>${esc(modelName)}</span></div>
           ${thinking}
           ${message.streaming
-            ? `<div class="answer streaming"><span class="stream-text">${esc(message.plain || '')}</span><span class="stream-cursor"></span></div>`
-            : `<div class="answer">${message.html || ''}</div>`}
+            ? `<div class="answer md streaming">${message.html || (message.plain ? esc(message.plain) : '<p><span class="stream-caret"></span></p>')}</div>`
+            : `<div class="answer md">${message.html || ''}</div>`}
           ${noCite}
           ${tools}
           ${sourceBar}
@@ -1576,7 +1803,8 @@
       <td><span class="row-go">${icon('chev-r', 'ic ic-12')}</span></td>
     </tr>`).join('') : `<tr><td colspan="8"><div class="empty-mini">${state.approvalFilter === 'pending' ? '没有待处理的审批' : '暂无记录'}</div></td></tr>`;
     const pendingCount = approvals.filter((item) => item.status === 'pending').length;
-    if ($el('#approvalTabCount')) $el('#approvalTabCount').textContent = String(pendingCount);
+    const tabCount = $el('#approvalTabCount');
+    if (tabCount) { tabCount.textContent = String(pendingCount); tabCount.hidden = pendingCount === 0; }
     if ($el('#approvalCount')) $el('#approvalCount').textContent = state.approvalFilter === 'pending' ? `${pendingCount} 条待处理` : `${list.length} 条记录`;
     updateBulkBar(visiblePending);
     refreshApprovalStats();
@@ -1756,21 +1984,7 @@
 
   /* ---------------- 文档 ---------------- */
   function simpleMarkdown(text) {
-    const escaped = esc(text);
-    const lines = escaped.split('\n');
-    let html = '';
-    let inList = false;
-    lines.forEach((line) => {
-      const trimmed = line.trim();
-      if (trimmed.startsWith('### ')) { html += `<h3>${trimmed.slice(4)}</h3>`; inList = false; }
-      else if (trimmed.startsWith('## ')) { html += `<h2>${trimmed.slice(3)}</h2>`; inList = false; }
-      else if (trimmed.startsWith('# ')) { html += `<h1>${trimmed.slice(2)}</h1>`; inList = false; }
-      else if (/^[-*] /.test(trimmed)) { if (!inList) { html += '<ul>'; inList = true; } html += `<li>${trimmed.slice(2)}</li>`; }
-      else if (trimmed === '') { if (inList) { html += '</ul>'; inList = false; } }
-      else { if (inList) { html += '</ul>'; inList = false; } html += `<p>${trimmed}</p>`; }
-    });
-    if (inList) html += '</ul>';
-    return html || '<p class="muted">空文档</p>';
+    return renderMarkdown(text, []) || '<p class="muted">空文档</p>'; // 文档预览与回答共用渲染器，表格与代码块同样成型
   }
   openDocModal = async function (id) {
     const doc = docs.find((item) => item.id === id);
@@ -1789,7 +2003,7 @@
           <div><span>检索块</span><b>${detail.chunkCount || 0} 块 · ${fmtBytes(detail.sizeBytes)}</b></div>
         </div>
         <div class="reader-tabs" id="readerTabs"><button type="button" data-reader="preview" class="is-active">预览</button><button type="button" data-reader="versions">版本</button><button type="button" data-reader="info">信息</button></div>
-        <div class="reader-panel" id="readerPreview"><div class="doc-preview">${simpleMarkdown(content.content || '')}</div></div>
+        <div class="reader-panel" id="readerPreview"><div class="doc-preview md">${simpleMarkdown(content.content || '')}</div></div>
         <div class="reader-panel" id="readerVersions" hidden><div class="empty-mini">正在读取 Git 历史…</div></div>
         <div class="reader-panel" id="readerInfo" hidden><div class="doc-info-grid"><div><span>路径</span><b>${esc(detail.path)}</b></div><div><span>标签</span><b>${esc((detail.tags || []).join(' · ') || '无')}</b></div><div><span>内容摘要</span><b>${esc((detail.contentHash || '').slice(0, 12))}</b></div><div><span>提交</span><b>${esc(detail.commit || '—')}</b></div></div></div>`,
         footer: `<button type="button" class="btn ghost reader-fav-btn ${detail.favorite ? 'is-on' : ''}" id="docFavModal">${icon('star', 'ic ic-14')}<span>${detail.favorite ? '已收藏' : '收藏'}</span></button><button type="button" class="btn ghost" id="docEdit">${icon('edit', 'ic ic-14')}编辑</button><button type="button" class="btn ghost danger-text" id="docDelete">${icon('trash', 'ic ic-14')}删除</button><button type="button" class="btn ghost" id="docRebuild">${icon('refresh', 'ic ic-14')}重建索引</button><span class="spacer"></span><button type="button" class="btn ghost" data-close>关闭</button>`,
@@ -1914,9 +2128,11 @@
         root.querySelector('#deleteSpaceConfirmBtn')?.addEventListener('click', async () => {
           const confirm = root.querySelector('#deleteSpaceConfirm').value.trim();
           try {
-            await api.request(`/v1/spaces/${encodeURIComponent(id)}?confirm=${encodeURIComponent(confirm)}`, { method: 'DELETE' });
+            const result = await api.request(`/v1/spaces/${encodeURIComponent(id)}?confirm=${encodeURIComponent(confirm)}`, { method: 'DELETE' });
             closeModal();
-            toast(`空间 ${spaceName(id)} 已删除`, 'warn');
+            if (result?.syncStatus === 'PUSHED') toast(`空间 ${spaceName(id)} 已删除 · 已同步到云端`, 'warn');
+            else if (result?.syncStatus === 'FAILED') toast(`空间 ${spaceName(id)} 已删除 · 云端同步失败：${result.syncMessage || '请稍后在 Git 同步中手动推送'}`, 'danger', 6000);
+            else toast(`空间 ${spaceName(id)} 已删除`, 'warn');
             await loadAll();
           } catch (error) { toast(error.message || '删除失败', 'danger'); }
         });
@@ -1924,14 +2140,31 @@
     });
   }
 
+  const NEW_FOLDER_OPTION = '__new_folder__'; // 新建文档弹窗里手动填写新文件夹的选项值
+  function docFolderOptionsHtml(spaceId, selected) { // 目录下拉读取真实文件夹列表，并额外提供新建入口
+    const folders = folderChoicesFor(spaceId);
+    const current = selected && folders.includes(selected) ? selected : '';
+    return `<option value="" ${current ? '' : 'selected'}>空间根目录</option>`
+      + folders.map((path) => `<option value="${esc(path)}" ${path === current ? 'selected' : ''}>${esc(path)}</option>`).join('')
+      + `<option value="${NEW_FOLDER_OPTION}">＋ 新建文件夹…</option>`;
+  }
+
   function openCreateDocModal(presetSpace) {
     const today = new Date().toISOString().slice(0, 10);
-    const spaceOptions = spaces.map((space) => `<option value="${esc(space.id)}" ${space.id === (presetSpace || (state.docFilter.space !== 'all' ? state.docFilter.space : spaces[0]?.id)) ? 'selected' : ''}>${esc(space.name)}</option>`).join('');
-    const defaultFolder = !presetSpace && state.docFilter.folder !== 'all' ? String(state.docFilter.folder).split('::').pop() : '';
+    const filter = state.docFilter;
+    let selectedSpace = presetSpace || (filter.space !== 'all' ? filter.space : '');
+    let selectedFolder = '';
+    if (!presetSpace && filter.folder !== 'all') {
+      const parsed = parseFolderKey(filter.folder);
+      if (parsed) { selectedSpace = parsed.spaceId; selectedFolder = parsed.path; } // 当前选中的根目录或子目录成为默认目录
+    }
+    if (!spaces.some((space) => space.id === selectedSpace)) selectedSpace = spaces[0]?.id || 'personal';
+    const spaceOptions = spaces.map((space) => `<option value="${esc(space.id)}" ${space.id === selectedSpace ? 'selected' : ''}>${esc(space.name)}</option>`).join('');
     openModal({
       title: '新建文档', sub: '目录索引自动生成；普通文档的元数据可留空', size: 'md',
       body: `<div class="form-modal">
-        <div class="form-row"><label class="field"><span>空间</span><select id="createDocSpace">${spaceOptions || '<option value="personal">个人</option>'}</select></label><label class="field"><span>目录</span><input type="text" id="createDocFolder" value="${esc(defaultFolder)}" placeholder="留空写入空间根目录，例如：规范/指南" autocomplete="off"></label></div>
+        <div class="form-row"><label class="field"><span>空间</span><select id="createDocSpace">${spaceOptions || '<option value="personal">个人</option>'}</select></label><label class="field"><span>目录</span><select id="createDocFolder">${docFolderOptionsHtml(selectedSpace, selectedFolder)}</select></label></div>
+        <label class="field" id="createDocNewFolderField" hidden><span>新文件夹名称</span><input type="text" id="createDocNewFolder" maxlength="200" placeholder="例如：规范/指南，支持多级目录" autocomplete="off"></label>
         <div class="form-row"><label class="field"><span>标题</span><input type="text" id="createDocTitle" placeholder="文档标题"></label><label class="field"><span>文件名</span><input type="text" id="createDocFile" placeholder="留空则用标题.md"></label></div>
         <label class="field"><span>summary（可选）</span><input type="text" id="createDocSummary" placeholder="留空则使用标题"></label>
         <label class="field"><span>tags（可选）</span><input type="text" id="createDocTags" placeholder="例如：[规范, 导航]"></label>
@@ -1941,15 +2174,37 @@
       footer: `<button type="button" class="btn ghost" data-close>取消</button><button type="button" class="btn primary" id="createDocConfirm">创建</button>`,
       onMount(root) {
         root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
+        const spaceSelect = root.querySelector('#createDocSpace');
+        const folderSelect = root.querySelector('#createDocFolder');
+        const newFolderField = root.querySelector('#createDocNewFolderField');
+        const newFolderInput = root.querySelector('#createDocNewFolder');
+        const syncNewFolder = () => {
+          const creating = folderSelect.value === NEW_FOLDER_OPTION;
+          newFolderField.hidden = !creating;
+          if (!creating) newFolderInput.value = '';
+        };
+        folderSelect.addEventListener('change', () => {
+          syncNewFolder();
+          if (folderSelect.value === NEW_FOLDER_OPTION) newFolderInput.focus();
+        });
+        spaceSelect.addEventListener('change', () => { // 切换空间后目录选项只列该空间的真实文件夹，默认回到根目录
+          folderSelect.innerHTML = docFolderOptionsHtml(spaceSelect.value, '');
+          syncNewFolder();
+        });
         const titleInput = root.querySelector('#createDocTitle');
         const fileInput = root.querySelector('#createDocFile');
         titleInput?.addEventListener('input', () => { if (!fileInput.value.trim()) fileInput.placeholder = `${titleInput.value.trim() || '标题'}.md`; });
         root.querySelector('#createDocConfirm')?.addEventListener('click', async () => {
-          const space = root.querySelector('#createDocSpace').value;
+          const space = spaceSelect.value;
           const title = titleInput.value.trim();
           if (!title) { toast('请填写标题', 'warn'); return; }
           const sanitize = (value) => String(value || '').replace(/[<>:"|?*\u0000-\u001f]/g, '').replace(/^[\s.]+|[\s.]+$/g, ''); // 目录与文件名不能包含 Windows 保留字符
-          const folder = root.querySelector('#createDocFolder').value.trim().replace(/\\/g, '/').split('/').map(sanitize).filter(Boolean).join('/');
+          let folderValue = folderSelect.value;
+          if (folderValue === NEW_FOLDER_OPTION) {
+            folderValue = newFolderInput.value.trim().replace(/\\/g, '/');
+            if (!folderValue) { toast('请填写新文件夹名称', 'warn'); newFolderInput.focus(); return; }
+          }
+          const folder = folderValue.trim().replace(/\\/g, '/').split('/').map(sanitize).filter(Boolean).join('/');
           let file = sanitize((fileInput.value.trim().replace(/\\/g, '/').split('/').pop()) || '');
           if (!file) file = sanitize(title.replace(/[\\/]/g, ' '));
           if (!file) { toast('请填写有效标题或文件名', 'warn'); return; }
@@ -1963,6 +2218,9 @@
           const confirm = root.querySelector('#createDocConfirm');
           confirm.disabled = true; confirm.textContent = '创建中…';
           try {
+            if (folder && !folderChoicesFor(space).includes(folder)) { // 手填的新文件夹先创建（含目录 index.md），再写入文档
+              await api.request('/v1/vault/folder', { method: 'POST', body: { space, path: folder, summary: '' } });
+            }
             await api.request('/v1/documents/import', { method: 'POST', body: { space, path, content, message: '人工新建文档' } });
             closeModal();
             toast(`已创建 ${path}`);
@@ -2066,8 +2324,12 @@
   function renderGitRemotes(data) {
     const branch = $el('#gitRemoteBranch');
     if (branch) {
-      const counts = `${data.ahead ? ' · ↑' + data.ahead : ''}${data.behind ? ' · ↓' + data.behind : ''}`;
-      branch.textContent = `当前分支 ${data.branch || '—'} · 上游 ${data.upstream || '未设置'}${counts}`;
+      if (data.initialized === false) {
+        branch.textContent = '仓库尚未初始化';
+      } else {
+        const counts = `${data.ahead ? ' · ↑' + data.ahead : ''}${data.behind ? ' · ↓' + data.behind : ''}`;
+        branch.textContent = `当前分支 ${data.branch || '—'} · 上游 ${data.upstream || '未设置'}${counts}`;
+      }
     }
     const list = $el('#gitRemoteList');
     if (!list) return;
@@ -2081,11 +2343,62 @@
     </div>`).join('') : '<div class="muted">尚未配置任何远程</div>';
   }
 
+  function renderGitRepo(data) {
+    const state = $el('#gitRepoState');
+    const init = $el('#gitInitBtn');
+    const initialized = data.initialized !== false;
+    if (state) state.textContent = initialized ? '已初始化，可提交与同步' : '未初始化：当前文件夹还不是 Git 仓库';
+    if (init) init.hidden = initialized;
+  }
+
+  async function loadGitCredentialStatus() {
+    const helper = $el('#gitHttpsHelper');
+    if (!helper) return;
+    try {
+      const data = await api.request('/v1/git/credentials');
+      const https = data?.https || {};
+      const name = https.helper;
+      let summary = name ? `系统助手：${name}` : '未检测到系统 Git 凭据管理器';
+      if (https.saved) {
+        summary += ` · 已保存${https.host ? ` ${https.host}` : ''} 的登录凭据${https.username ? `（用户名：${https.username}）` : ''}`;
+      } else if (name) {
+        summary += ' · 尚未保存 HTTPS 凭据';
+      }
+      helper.textContent = summary;
+      const userInput = $el('#gitHttpsUser');
+      if (userInput && userInput.dataset.dirty !== '1') userInput.value = https.username || '';
+      const passwordInput = $el('#gitHttpsPassword');
+      if (passwordInput) passwordInput.placeholder = https.saved ? '已保存，输入新密码或令牌可更新' : '个人访问令牌更安全';
+      const ssh = data?.ssh || {};
+      const state = $el('#gitSshState');
+      if (state) state.textContent = ssh.keyExists ? (ssh.configured ? '已生成，仅绑定本仓库' : '已生成，但仓库未绑定') : '尚未生成';
+      const publicKey = $el('#gitSshPublic');
+      if (publicKey) publicKey.value = ssh.publicKey || '';
+      const generate = $el('#gitSshGen');
+      if (generate) generate.disabled = Boolean(ssh.keyExists);
+      const remove = $el('#gitSshDel');
+      if (remove) remove.disabled = !ssh.keyExists;
+    } catch (error) {
+      helper.textContent = error.message || '读取凭据状态失败';
+    }
+  }
+
   async function loadGitRemotes() {
     const list = $el('#gitRemoteList');
     if (!list) return;
     try {
-      renderGitRemotes(await api.request('/v1/git/remote'));
+      const data = await api.request('/v1/git/remote');
+      gitRemoteSnapshot = data;
+      renderGitRepo(data);
+      renderGitRemotes(data);
+      const nameInput = $el('#gitRemoteName');
+      const urlInput = $el('#gitRemoteUrl');
+      const current = (data.remotes || []).find((remote) => remote.current) || (data.remotes || [])[0] || null;
+      if (current && nameInput && urlInput && !gitRemoteFormDirty) { // 已保存的远程设置直接显示在表单里，修改后可保存为更新
+        nameInput.value = current.name || 'origin';
+        urlInput.value = current.url || '';
+      }
+      await loadGitCredentialStatus();
     } catch (error) {
       list.innerHTML = `<div class="muted">${esc(error.message || '读取远程失败')}</div>`;
     }
@@ -2095,7 +2408,7 @@
     const defaultMessage = () => `文档更新 ${new Date().toISOString().slice(0, 16).replace('T', ' ')}`;
     openModal({
       title: 'Git 同步', sub: '提交记忆树变更、推送或快进拉取', size: 'lg',
-      body: `<div class="modal-meta-grid">
+      body: `<span id="gitSyncMarker" hidden></span><div class="modal-meta-grid">
         <div><span>分支</span><b id="gitBranch">—</b></div>
         <div><span>远程</span><b id="gitRemote" style="word-break:break-all">—</b></div>
         <div><span>跟踪</span><b id="gitTrack">—</b></div>
@@ -2108,57 +2421,74 @@
       footer: `<button type="button" class="btn ghost" id="gitRefresh">${icon('refresh', 'ic ic-14')}刷新</button><button type="button" class="btn ghost" id="gitPull">${icon('download', 'ic ic-14')}拉取</button><button type="button" class="btn ghost" id="gitPush">${icon('upload', 'ic ic-14')}推送</button><button type="button" class="btn primary" id="gitCommit">提交全部变更</button><button type="button" class="btn ghost" data-close>关闭</button>`,
       onMount(root) {
         root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
-        const button = (id) => root.querySelector(id);
+        const token = {}; // 本次弹窗实例标识；关闭或被其它弹窗替换后，迟到响应不得再写 DOM
+        const marker = root.querySelector('#gitSyncMarker');
+        if (marker) marker.__aiceGitSyncToken = token;
+        const part = (selector) => root.querySelector(selector);
+        const active = () => { const current = part('#gitSyncMarker'); return Boolean(current && current.__aiceGitSyncToken === token); };
+        const setText = (selector, text) => { const node = part(selector); if (node) node.textContent = text; };
         const render = (status) => {
+          if (!active()) return; // 弹窗已关闭或已切换到其它弹窗：忽略过期状态
           const files = status.files || [];
-          root.querySelector('#gitBranch').textContent = status.branch || '—';
-          root.querySelector('#gitRemote').textContent = status.remote || '未配置远程';
-          root.querySelector('#gitTrack').textContent = status.upstream ? `↑${status.ahead || 0}  ↓${status.behind || 0}` : '未配置 upstream';
+          setText('#gitBranch', status.branch || '—');
+          setText('#gitRemote', status.remote || '未配置远程');
+          setText('#gitTrack', status.upstream ? `↑${status.ahead || 0}  ↓${status.behind || 0}` : '未配置 upstream');
           const last = status.lastCommit || {};
-          root.querySelector('#gitLast').textContent = last.shortHash ? `${last.shortHash} · ${last.message || ''}` : '尚未提交';
-          root.querySelector('#gitDirtyCount').textContent = String(files.length);
-          const list = root.querySelector('#gitFiles');
-          list.innerHTML = files.length
-            ? files.map((file) => `<div>${esc(file.status || '??')}  ${esc(file.path)}</div>`).join('')
-            : '<div>工作区干净，没有可提交的变更</div>';
-          button('#gitCommit').disabled = files.length === 0 || (status.conflicts || 0) > 0;
-          button('#gitPush').disabled = !status.upstream;
-          button('#gitPull').disabled = files.length > 0 || !status.upstream;
-          button('#gitCommit').title = status.conflicts ? '存在冲突，请先人工处理' : '';
+          setText('#gitLast', last.shortHash ? `${last.shortHash} · ${last.message || ''}` : '尚未提交');
+          setText('#gitDirtyCount', String(files.length));
+          const list = part('#gitFiles');
+          if (list) {
+            list.innerHTML = files.length
+              ? files.map((file) => `<div>${esc(file.status || '??')}  ${esc(file.path)}</div>`).join('')
+              : '<div>工作区干净，没有可提交的变更</div>';
+          }
+          const commitButton = part('#gitCommit');
+          const pushButton = part('#gitPush');
+          const pullButton = part('#gitPull');
+          if (commitButton) {
+            commitButton.disabled = files.length === 0 || (status.conflicts || 0) > 0;
+            commitButton.title = status.conflicts ? '存在冲突，请先人工处理' : '';
+          }
+          if (pushButton) pushButton.disabled = !status.upstream;
+          if (pullButton) pullButton.disabled = files.length > 0 || !status.upstream;
         };
         const load = async () => {
           try { render(await api.request('/v1/git/status')); }
-          catch (error) { toast(error.message || '读取 Git 状态失败', 'danger'); }
+          catch (error) { if (active()) toast(error.message || '读取 Git 状态失败', 'danger'); }
         };
-        button('#gitRefresh').addEventListener('click', load);
-        button('#gitCommit').addEventListener('click', async () => {
-          const message = root.querySelector('#gitMessage').value.trim();
+        const refreshButton = part('#gitRefresh');
+        const commitButton = part('#gitCommit');
+        const pushButton = part('#gitPush');
+        const pullButton = part('#gitPull');
+        refreshButton?.addEventListener('click', load);
+        commitButton?.addEventListener('click', async () => {
+          const message = part('#gitMessage')?.value.trim() || '';
           if (!message) { toast('请填写提交说明', 'warn'); return; }
-          button('#gitCommit').disabled = true;
+          commitButton.disabled = true;
           try {
             const result = await api.request('/v1/git/commit', { method: 'POST', body: { message } });
-            toast(`已提交 ${String(result.commit || '').slice(0, 8)}`);
+            if (active()) toast(`已提交 ${String(result.commit || '').slice(0, 8)}`);
             await load();
             await loadAll();
-          } catch (error) { toast(error.message || '提交失败', 'danger'); await load(); }
+          } catch (error) { if (active()) toast(error.message || '提交失败', 'danger'); await load(); }
         });
-        button('#gitPush').addEventListener('click', async () => {
-          button('#gitPush').disabled = true;
+        pushButton?.addEventListener('click', async () => {
+          pushButton.disabled = true;
           try {
             await api.request('/v1/git/push', { method: 'POST', body: {} });
-            toast('已推送到远程');
+            if (active()) toast('已推送到远程');
             await load();
-          } catch (error) { toast(error.message || '推送失败', 'danger'); }
+          } catch (error) { if (active()) toast(error.message || '推送失败', 'danger'); }
           finally { await load(); }
         });
-        button('#gitPull').addEventListener('click', async () => {
-          button('#gitPull').disabled = true;
+        pullButton?.addEventListener('click', async () => {
+          pullButton.disabled = true;
           try {
-            await api.request('/v1/git/pull', { method: 'POST', body: {} });
-            toast('已快进拉取');
+            const result = await api.request('/v1/git/pull', { method: 'POST', body: {} });
+            if (active()) toast(Number(result?.pulled || 0) > 0 ? `已快进拉取 ${Number(result.pulled)} 个提交` : '已是最新，没有需要拉取的云端提交');
             await load();
             await loadAll();
-          } catch (error) { toast(error.message || '拉取失败', 'danger'); }
+          } catch (error) { if (active()) toast(error.message || '拉取失败', 'danger'); }
           finally { await load(); }
         });
         load();
@@ -2250,9 +2580,11 @@
           const button = root.querySelector('#confirmDelFolder');
           button.disabled = true; button.textContent = '删除中…';
           try {
-            await api.request(`/v1/vault/folder?space=${encodeURIComponent(spaceId)}&path=${encodeURIComponent(path)}`, { method: 'DELETE' });
+            const result = await api.request(`/v1/vault/folder?space=${encodeURIComponent(spaceId)}&path=${encodeURIComponent(path)}`, { method: 'DELETE' });
             closeModal();
-            toast(`已删除目录 ${path}`);
+            if (result?.syncStatus === 'PUSHED') toast(`已删除目录 ${path} · 已同步到云端`);
+            else if (result?.syncStatus === 'FAILED') toast(`已删除目录 ${path} · 云端同步失败：${result.syncMessage || '请稍后在 Git 同步中手动推送'}`, 'danger', 6000);
+            else toast(`已删除目录 ${path}`);
             if (state.docFilter.folder === key) state.docFilter.folder = 'all'; // 当前筛选指向被删目录时回到全部
             if (treeOpen) { // 同时移除该节点及其后代的展开状态
               [...treeOpen].forEach((item) => { if (item === key || item.startsWith(`${key}/`)) treeOpen.delete(item); });
@@ -2359,7 +2691,11 @@
     if (!confirm(`删除「${doc.title || doc.path}」？会提交一次删除 Git 记录，索引随后增量重建。`)) return;
     api.request(`/v1/documents/${encodeURIComponent(doc.id)}`, { method: 'DELETE' })
       .then(async (result) => {
-        toast(`已删除 ${doc.path || doc.title}${result.commitHash ? ' · ' + String(result.commitHash).slice(0, 8) : ''}`);
+        const base = `已删除 ${doc.path || doc.title}${result.commitHash ? ' · ' + String(result.commitHash).slice(0, 8) : ''}`;
+        if (result.syncStatus === 'PUSHED') toast(`${base} · 已同步到云端`);
+        else if (result.syncStatus === 'FAILED') toast(`${base} · 云端同步失败：${result.syncMessage || '请稍后在 Git 同步中手动推送'}`, 'danger', 6000);
+        else if (result.syncStatus === 'NO_UPSTREAM') toast(`${base} · 未配置远程，仅删除本地文档`, 'warn', 5000);
+        else toast(base);
         await loadAll();
         navigate('docs');
       })
@@ -2515,27 +2851,33 @@
   openToolConfig = function (id) {
     const tool = tools.find((item) => item.id === id);
     if (!tool) return;
-    const options = [
-      ['read', '读取', '检索、读取整篇正文与结构化数据'],
-      ['write', '写入', '写入 pending 暂存区'],
-      ['delete', '删除', '提交删除候选，仍需人工审批'],
-    ];
-    const spaceOptions = [`<option value="*" ${tool.space === '*' ? 'selected' : ''}>全部空间</option>`]
-      .concat(spaces.map((space) => `<option value="${esc(space.id)}" ${tool.space === space.id ? 'selected' : ''}>${esc(space.name)}</option>`))
-      .join('');
+    const draft = toolAccess.permissionDraft(tool, spaces);
+    const labels = { read: '读取', write: '写入', delete: '删除' };
+    const rows = draft.map((item, index) => {
+      const space = spaces.find((candidate) => candidate.id === item.space) || { id: item.space, name: item.space };
+      return `<div data-space-row="${index}" style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid var(--line, #e7eaf0)">
+        <div><b>${esc(space.name)}</b><span style="display:block;color:var(--muted, #7a8291);font-size:12px">${esc(space.id)}</span></div>
+        <div class="cap-picker">${toolAccess.PERMISSION_CAPS.map((cap) => `<label class="cap-check"><input type="checkbox" data-space-cap="${cap}" ${item.caps.includes(cap) ? 'checked' : ''}><span>${labels[cap]}</span></label>`).join('')}</div>
+      </div>`;
+    }).join('') || '<div class="modal-note">当前没有可用空间，请先创建空间。</div>';
     openModal({
       title: `${tool.name} 权限配置`, sub: tool.kind, size: 'md',
-      body: `<div class="toggle-list">${options.map(([cap, label, desc]) => `<div class="toggle-row"><div><b>${label}</b><span>${desc}</span></div><label class="switch"><input type="checkbox" data-cap="${cap}" ${tool.capsRaw.includes(cap) ? 'checked' : ''}><i></i></label></div>`).join('')}</div>
-        <div class="form-row" style="margin-top:14px"><label class="field" style="margin:0"><span>每分钟限流</span><div class="input-suffix"><input type="number" id="toolRate" value="${tool.rateLimitPerMin || 120}"><em>次</em></div></label><label class="field" style="margin:0"><span>允许空间</span><select id="toolSpace">${spaceOptions}</select></label></div>
-        <div class="modal-note" style="margin-top:14px">${icon('shield', 'ic ic-14')}<span>外部写入始终先进入 pending 暂存区，仍需人工批准；全部空间表示这把令牌可访问所有已配置空间。</span></div>`,
+      body: `<div class="modal-note" style="margin-bottom:8px">${icon('shield', 'ic ic-14')}<span>按空间分别勾选读取、写入、删除。写入隐含读取；删除是高危能力，提交仍只进入 pending 等待人工批准；未勾选的空间不可访问。</span></div>
+        <div>${rows}</div>
+        <div class="form-row" style="margin-top:14px"><label class="field" style="margin:0"><span>每分钟限流</span><div class="input-suffix"><input type="number" id="toolRate" value="${tool.rateLimitPerMin || 120}"><em>次</em></div></label></div>`,
       footer: `<button type="button" class="btn ghost" data-close>取消</button><button type="button" class="btn primary" id="saveToolCaps">保存权限</button>`,
       onMount(root) {
         root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
         root.querySelector('#saveToolCaps')?.addEventListener('click', async () => {
-          const caps = [...root.querySelectorAll('[data-cap]:checked')].map((input) => input.dataset.cap);
+          const spacePermissions = toolAccess.collectSpacePermissions([...root.querySelectorAll('[data-space-row]')].map((row) => ({
+            space: draft[Number(row.dataset.spaceRow)]?.space,
+            caps: [...row.querySelectorAll('[data-space-cap]:checked')].map((input) => input.dataset.spaceCap),
+          })));
+          if (!spacePermissions.length) { toast('请至少为一个空间勾选能力', 'warn'); return; }
+          const caps = [...new Set(spacePermissions.flatMap((item) => item.caps))];
           const rateLimitPerMin = Number(root.querySelector('#toolRate').value) || 120;
           try {
-            await api.request(`/v1/tools/${encodeURIComponent(id)}/capabilities`, { method: 'PUT', body: { caps, rateLimitPerMin, spaces: [root.querySelector('#toolSpace').value] } });
+            await api.request(`/v1/tools/${encodeURIComponent(id)}/capabilities`, { method: 'PUT', body: { caps, rateLimitPerMin, spacePermissions } });
             closeModal();
             toast(`${tool.name} 权限已更新`);
             await loadAll();
@@ -2551,28 +2893,41 @@
     button.innerHTML = `${icon('refresh', 'ic ic-12')}测试中`;
     try {
       const result = await api.request(`/v1/tools/${encodeURIComponent(id)}/test`, { method: 'POST', body: {} });
+      const tool = tools.find((item) => item.id === id);
+      if (tool) {
+        tool.lastTest = { ok: !!result.ok, message: result.message || (result.ok ? '连接正常' : '连接失败'), latencyMs: result.latencyMs };
+        renderTools();
+      }
       toast(`${result.ok ? '连接正常' : '连接失败'} · ${result.latencyMs} ms${result.message ? ' · ' + result.message : ''}`, result.ok ? 'ok' : 'danger');
     } catch (error) { toast(error.message || '测试失败', 'danger'); }
     finally { button.classList.remove('is-testing'); button.innerHTML = original; }
   };
   openAddToolModal = function () {
+    const labels = { read: '读取', write: '写入', delete: '删除' };
+    const permissionRows = spaces.map((space, index) => `<div data-new-space-row="${index}" style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid var(--line, #e7eaf0)">
+      <div><b>${esc(space.name)}</b><span style="display:block;color:var(--muted, #7a8291);font-size:12px">${esc(space.id)}</span></div>
+      <div class="cap-picker">${toolAccess.PERMISSION_CAPS.map((cap) => `<label class="cap-check"><input type="checkbox" data-new-space-cap="${cap}" ${index === 0 && cap === 'read' ? 'checked' : ''}><span>${labels[cap]}</span></label>`).join('')}</div>
+    </div>`).join('') || '<div class="modal-note">当前没有可用空间，请先创建空间。</div>';
     openModal({
-      title: '新增工具', sub: '通过 MCP 接入 Aice，令牌只显示一次', size: 'md',
+      title: '新增工具', sub: '选择接入方式，令牌只显示一次', size: 'md',
       body: `<div class="form-modal">
         <div class="form-row"><label class="field"><span>工具名称</span><input type="text" id="newToolName" maxlength="100" placeholder="例如：DeepSeek Harness" autofocus></label><label class="field"><span>接入方式</span><select id="newToolKind"><option value="MCP">MCP</option><option value="HTTP">HTTP</option></select></label></div>
         <label class="field" id="newToolEndpointField" hidden><span>服务端点</span><input type="text" id="newToolEndpoint" placeholder="http://127.0.0.1:27123"></label>
+        <label class="field" id="newToolAuthField"><span>客户端认证头</span><select id="newToolAuth"><option value="x-api-key">X-API-Key（推荐）</option><option value="bearer">Authorization · Bearer 令牌</option></select></label>
         <label class="field"><span>说明</span><input type="text" id="newToolDesc" maxlength="200" placeholder="可选"></label>
-        <div class="form-row"><label class="field"><span>允许空间</span><select id="newToolSpace"><option value="*">全部空间</option>${spaces.map((space) => `<option value="${esc(space.id)}" ${space.id === (spaces[0]?.id || 'personal') ? 'selected' : ''}>${esc(space.name)}</option>`).join('')}</select></label><label class="field"><span>每分钟限流</span><div class="input-suffix"><input type="number" id="newToolRate" min="1" max="6000" value="120"><em>次</em></div></label></div>
-        <div class="modal-section-title">初始能力</div>
-        <div class="cap-picker">${['read', 'write', 'delete'].map((cap, index) => `<label class="cap-check"><input type="checkbox" data-new-cap="${cap}" ${index === 0 ? 'checked' : ''}><span>${({ read: '读取', write: '写入', delete: '删除' })[cap]}</span></label>`).join('')}</div>
-        <div class="modal-note" style="margin-top:10px">${icon('info', 'ic ic-14')}<span>MCP 模式不需要填写外部地址；Aice 会提供 MCP 端点。</span></div>
+        <div class="modal-section-title">按空间授权</div>
+        <div>${permissionRows}</div>
+        <div class="form-row" style="margin-top:14px"><label class="field"><span>每分钟限流</span><div class="input-suffix"><input type="number" id="newToolRate" min="1" max="6000" value="120"><em>次</em></div></label></div>
+        <div class="modal-note" style="margin-top:10px">${icon('shield', 'ic ic-14')}<span>至少为一个空间勾选能力。写入隐含读取；删除是高危能力，提交仍需人工批准；未列出的空间不可访问。以后新建空间不会自动授权给已有工具。</span></div>
+        <div class="modal-note" style="margin-top:10px">${icon('info', 'ic ic-14')}<span>MCP 模式由 Aice 提供 Streamable HTTP 端点，客户端用 URL + 认证头接入；HTTP 模式登记外部服务端点并探测连通性。</span></div>
       </div>`,
       footer: `<button type="button" class="btn ghost" data-close>取消</button><button type="button" class="btn primary" id="createTool">创建并签发令牌</button>`,
       onMount(root) {
         root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
         const kind = root.querySelector('#newToolKind');
         const endpointField = root.querySelector('#newToolEndpointField');
-        const syncKind = () => { endpointField.hidden = kind.value !== 'HTTP'; };
+        const authField = root.querySelector('#newToolAuthField');
+        const syncKind = () => { endpointField.hidden = kind.value !== 'HTTP'; authField.hidden = kind.value !== 'MCP'; };
         kind.addEventListener('change', syncKind);
         syncKind();
         const submit = async () => {
@@ -2580,13 +2935,18 @@
           if (!name) { toast('请输入工具名称', 'warn'); return; }
           const endpoint = root.querySelector('#newToolEndpoint').value.trim();
           if (kind.value === 'HTTP' && !endpoint) { toast('HTTP 接入需要填写服务端点', 'warn'); return; }
-          const caps = [...root.querySelectorAll('[data-new-cap]:checked')].map((input) => input.dataset.newCap);
+          const spacePermissions = toolAccess.collectSpacePermissions([...root.querySelectorAll('[data-new-space-row]')].map((row) => ({
+            space: spaces[Number(row.dataset.newSpaceRow)]?.id,
+            caps: [...row.querySelectorAll('[data-new-space-cap]:checked')].map((input) => input.dataset.newSpaceCap),
+          })));
+          if (!spacePermissions.length) { toast('请至少为一个空间勾选能力', 'warn'); return; }
+          const caps = [...new Set(spacePermissions.flatMap((item) => item.caps))];
           const body = {
             name,
             kind: kind.value,
             description: root.querySelector('#newToolDesc').value.trim(),
             caps,
-            space: root.querySelector('#newToolSpace').value || 'personal',
+            spacePermissions,
             rateLimitPerMin: Math.max(1, Math.min(6000, Number(root.querySelector('#newToolRate').value) || 120)),
           };
           if (kind.value === 'HTTP') body.endpoint = endpoint;
@@ -2595,21 +2955,44 @@
           try {
             const result = await api.request('/v1/tools', { method: 'POST', body });
             const endpointUrl = result.mcpEndpoint || `http://127.0.0.1:${state.service.appliedPort || api.currentPort()}/mcp`;
-            const config = JSON.stringify({ mcpServers: { aice: { type: 'http', url: endpointUrl, headers: { 'X-API-Key': result.key || '' } } } }, null, 2);
+            const isMcp = kind.value === 'MCP';
+            const auth = root.querySelector('#newToolAuth')?.value || 'x-api-key';
+            const variants = isMcp ? toolAccess.buildClientConfigs({
+              name: result.name || name,
+              url: endpointUrl,
+              token: result.key || '',
+              auth,
+            }) : [];
+            const configBody = isMcp ? `
+                <div class="modal-section-title" style="margin-top:14px">客户端接入配置 <button type="button" class="link-btn" id="copyToolConfig">复制当前</button></div>
+                <div class="seg mini tool-config-tabs" id="toolConfigTabs">${variants.map((variant, index) => `<button type="button" data-config-tab="${index}" class="${index === 0 ? 'is-active' : ''}">${esc(variant.label)}</button>`).join('')}</div>
+                <div class="modal-note tool-config-desc" id="toolConfigDesc">${icon('info', 'ic ic-14')}<span>${esc(variants[0].description)}</span></div>
+                <div class="boot-log" style="max-height:190px;overflow:auto"><pre style="margin:0;white-space:pre-wrap" id="toolConfigPreview">${esc(variants[0].content)}</pre></div>
+                <div class="modal-note" style="margin-top:10px">${icon('shield', 'ic ic-14')}<span>令牌只显示这一次。X-API-Key 与 Authorization: Bearer &lt;工具令牌&gt; 均可用于 /mcp；关闭后只能看到掩码，遗失请轮换。</span></div>` : `
+                <div class="modal-note" style="margin-top:14px">${icon('info', 'ic ic-14')}<span>HTTP 服务端点已登记。工具页的“测试连接”会向该地址发送 GET 探测，4xx 表示端点可达但可能需要上游凭据。</span></div>`;
+            const permissionSummary = toolAccess.describeSpacePermissions(result.spacePermissions, spaces);
             closeModal();
             openModal({
               title: '工具已接入', sub: '令牌只显示这一次，请立即保存', size: 'md',
-              body: `<div class="modal-meta-grid"><div><span>名称</span><b>${esc(result.name || name)}</b></div><div><span>空间</span><b>${esc(result.space === '*' ? '全部空间' : (spaces.find((item) => item.id === result.space)?.name || result.space || '—'))}</b></div><div><span>能力</span><b>${esc((result.caps || []).map((cap) => ({ read: '读取', write: '写入', delete: '删除' })[cap] || cap).join('、') || '无')}</b></div><div><span>限流</span><b>${esc(String(result.rateLimitPerMin || 120))} 次/分</b></div></div>
+              body: `<div class="modal-meta-grid"><div><span>名称</span><b>${esc(result.name || name)}</b></div><div><span>授权空间与能力</span><b>${esc(permissionSummary)}</b></div><div><span>限流</span><b>${esc(String(result.rateLimitPerMin || 120))} 次/分</b></div></div>
                 <div class="modal-section-title">令牌 <button type="button" class="link-btn" id="copyToolKey">复制</button></div>
                 <div class="boot-log"><div>${esc(result.key || '')}</div></div>
-                <div class="modal-section-title" style="margin-top:14px">MCP 配置 <button type="button" class="link-btn" id="copyToolConfig">复制</button></div>
-                <div class="boot-log" style="max-height:190px;overflow:auto"><pre style="margin:0;white-space:pre-wrap">${esc(config)}</pre></div>
-                <div class="modal-note" style="margin-top:10px">${icon('shield', 'ic ic-14')}<span>配置里的 X-API-Key 就是上方令牌；关闭后列表只能看到掩码，遗失请轮换。</span></div>`,
+                ${configBody}`,
               footer: `<button type="button" class="btn ghost" data-close>完成</button>`,
               onMount(inner) {
                 inner.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
                 inner.querySelector('#copyToolKey')?.addEventListener('click', () => copyText(result.key || ''));
-                inner.querySelector('#copyToolConfig')?.addEventListener('click', () => copyText(config));
+                let active = 0;
+                const tabs = inner.querySelectorAll('[data-config-tab]');
+                const preview = inner.querySelector('#toolConfigPreview');
+                const desc = inner.querySelector('#toolConfigDesc span');
+                tabs.forEach((tab) => tab.addEventListener('click', () => {
+                  active = Number(tab.dataset.configTab) || 0;
+                  tabs.forEach((item) => item.classList.toggle('is-active', item === tab));
+                  if (preview) preview.textContent = variants[active]?.content || '';
+                  if (desc) desc.textContent = variants[active]?.description || '';
+                }));
+                inner.querySelector('#copyToolConfig')?.addEventListener('click', () => copyText(variants[active]?.content || ''));
               }
             });
             await loadAll();
@@ -2624,6 +3007,61 @@
       }
     });
   };
+  function showToolClientConfig(tool, title) {
+    if (!tool) return;
+    const url = tool.endpoint || toolEndpointCache.url || `http://127.0.0.1:${state.service.appliedPort || api.currentPort()}/mcp`;
+    const variants = toolAccess.buildClientConfigs({ name: tool.name, url, token: '', auth: 'x-api-key' });
+    openModal({
+      title: title || `${tool.name} 接入配置`, sub: '令牌不会回显；请在创建或轮换时复制', size: 'md',
+      body: `<div class="modal-meta-grid"><div><span>接入方式</span><b>${esc(tool.kind)}</b></div><div><span>认证头</span><b>X-API-Key 或 Bearer</b></div><div><span>传输</span><b>Streamable HTTP</b></div><div><span>端点</span><b>${esc(url)}</b></div></div>
+        <div class="seg mini tool-config-tabs" id="toolConfigTabs">${variants.map((variant, index) => `<button type="button" data-config-tab="${index}" class="${index === 0 ? 'is-active' : ''}">${esc(variant.label)}</button>`).join('')}</div>
+        <div class="modal-note tool-config-desc" id="toolConfigDesc">${icon('info', 'ic ic-14')}<span>${esc(variants[0].description)}</span></div>
+        <div class="boot-log" style="max-height:210px;overflow:auto"><pre style="margin:0;white-space:pre-wrap" id="toolConfigPreview">${esc(variants[0].content)}</pre></div>
+        <div class="modal-note" style="margin-top:10px">${icon('shield', 'ic ic-14')}<span>把 ${esc(toolAccess.API_KEY_PLACEHOLDER)} 替换成创建或轮换时只出现一次的令牌。Aice 只在 /mcp 路径接受工具令牌，两种请求头等价。</span></div>`,
+      footer: `<button type="button" class="btn ghost" data-close>关闭</button><button type="button" class="btn primary" id="copyClientConfig">复制当前配置</button>`,
+      onMount(inner) {
+        inner.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
+        let active = 0;
+        const tabs = inner.querySelectorAll('[data-config-tab]');
+        const preview = inner.querySelector('#toolConfigPreview');
+        const desc = inner.querySelector('#toolConfigDesc span');
+        tabs.forEach((tab) => tab.addEventListener('click', () => {
+          active = Number(tab.dataset.configTab) || 0;
+          tabs.forEach((item) => item.classList.toggle('is-active', item === tab));
+          if (preview) preview.textContent = variants[active]?.content || '';
+          if (desc) desc.textContent = variants[active]?.description || '';
+        }));
+        inner.querySelector('#copyClientConfig')?.addEventListener('click', () => copyText(variants[active]?.content || ''));
+      }
+    });
+  }
+  function openToolAccessGuide() {
+    const counts = toolAccess.countAccessModes(tools);
+    const endpoint = toolEndpointCache.url || `http://127.0.0.1:${state.service.appliedPort || api.currentPort()}/mcp`;
+    const sample = toolAccess.stringifyConfig({ name: 'aice', url: endpoint, token: '', auth: 'x-api-key' });
+    openModal({
+      title: '工具接入指南', sub: '按接入方式选择客户端配置', size: 'md',
+      body: `<div class="access-guide-summary"><span class="pill ok tiny"><i></i>MCP ${counts.mcp}</span><span class="pill blue tiny"><i></i>HTTP ${counts.http}</span><span class="muted">已登记工具按接入方式统计</span></div>
+        <div class="access-guide-list">
+          <div class="access-guide-row"><span class="access-guide-icon">01</span><div><b>Streamable HTTP · X-API-Key</b><p>客户端填写 MCP URL 和请求头 <code>X-API-Key</code>，适用于支持自定义请求头的桌面客户端与 Agent。</p></div><span class="pill ok tiny">推荐</span></div>
+          <div class="access-guide-row"><span class="access-guide-icon">02</span><div><b>Streamable HTTP · Bearer</b><p>客户端如果只提供 Authorization 字段，可填写 <code>Bearer &lt;工具令牌&gt;</code>；同一把工具令牌在 /mcp 路径兼容该形式。</p></div><span class="pill subtle tiny">兼容</span></div>
+          <div class="access-guide-row"><span class="access-guide-icon">03</span><div><b>JSON 配置导入</b><p>支持 <code>mcpServers</code> 的应用可直接导入下方 JSON；地址为 Streamable HTTP 端点。</p></div><span class="pill subtle tiny">JSON</span></div>
+          <div class="access-guide-row"><span class="access-guide-icon">04</span><div><b>本地命令 / STDIO</b><p>Aice 网关不提供 STDIO 子进程协议，只有 MCP 客户端支持远程 URL/HTTP 时才能接入；不要在客户端把传输选成 STDIO。</p></div><span class="pill warn tiny">不支持</span></div>
+        </div>
+        <div class="modal-section-title">MCP 端点</div>
+        <div class="endpoint-value"><code>${esc(endpoint)}</code><button type="button" class="mini-icon" id="copyGuideEndpoint" title="复制端点">${icon('copy', 'ic ic-12')}</button></div>
+        <div class="modal-section-title" style="margin-top:14px">JSON 示例 <button type="button" class="link-btn" id="copyGuideConfig">复制</button></div>
+        <div class="boot-log" style="max-height:190px;overflow:auto"><pre style="margin:0;white-space:pre-wrap" id="guideConfig">${esc(sample)}</pre></div>
+        <div class="modal-note" style="margin-top:10px">${icon('shield', 'ic ic-14')}<span>示例中的 ${esc(toolAccess.API_KEY_PLACEHOLDER)} 需要替换成创建或轮换工具时只显示一次的令牌。令牌遗失时可直接轮换，旧令牌会立即失效。</span></div>`,
+      footer: `<button type="button" class="btn ghost" data-close>关闭</button><button type="button" class="btn primary" id="guideCreateTool">新增工具</button>`,
+      onMount(inner) {
+        inner.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
+        inner.querySelector('#copyGuideEndpoint')?.addEventListener('click', () => copyText(endpoint));
+        inner.querySelector('#copyGuideConfig')?.addEventListener('click', () => copyText(sample));
+        inner.querySelector('#guideCreateTool')?.addEventListener('click', () => { closeModal(); openAddToolModal(); });
+      }
+    });
+  }
   exportAuditCsv = function () {
     const from = state.logFilter.range === 'today' ? new Date(new Date().setHours(0, 0, 0, 0)).toISOString() : null;
     const query = new URLSearchParams();
@@ -2836,7 +3274,7 @@
       autoRestart: String(Boolean($el('#settingAutoRestart')?.checked)),
       idleTimeout: String(Number($el('#settingIdleTimeout')?.value || 0)),
     };
-    const ttlText = $el('#settingJwtTtl')?.value || '1 小时';
+    const ttlText = $el('#settingQaSessionTtl')?.value || $el('#settingJwtTtl')?.value || '1 小时';
     const jwtTtl = ttlText.includes('24') ? '86400' : ttlText.includes('8') ? '28800' : '3600';
     const auditText = $el('#settingAuditRetention')?.value || '180 天';
     const auditRetention = auditText.includes('永久') ? '0' : (auditText.replace(/[^0-9]/g, '') || '180');
@@ -2846,12 +3284,16 @@
       requireApproval: String(Boolean($el('#settingRequireApproval')?.checked)),
       apiAccess: String(Boolean($el('#settingApiAccess')?.checked)),
     };
+    const chat = {
+      permission: $el('#settingQaPermission')?.value === 'write' ? 'write' : 'read',
+      systemPrompt: $el('#settingQaPrompt')?.value || '',
+    };
     const port = Number($el('#settingPort')?.value);
     if (Number.isInteger(port) && port >= 1 && port <= 65535 && port !== api.currentPort()) {
       await setPort(port);
     }
     try {
-      state.remoteSettings = await api.request('/v1/settings', { method: 'PUT', body: { general, service, security } });
+      state.remoteSettings = await api.request('/v1/settings', { method: 'PUT', body: { general, service, security, chat } });
       applyRemoteSettings(state.remoteSettings);
       const saveButton = $el('#saveSettingsBtn');
       if (saveButton) { saveButton.textContent = '保存更改'; saveButton.dataset.dirty = '0'; saveButton.classList.remove('is-dirty'); }
@@ -2884,8 +3326,11 @@
     if (startPage) startPage.value = String(general.startPage || 'home');
     const language = $el('#settingLanguage');
     if (language) language.value = '简体中文';
+    const ttlValue = String(security.jwtTtl) === '86400' ? '24 小时' : String(security.jwtTtl) === '28800' ? '8 小时' : '1 小时';
     const ttl = $el('#settingJwtTtl');
-    if (ttl) ttl.value = String(security.jwtTtl) === '86400' ? '24 小时' : String(security.jwtTtl) === '28800' ? '8 小时' : '1 小时';
+    if (ttl) ttl.value = ttlValue;
+    const qaTtl = $el('#settingQaSessionTtl');
+    if (qaTtl) qaTtl.value = ttlValue;
     applyJwtText(security.jwtTtl);
     const retention = $el('#settingAuditRetention');
     if (retention) retention.value = String(security.auditRetention) === '0' ? '永久' : String(security.auditRetention) === '90' ? '90 天' : '180 天';
@@ -2893,6 +3338,19 @@
     if (requireApproval) requireApproval.checked = String(security.requireApproval) !== 'false';
     const apiAccess = $el('#settingApiAccess');
     if (apiAccess) apiAccess.checked = String(security.apiAccess) !== 'false';
+    const chat = settings?.chat || {};
+    const permission = String(chat.permission) === 'write' ? 'write' : 'read';
+    const permissionSelect = $el('#settingQaPermission');
+    if (permissionSelect) permissionSelect.value = permission;
+    const prompt = $el('#settingQaPrompt');
+    if (prompt) prompt.value = String(chat.systemPrompt || '');
+    const promptCount = $el('#settingQaPromptCount');
+    if (promptCount) promptCount.textContent = `${String(chat.systemPrompt || '').length} / 8000`;
+    const permissionPill = $el('#chatPermissionPill');
+    if (permissionPill) {
+      permissionPill.textContent = permission === 'write' ? '可提交变更' : '只读';
+      permissionPill.classList.toggle('is-write', permission === 'write');
+    }
   }
   function rebind(selector, event, handler) {
     const element = document.querySelector(selector);
@@ -2902,7 +3360,22 @@
     clone.addEventListener(event, handler);
   }
   function wireStaticButtons() {
+    rebind('#addToolBtn', 'click', () => openAddToolModal()); // 原型脚本在桥接覆盖前已直接绑定旧函数，必须重新挂载真实接入向导
+    rebind('#toolAccessGuideBtn', 'click', () => openToolAccessGuide()); // 接入方式分类与可复制配置入口
     rebind('#saveSettingsBtn', 'click', saveSettingsToServer);
+    const qaTtl = document.querySelector('#settingQaSessionTtl');
+    const securityTtl = document.querySelector('#settingJwtTtl');
+    if (qaTtl && securityTtl) { // 两个入口共用同一个设置值
+      qaTtl.addEventListener('change', () => { securityTtl.value = qaTtl.value; });
+      securityTtl.addEventListener('change', () => { qaTtl.value = securityTtl.value; });
+    }
+    const prompt = document.querySelector('#settingQaPrompt');
+    if (prompt) {
+      prompt.addEventListener('input', () => {
+        const count = document.querySelector('#settingQaPromptCount');
+        if (count) count.textContent = `${prompt.value.length} / 8000`;
+      });
+    }
     rebind('#backupBtn', 'click', async () => {
       try { const result = await api.request('/v1/system/backup', { method: 'POST', body: {} }); toast(`备份完成 · ${fmtBytes(result.bytes)}`); await loadAll(); }
       catch (error) { toast(error.message || '备份失败', 'danger'); }
@@ -2988,17 +3461,76 @@
       try { await api.request('/v1/conversations', { method: 'DELETE' }); state.currentConv = null; toast('会话已清空', 'warn'); await loadAll(); }
       catch (error) { toast(error.message || '清空会话失败', 'danger'); }
     });
-    rebind('#gitRemoteRefresh', 'click', loadGitRemotes);
+    rebind('#gitInitBtn', 'click', async () => {
+      if (!confirm('在记忆树文件夹执行 git init？会创建 .git 目录，不会自动提交现有文件。')) return;
+      try {
+        await api.request('/v1/git/init', { method: 'POST', body: {} });
+        toast('Git 仓库已初始化');
+        await loadGitRemotes();
+      } catch (error) { toast(error.message || '初始化 Git 仓库失败', 'danger'); }
+    });
+    rebind('#gitHttpsSave', 'click', async () => {
+      const username = $el('#gitHttpsUser')?.value.trim() || '';
+      const password = $el('#gitHttpsPassword')?.value || '';
+      if (!username || !password) { toast('请填写用户名与密码或令牌', 'warn'); return; }
+      try {
+        await api.request('/v1/git/credentials/https', { method: 'POST', body: { remote: 'origin', username, password } });
+        if ($el('#gitHttpsPassword')) $el('#gitHttpsPassword').value = '';
+        const userInput = $el('#gitHttpsUser'); if (userInput) delete userInput.dataset.dirty;
+        toast('凭据已交给系统 Git 凭据管理器');
+        await loadGitCredentialStatus();
+      } catch (error) { toast(error.message || '保存推送凭据失败', 'danger'); }
+    });
+    rebind('#gitHttpsClear', 'click', async () => {
+      const username = $el('#gitHttpsUser')?.value.trim() || '';
+      if (!confirm('清除系统 Git 凭据管理器中该远程的凭据？')) return;
+      try {
+        await api.request('/v1/git/credentials/https/revoke', { method: 'POST', body: { remote: 'origin', username } });
+        const userInput = $el('#gitHttpsUser'); if (userInput) delete userInput.dataset.dirty;
+        toast('已请求系统凭据管理器清除', 'warn');
+        await loadGitCredentialStatus();
+      } catch (error) { toast(error.message || '清除推送凭据失败', 'danger'); }
+    });
+    rebind('#gitSshGen', 'click', async () => {
+      if (!confirm('生成新的 ed25519 密钥并只绑定当前记忆树仓库？')) return;
+      try {
+        await api.request('/v1/git/credentials/ssh', { method: 'POST', body: {} });
+        toast('SSH 密钥已生成，请把公钥添加到远程仓库');
+        await loadGitCredentialStatus();
+      } catch (error) { toast(error.message || '生成 SSH 密钥失败', 'danger'); }
+    });
+    rebind('#gitSshCopy', 'click', () => {
+      const value = $el('#gitSshPublic')?.value || '';
+      if (!value) { toast('当前没有可复制的公钥', 'warn'); return; }
+      copyText(value);
+    });
+    rebind('#gitSshDel', 'click', async () => {
+      if (!confirm('删除本应用生成的 SSH 密钥？删除后需要重新生成。')) return;
+      try {
+        await api.request('/v1/git/credentials/ssh', { method: 'DELETE' });
+        toast('SSH 密钥已删除', 'warn');
+        await loadGitCredentialStatus();
+      } catch (error) { toast(error.message || '删除 SSH 密钥失败', 'danger'); }
+    });
+    ['#gitRemoteName', '#gitRemoteUrl'].forEach((selector) => $el(selector)?.addEventListener('input', () => { gitRemoteFormDirty = true; }));
+    $el('#gitHttpsUser')?.addEventListener('input', (event) => { event.currentTarget.dataset.dirty = '1'; });
+    rebind('#gitRemoteRefresh', 'click', async () => { gitRemoteFormDirty = false; await loadGitRemotes(); });
     rebind('#gitRemoteAdd', 'click', async () => {
       const name = $el('#gitRemoteName')?.value.trim() || '';
       const url = $el('#gitRemoteUrl')?.value.trim() || '';
       if (!name || !url) { toast('请填写远程名称和地址', 'warn'); return; }
+      const existing = (gitRemoteSnapshot?.remotes || []).some((remote) => remote.name === name); // 预填的已保存远程同名保存即更新，新名称仍按添加处理
       try {
-        await api.request('/v1/git/remote', { method: 'POST', body: { name, url } });
-        toast(`已添加远程 ${name}`);
-        if ($el('#gitRemoteUrl')) $el('#gitRemoteUrl').value = '';
+        if (existing) {
+          await api.request(`/v1/git/remote/${encodeURIComponent(name)}`, { method: 'PUT', body: { url } });
+          toast(`已保存远程 ${name}`);
+        } else {
+          await api.request('/v1/git/remote', { method: 'POST', body: { name, url } });
+          toast(`已添加远程 ${name}`);
+        }
+        gitRemoteFormDirty = false;
         await loadGitRemotes();
-      } catch (error) { toast(error.message || '添加远程失败', 'danger'); }
+      } catch (error) { toast(error.message || (existing ? '保存远程失败' : '添加远程失败'), 'danger'); }
     });
     $el('#gitRemoteList')?.addEventListener('click', async (event) => {
       const test = event.target.closest('[data-git-test]');
@@ -3038,7 +3570,7 @@
         } catch (error) { toast(error.message || '保存远程失败', 'danger'); }
       }
     });
-    document.querySelectorAll('.settings-tab[data-section="git"]').forEach((tab) => tab.addEventListener('click', loadGitRemotes));
+    document.querySelectorAll('.settings-tab[data-section="git"]').forEach((tab) => tab.addEventListener('click', () => { gitRemoteFormDirty = false; loadGitRemotes(); }));
     rebind('#createDocBtn', 'click', () => openCreateDocModal());
     rebind('#docIndexToggle', 'click', async () => {
       state.docFilter.includeIndex = !state.docFilter.includeIndex;
@@ -3073,9 +3605,20 @@
       catch (error) { state.service.starting = false; renderService(); toast(error.message || '重启失败', 'danger'); }
     });
     rebind('#settingAutostart', 'change', async (event) => {
-      if (!native) { event.target.checked = false; toast('浏览器预览无法修改开机自启', 'warn'); return; }
-      try { await api.invoke('set_autostart', { enabled: event.target.checked }); toast(event.target.checked ? '已开启开机自启' : '已关闭开机自启'); }
-      catch (error) { event.target.checked = !event.target.checked; toast(error.message || '修改开机自启失败', 'danger'); }
+      const toggle = event.target;
+      if (!native) { toggle.checked = false; toast('浏览器预览无法修改开机自启', 'warn'); return; }
+      const desired = toggle.checked;
+      toggle.disabled = true;
+      try {
+        const enabled = await api.invoke('set_autostart', { enabled: desired }) === true;
+        toggle.checked = enabled;
+        toast(enabled ? '已开启开机自启' : '已关闭开机自启');
+      } catch (error) {
+        toggle.checked = !desired;
+        toast(error.message || '修改开机自启失败', 'danger');
+      } finally {
+        toggle.disabled = false;
+      }
     });
     [['#openDataPath', 'data'], ['#openDbPath', 'db'], ['#openIndexPath', 'index']].forEach(([selector, target]) => {
       rebind(selector, 'click', async () => {
@@ -3094,11 +3637,39 @@
         toast('空间列表已刷新');
       } catch (error) { toast(error.message || '刷新空间失败', 'danger'); }
     });
+    rebind('#refreshDocsBtn', 'click', async (event) => {
+      const button = event.currentTarget;
+      if (button.disabled) return;
+      button.disabled = true;
+      button.classList.add('is-loading');
+      try {
+        await refreshDocsLive();
+        toast('文档列表已刷新');
+      } catch (error) {
+        toast(error.message || '刷新文档失败', 'danger');
+      } finally {
+        button.disabled = false;
+        button.classList.remove('is-loading');
+      }
+    });
+    rebind('#refreshLogsBtn', 'click', async (event) => {
+      const button = event.currentTarget;
+      if (button.disabled) return;
+      button.disabled = true;
+      button.classList.add('is-loading');
+      try {
+        if (await loadLogs()) toast('变更日志已刷新');
+      } finally {
+        button.disabled = false;
+        button.classList.remove('is-loading');
+      }
+    });
   }
 
   /* ---------------- 通知与提示 ---------------- */
   openNotifications = function () {
     state.notifRead = true;
+    notificationsCache.forEach((item) => notificationReadKeys.add(`${item?.type || ''}|${item?.title || ''}|${item?.body || ''}|${item?.link || ''}`));
     const badge = $el('#notifBtn i');
     if (badge) badge.style.display = 'none';
     openModal({
@@ -3130,8 +3701,8 @@
     let list = docs.filter((doc) => {
       if (filter.space !== 'all' && doc.spaceId !== filter.space) return false;
       if (filter.folder !== 'all') {
-        const [spaceId, folder] = String(filter.folder).split('::'); // 目录筛选同时匹配空间与目录名
-        if (doc.spaceId !== spaceId || doc.folder !== folder) return false;
+        const parsed = parseFolderKey(filter.folder); // 目录筛选同时匹配空间与目录路径；空路径映射到根目录文档
+        if (!parsed || doc.spaceId !== parsed.spaceId || doc.folder !== parsed.folder) return false;
       }
       if (filter.status !== 'all' && doc.status !== filter.status) return false;
       if (filter.fav && !doc.fav) return false;
@@ -3146,7 +3717,29 @@
     const totalPages = Math.max(1, Math.ceil(list.length / DOC_PAGE_SIZE));
     docPage = Math.min(Math.max(1, docPage), totalPages);
     const pageItems = list.slice((docPage - 1) * DOC_PAGE_SIZE, docPage * DOC_PAGE_SIZE);
-    body.innerHTML = pageItems.length ? pageItems.map((doc) => `<tr data-doc="${doc.id}">
+    let folderRows = '';
+    const plainFolderView = filter.folder !== 'all' && filter.status === 'all' && !filter.fav && !filter.q; // 搜索/筛选时不混入目录，纯目录浏览像文件管理器一样先列子文件夹
+    if (plainFolderView) {
+      const parsed = parseFolderKey(filter.folder);
+      if (parsed) {
+        const prefix = parsed.path ? `${parsed.path}/` : '';
+        const children = folderChoicesFor(parsed.spaceId).filter((path) => path.startsWith(prefix) && path.length > prefix.length && !path.slice(prefix.length).includes('/'));
+        folderRows = children.map((path) => {
+          const name = path.slice(path.lastIndexOf('/') + 1);
+          const count = docs.filter((doc) => doc.spaceId === parsed.spaceId && doc.folder === path).length;
+          const location = [spaceName(parsed.spaceId), ...path.split('/')].join(' / ');
+          return `<tr class="doc-folder-row" data-doc-folder="${esc(`${parsed.spaceId}::${path}`)}" title="进入文件夹 ${esc(name)}">
+            <td><div class="doc-name-row"><span class="doc-ico doc-folder-ico">${icon('folder', 'ic ic-12')}</span><span class="doc-name-text"><b>${esc(name)}</b><span>文件夹 · 点击进入</span></span></div></td>
+            <td><span class="doc-path">${esc(location)}</span></td>
+            <td><span class="muted">—</span></td>
+            <td><span class="muted">—</span></td>
+            <td><span class="pill tiny subtle"><i></i>目录</span></td>
+            <td class="num" style="font-size:10px;color:var(--text-3)">${count ? `${count} 篇` : '—'}</td>
+          </tr>`;
+        }).join('');
+      }
+    }
+    const docRows = pageItems.length ? pageItems.map((doc) => `<tr data-doc="${doc.id}">
       <td><div class="doc-name-row">
         <button type="button" class="doc-fav ${doc.fav ? 'is-on' : ''}" data-fav-doc="${doc.id}" title="${doc.fav ? '取消收藏' : '收藏'}">${icon('star', 'ic ic-12')}</button>
         <span class="doc-ico">${icon('file')}</span>
@@ -3157,7 +3750,8 @@
       <td><span style="font-size:10px;color:var(--text-3)">${esc(doc.updated)}</span></td>
       <td><span class="pill tiny ${doc.status === '已索引' ? 'ok' : 'warn'}"><i></i>${esc(doc.status)}</span></td>
       <td class="num" style="font-size:10px;color:var(--text-3)">${esc(doc.size)}</td>
-    </tr>`).join('') : `<tr><td colspan="6"><div class="empty-mini">没有匹配的文档</div></td></tr>`;
+    </tr>`).join('') : '';
+    body.innerHTML = folderRows + (docRows || `<tr><td colspan="6"><div class="empty-mini">${plainFolderView ? '当前文件夹下没有文档' : '没有匹配的文档'}</div></td></tr>`);
     const count = $el('#docCount');
     if (count) count.textContent = `${list.length} 篇文档 · ${list.reduce((sum, doc) => sum + Number(doc.chunkCount || 0), 0)} 个检索块`;
     const favCount = $el('#docFavCount');
@@ -3404,16 +3998,35 @@
   function wireExtraDelegates() {
     const toolsGrid = $el('#toolsGrid');
     if (toolsGrid) {
-      toolsGrid.addEventListener('change', async (event) => {
+      const freshToolsGrid = toolsGrid.cloneNode(false); // 丢弃原型脚本的演示式乐观更新，工具卡片交互统一交给桥接层
+      toolsGrid.replaceWith(freshToolsGrid);
+      freshToolsGrid.addEventListener('change', async (event) => {
         const toggle = event.target.closest('[data-tool-toggle]');
         if (!toggle) return;
         const tool = tools.find((item) => item.id === toggle.dataset.toolToggle);
         if (!tool) return;
+        const next = toggle.checked ? 'connected' : 'paused';
+        toggle.disabled = true; // 请求完成前避免重复切换
         try {
-          await api.request(`/v1/tools/${encodeURIComponent(tool.id)}`, { method: 'PATCH', body: { status: toggle.checked ? 'connected' : 'paused' } });
-          toast(`${tool.name} 已${toggle.checked ? '启用' : '暂停'}`, toggle.checked ? 'ok' : 'warn');
+          await api.request(`/v1/tools/${encodeURIComponent(tool.id)}`, { method: 'PATCH', body: { status: next } });
+          toast(`${tool.name} 已${next === 'connected' ? '启用' : '暂停'}`, next === 'connected' ? 'ok' : 'warn');
           await loadAll();
-        } catch (error) { toast(error.message || '更新工具状态失败', 'danger'); }
+        } catch (error) {
+          toggle.checked = tool.status === 'connected'; // 失败时勾选回到上次读到的真实状态
+          toast(error.message || '更新工具状态失败', 'danger');
+        } finally { toggle.disabled = false; }
+      });
+      freshToolsGrid.addEventListener('click', (event) => {
+        const test = event.target.closest('[data-tool-test]');
+        if (test) { testToolConnection(test.dataset.toolTest, test); return; }
+        const config = event.target.closest('[data-tool-config]');
+        if (config) { openToolConfig(config.dataset.toolConfig); return; }
+        const clients = event.target.closest('[data-tool-clients]');
+        if (clients) { showToolClientConfig(tools.find((item) => item.id === clients.dataset.toolClients)); return; }
+        const rotate = event.target.closest('[data-tool-rotate]');
+        if (rotate) { rotateToolToken(rotate.dataset.toolRotate); return; }
+        const remove = event.target.closest('[data-tool-delete]');
+        if (remove) deleteTool(remove.dataset.toolDelete);
       });
     }
     const chatScroll = $el('#chatScroll');
@@ -3456,9 +4069,14 @@
         }
         const button = event.target.closest('[data-folder]');
         if (!button) return;
-        state.docFilter.folder = button.dataset.folder || 'all'; // 目录筛选同时记录空间与目录名
-        docPage = 1;
-        renderDocs();
+        selectDocFolder(button.dataset.folder || 'all'); // 根目录与普通目录统一走目录选择，保留根目录中的文档
+      });
+    }
+    const docRows = $el('#docRows');
+    if (docRows) {
+      docRows.addEventListener('click', (event) => {
+        const folder = event.target.closest('[data-doc-folder]');
+        if (folder) selectDocFolder(folder.dataset.docFolder); // 右侧目录项点击后进入对应文件夹
       });
     }
     const docPager = $el('#docPager');
@@ -3499,13 +4117,6 @@
         loadLogs();
       });
     }
-    const toolsGridClick = $el('#toolsGrid');
-    if (toolsGridClick) {
-      toolsGridClick.addEventListener('click', (event) => {
-        const rotate = event.target.closest('[data-tool-rotate]');
-        if (rotate) { rotateToolToken(rotate.dataset.toolRotate); return; }
-      });
-    }
     const settingsPanel = document.querySelector('.settings-panel');
     if (settingsPanel) {
       const markDirty = () => {
@@ -3529,7 +4140,8 @@
     if (range === 'today') { const start = new Date(); start.setHours(0, 0, 0, 0); return start.toISOString(); }
     return new Date(Date.now() - Number(range || 7) * 86400000).toISOString();
   }
-  async function loadLogs() {
+  async function loadLogs(options = {}) {
+    const silent = options?.silent === true; // 事件监听会把 Event 传入，此时按用户操作处理
     const filter = state.logFilter;
     const key = JSON.stringify(filter);
     if (key !== logFilterKey) { logFilterKey = key; logPage = 1; }
@@ -3543,10 +4155,14 @@
         api.request(`/v1/changes?${params.toString()}`),
         api.request(`/v1/changes/stats?from=${encodeURIComponent(logRangeFrom())}`),
       ]);
+      const signature = JSON.stringify([key, logPage, payload || {}, stats || null]);
+      if (silent && signature === logsRefreshSignature) return true; // 无变化不重绘表格
+      logsRefreshSignature = signature;
       fillLogs(payload || { items: [], total: 0 });
       changeStatsCache = stats || changeStatsCache;
       renderLogs();
-    } catch (error) { toast(error.message || '加载变更日志失败', 'danger'); }
+      return true;
+    } catch (error) { if (!silent) toast(error.message || '加载变更日志失败', 'danger'); return false; }
   }
   renderLogs = function () {
     const tbody = $el('#logRows');
@@ -3731,8 +4347,9 @@
     const grid = $el('#toolsGrid');
     if (!grid) return;
     grid.innerHTML = tools.map((tool) => {
-      const statusMap = { connected: ['ok', '已连接'], paused: ['warn', '已暂停'], disconnected: ['subtle', '未连接'] };
+      const statusMap = { connected: ['ok', '已启用'], paused: ['warn', '已暂停'], disconnected: ['subtle', '已断开'] };
       const [cls, text] = statusMap[tool.status];
+      const tested = tool.lastTest;
       return `<section class="card tool-card">
         <div class="tool-top">
           <span class="tool-icon" style="background:${tool.color}">${esc(tool.icon)}</span>
@@ -3740,10 +4357,34 @@
           <label class="switch" title="${tool.status === 'connected' ? '停用' : '启用'}"><input type="checkbox" data-tool-toggle="${esc(tool.id)}" ${tool.status === 'connected' ? 'checked' : ''}><i></i></label>
         </div>
         <div class="tool-cap-row">${tool.caps.map((cap) => `<span class="cap ${['删除', 'SQL', '脚本'].includes(cap) ? 'high' : ''}">${esc(cap)}</span>`).join('')}<span class="cap">${esc(tool.endpoint)}</span></div>
-        <div class="tool-foot"><div class="tool-meta"><b>${esc(tool.calls)} 次调用</b><span>最近 ${esc(tool.last)}</span></div><button type="button" class="tool-test" data-tool-test="${esc(tool.id)}">${icon('flask', 'ic ic-12')}测试</button><button type="button" class="link-btn" data-tool-rotate="${esc(tool.id)}">轮换令牌</button><button type="button" class="link-btn" data-tool-config="${esc(tool.id)}">权限配置</button></div>
+        ${tested ? `<div class="tool-test-note ${tested.ok ? 'ok' : 'danger'}">${icon(tested.ok ? 'check' : 'warning', 'ic ic-12')}<span>${esc(tested.message)}</span><em>${esc(String(tested.latencyMs ?? 0))} ms</em></div>` : ''}
+        <div class="tool-foot"><div class="tool-meta"><b>${esc(tool.calls)} 次调用</b><span>最近 ${esc(tool.last)}</span></div><button type="button" class="tool-test" data-tool-test="${esc(tool.id)}">${icon('flask', 'ic ic-12')}测试连接</button>${tool.kind.startsWith('MCP') ? `<button type="button" class="link-btn" data-tool-clients="${esc(tool.id)}">接入配置</button>` : ''}<button type="button" class="link-btn" data-tool-rotate="${esc(tool.id)}">轮换令牌</button><button type="button" class="link-btn" data-tool-config="${esc(tool.id)}">权限配置</button><button type="button" class="link-btn danger-text" data-tool-delete="${esc(tool.id)}">删除</button></div>
       </section>`;
     }).join('');
   };
+  const baseNavigate = navigate; // 保留原型导航的视图切换与渲染，再叠加工具页数据刷新
+  navigate = function (view, opts = {}) {
+    baseNavigate(view, opts);
+    if (view === 'tools' && state.loggedIn) refreshToolsLive();
+    if (view === 'settings' && state.loggedIn && state.settingsSection === 'git') { gitRemoteFormDirty = false; loadGitRemotes(); } // 每次进入 Git 远程页都重新读取已保存配置
+    if (state.loggedIn) { // 切换回支持自动刷新的页面时立即静默同步一次，不必等下一个周期
+      if (state.view === 'docs') autoRefreshDocs();
+      else if (state.view === 'logs') autoRefreshLogs();
+      else if (state.view === 'approvals') autoRefreshApprovals();
+      else if (state.view === 'home') autoRefreshHome();
+    }
+  };
+
+  async function deleteTool(id) {
+    const tool = tools.find((item) => item.id === id);
+    if (!tool) return;
+    if (!confirm(`删除工具「${tool.name}」？其令牌会立即失效，历史调用记录会保留。`)) return;
+    try {
+      await api.request(`/v1/tools/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      toast(`已删除工具「${tool.name}」`, 'warn');
+      await loadAll();
+    } catch (error) { toast(error.message || '删除工具失败', 'danger'); }
+  }
 
   function rotateToolToken(id) {
     const tool = tools.find((item) => item.id === id);
@@ -3943,13 +4584,6 @@
       const ready = await bootUntilReady(status, true);
       if (!ready) setServiceButton(false);
     });
-    const later = $el('#bootLater');
-    if (later) later.addEventListener('click', () => {
-      bootCancelled = true; // 停止后台自动跳转，避免登录页在用户输入时被重置
-      clearInterval(bootTimer);
-      showLogin('本地服务尚未就绪，登录入口已锁定', false);
-      setServiceButton(true);
-    });
   }
 
   function wireWindowControls() {
@@ -3957,18 +4591,20 @@
     if (!native) { controls?.remove(); return; }
     if (!controls) return;
     if (controls.parentElement !== document.body) document.body.appendChild(controls); // 提升到登录遮罩之上
-    controls.querySelectorAll('.win-btn').forEach((button) => {
-      button.addEventListener('click', async () => {
-        const action = button.dataset.win;
-        try {
-          if (action === 'min') await api.invoke('window_minimize');
-          else if (action === 'max') {
-            await api.invoke('window_toggle_maximize');
-            $el('.app-window')?.classList.toggle('is-maximized');
-          } else if (action === 'close') await api.invoke('window_close');
-        } catch (error) { toast(error.message || '窗口操作失败', 'danger'); }
-      });
-    });
+    controls.addEventListener('click', async (event) => { // 捕获阶段接管原生窗口按钮，阻止原型脚本再弹出演示提示或旧的退出确认框。
+      const button = event.target.closest?.('.win-btn');
+      if (!button) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const action = button.dataset.win;
+      try {
+        if (action === 'min') await api.invoke('window_minimize');
+        else if (action === 'max') {
+          await api.invoke('window_toggle_maximize');
+          $el('.app-window')?.classList.toggle('is-maximized');
+        } else if (action === 'close') await api.invoke('window_close');
+      } catch (error) { toast(error.message || '窗口操作失败', 'danger'); }
+    }, true);
     const bar = $el('.titlebar');
     if (bar) {
       bar.addEventListener('mousedown', (event) => {
@@ -3982,11 +4618,44 @@
     }
   }
 
+  function listenNative(eventName, handler) { // 只订阅桌面宿主发出的状态事件；浏览器预览保持空操作。
+    if (!native) return;
+    const internals = window.__TAURI_INTERNALS__;
+    if (typeof internals.transformCallback !== 'function') return;
+    try {
+      const callback = internals.transformCallback((message) => {
+        try { handler(message?.payload); } catch (error) { /* 单次状态同步失败不阻断事件分发 */ }
+      });
+      Promise.resolve(internals.invoke('plugin:event|listen', { event: eventName, target: { kind: 'Any' }, handler: callback })).catch(() => { /* 宿主未提供事件时保持原有界面能力 */ });
+    } catch (error) { /* 状态事件不可用不阻断界面 */ }
+  }
+
+  async function syncAutostartSetting() { // 开机自启以系统注册表为准，未设置时保持默认关闭。
+    if (!native) return;
+    try {
+      const enabled = await api.invoke('get_autostart');
+      const toggle = $el('#settingAutostart');
+      if (toggle) toggle.checked = enabled === true;
+    } catch (error) { /* 读取失败时保留默认关闭状态 */ }
+  }
+
+  function wireNativeEvents() { // 托盘变更服务或自启后同步正在显示的工作台，并在窗口重新获得焦点时复核。
+    if (!native) return;
+    listenNative('aice-service-changed', () => { refreshService(); });
+    listenNative('aice-autostart-changed', (enabled) => {
+      const toggle = $el('#settingAutostart');
+      if (toggle) toggle.checked = enabled === true;
+    });
+    window.addEventListener('focus', () => { refreshService(); syncAutostartSetting(); });
+    syncAutostartSetting();
+  }
+
   document.addEventListener('DOMContentLoaded', () => {
     wireBootActions();
     wireStaticButtons();
     wireExtraDelegates();
     wireWindowControls();
+    wireNativeEvents();
     $el('#startServiceBtn')?.addEventListener('click', startLocalService);
     const reset = $el('#resetPwdBtn');
     if (reset) reset.addEventListener('click', (event) => {

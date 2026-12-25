@@ -6,6 +6,7 @@ import com.aice.gateway.common.ApiResponse; // 管理接口沿用统一JSON外�
 import com.aice.gateway.common.HttpException; // 前置验证失败由统一处理器输出JSON
 import com.aice.gateway.key.ScopeChecker; // 复用统一空间与read权限校验
 import com.aice.gateway.model.ModelConfigService; // 模型配置成为真实上游来源
+import com.aice.gateway.ops.RuntimeSettings; // 问答权限与自定义提示词来自设置
 import com.aice.gateway.persona.PersonaResponse; // 从数据库所属人设读取受控字段
 import com.aice.gateway.persona.PersonaService; // 复用已有用户归属和软删除校验
 import jakarta.servlet.http.HttpServletRequest; // 获取可信请求身份上下文
@@ -31,14 +32,16 @@ public class ChatController { // 仅承担前置验证、可信人设解析和�
     private final ConversationService conversations; // 保存带租约的会话服务
     private final ChatProxy proxy; // 保存固定内部聊天代理
     private final AuditService audit; // 保存前置失败的单次审计入口
+    private final RuntimeSettings settings; // 保存问答权限与提示词设置
 
-    public ChatController(ScopeChecker scopes, PersonaService personas, ModelConfigService modelConfigs, ConversationService conversations, ChatProxy proxy, AuditService audit) { // 容器注入已有服务与新增聊天服务
+    public ChatController(ScopeChecker scopes, PersonaService personas, ModelConfigService modelConfigs, ConversationService conversations, ChatProxy proxy, AuditService audit, RuntimeSettings settings) { // 容器注入已有服务与新增聊天服务
         this.scopes = scopes; // 所有授权沿用统一read规则
         this.personas = personas; // 不复制人设所有权判断
         this.modelConfigs = modelConfigs; // 模型必须来自数据库配置
         this.conversations = conversations; // 会话只通过明确归属入口使用
         this.proxy = proxy; // 网络处理交给可取消异步代理
         this.audit = audit; // 前置失败与代理流完成分别负责独占审计路径
+        this.settings = settings; // 保存可热更新的问答设置
     } // 控制器初始化结束
 
     @PostMapping(value = "/v1/chat", produces = MediaType.TEXT_EVENT_STREAM_VALUE) // 公开POST事件流而非缓冲后的普通JSON
@@ -79,7 +82,9 @@ public class ChatController { // 仅承担前置验证、可信人设解析和�
             } // 人设选择结束
             proxy.validateConfiguration(); // 已知配置缺失仍在流开始前返回统一JSON
             prepared = conversations.prepare(userId, keyId, space, body.conversationId(), body.query()); // 严格验证三项归属并限时取得同会话租约
-            SseEmitter emitter = proxy.stream(userId, keyId, space, body.query(), topK, mode, model, modelConfig, persona, prepared, started, Boolean.TRUE.equals(body.web())); // 只将受控数据与联网开关交给虚拟线程处理
+            boolean allowChanges = keyId == null && settings.chatCanWrite(); // 只有内置登录问答按设置获得待审批提交能力
+            SseEmitter emitter = proxy.stream(userId, keyId, space, body.query(), topK, mode, model, modelConfig, persona, prepared, started,
+                    Boolean.TRUE.equals(body.web()), settings.chatSystemPrompt(), allowChanges); // 只将受控设置与联网开关交给虚拟线程处理
             handedOff = true; // 从此由代理负责所有结果的审计与租约释放
             return emitter; // 当前Servlet线程立即结束同步处理
         } catch (HttpException failure) { // 预期拒绝保留确切HTTP状态

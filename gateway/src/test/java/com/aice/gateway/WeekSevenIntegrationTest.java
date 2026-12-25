@@ -125,7 +125,9 @@ class WeekSevenIntegrationTest { // 测试不访问真实memory-vault也不修�
         assertThat(approved.path("commitHash").asText()).isEqualTo(git("rev-parse", "HEAD").trim()); // 返回真实生效Git编号
         assertThat(Files.readString(file(target))).isEqualTo(content); // 精确保持中文正文和换行
         assertThat(commits()).isEqualTo(count + 1); // 单次审批只创建一个Git提交
-        assertThat(git("show", "--pretty=", "--name-only", "HEAD").trim()).isEqualTo("个人/" + target); // 不提交pending、索引和其他路径
+        String changed = git("show", "--pretty=", "--name-only", "HEAD"); // 正文与自动维护的目录索引随同一个提交落盘
+        assertThat(changed).contains("个人/" + target, "个人/" + prefix + "/index.md", "个人/index.md").doesNotContain("pending/", ".index/"); // 不提交暂存正文和内部缓存
+        assertThat(Files.readString(VAULT.resolve("个人").resolve(prefix).resolve("index.md"), StandardCharsets.UTF_8)).contains("note.md"); // 所在目录索引在同一提交中已更新
         assertThat(captured.stream().anyMatch(event -> event.space().equals("personal") && event.targetPath().equals(target))).isTrue(); // 提供增量索引公共事件
         barrier(); // 确保审批与stage审计实际落库
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ingest_log WHERE user_id=? AND operation='approve' AND status=200", Integer.class, owner)).isEqualTo(1); // 审批成功留下真实审计

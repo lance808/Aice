@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // 发布版隐藏额外控制台，失败仍有启动日志。
 mod portable; // 桌面数据与临时文件全部使用便携根目录。
 mod service; // 原生命令仅管理当前应用的首次配置和固定后端服务。
+mod tray; // 托盘常驻、关闭隐藏与退出前停服均由原生宿主负责。
 fn record_startup_error(paths: Option<&portable::PortablePaths>, error: &dyn std::error::Error) { // 失败记录只写应用目录，绝不回退用户目录或系统临时目录。
     let message = format!("{error}\n\n{error:?}\n"); // 保存可读错误与诊断分类。
     let mut candidates = Vec::new(); // 只收集应用已经选择的日志位置。
@@ -59,9 +60,18 @@ fn main() { // 先完成便携环境，之后才启动Tauri和WebView2。
     let code_root = executable.parent().into_iter().flat_map(|directory| directory.ancestors()).find(|directory| directory.join("start.ps1").is_file() && directory.join("scripts/desktop_setup.py").is_file()).unwrap_or(&paths.home).to_path_buf(); // 开发构建和根目录发布都定位完整后端资源。
     let result = tauri::Builder::default() // 只开放本应用明确声明的有限管理命令。
         .manage(service::ServiceManager::new(paths.home.clone(), code_root)) // 原生状态固定数据根和代码根，网页无权选择其他位置。
-        .invoke_handler(tauri::generate_handler![service::local_status, service::initialize_local, service::start_local, service::stop_local, service::set_local_port, service::restart_local, service::reset_local_password, service::open_path, service::set_autostart, window_minimize, window_toggle_maximize, window_close, window_start_drag]) // 不授予任意shell或文件访问能力。
+        .invoke_handler(tauri::generate_handler![service::local_status, service::initialize_local, service::start_local, service::stop_local, service::set_local_port, service::restart_local, service::reset_local_password, service::open_path, service::set_autostart, service::get_autostart, window_minimize, window_toggle_maximize, window_close, window_start_drag]) // 不授予任意shell或文件访问能力。
+        .on_window_event(|window, event| { // 关闭按钮只收起到托盘，服务保持运行；最小化仍走系统任务栏。
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close(); // 真正退出只能由托盘「退出 Aice（停止服务）」完成。
+                    let _ = window.hide();
+                }
+            }
+        })
         .setup(move |app| { // 继续使用原导航与窗口安全规则并在错误传播前记录。
             if let Err(error) = create_main_window(app, &setup_paths.desktop) { record_startup_error(Some(&setup_paths), error.as_ref()); return Err(error); } // 不依赖框架panic之后才尝试写日志。
+            tray::setup(app.handle())?; // 主窗口创建后安装托盘图标与菜单；失败时由Tauri终止启动。
             Ok(()) // 窗口正常就绪后继续事件循环。
         }) // 结束受保护初始化。
         .run(tauri::generate_context!()); // 从内嵌资源运行桌面页面。

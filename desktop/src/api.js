@@ -29,15 +29,23 @@
     const headers = Object.assign({ 'Accept': 'application/json' }, options.headers || {});
     if (options.body !== undefined && !(options.body instanceof FormData)) headers['Content-Type'] = 'application/json';
     if (token) headers['Authorization'] = 'Bearer ' + token;
-    const response = await fetch(base + path, {
-      method: options.method || 'GET',
-      headers,
-      body: options.body === undefined ? undefined : (options.body instanceof FormData ? options.body : JSON.stringify(options.body)),
-      signal: options.signal,
-      redirect: 'error',
-      credentials: 'omit',
-      cache: 'no-store',
-    });
+    let response;
+    try {
+      response = await fetch(base + path, {
+        method: options.method || 'GET',
+        headers,
+        body: options.body === undefined ? undefined : (options.body instanceof FormData ? options.body : JSON.stringify(options.body)),
+        signal: options.signal,
+        redirect: 'error',
+        credentials: 'omit',
+        cache: 'no-store',
+      });
+    } catch (error) {
+      if (error?.name === 'AbortError') throw error;
+      const failure = new Error('无法连接本地服务，请确认服务正在运行'); // 浏览器原生的 Failed to fetch 对用户不可读
+      failure.cause = error;
+      throw failure;
+    }
     const text = await response.text();
     let payload = null;
     try { payload = text ? JSON.parse(text) : null; } catch (error) { payload = null; }
