@@ -24,6 +24,10 @@
   let toolStatsCache = {};
   let toolEndpointCache = {};
   let toolTokenCache = null;
+  let builtinToolsCache = [];
+  let bootRuleCache = { content: '', hash: '', updatedAt: null, customized: false };
+  let bootRuleDirty = false;
+  let bootRuleSaving = false;
   let gitRemoteSnapshot = null; // 最近一次 /v1/git/remote 返回，用于把已保存设置回填到表单并判断添加或更新
   let gitRemoteFormDirty = false; // 用户正在编辑远程表单时，后台刷新不覆盖输入
   let systemInfoCache = {};
@@ -53,6 +57,7 @@
   let notificationReadKeys = new Set(); // 已在本次会话点开看过的通知，后台轮询不重复点亮铃铛
   const DOC_PAGE_SIZE = 20;
   const LOG_PAGE_SIZE = 20;
+  const BOOT_RULE_MAX_CHARS = 20000;
 
   function esc(value) {
     return String(value == null ? '' : value).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -460,7 +465,7 @@
         if (state.view === 'tools') refreshToolsLive(); // 停留在工具页时同步外部调用记录与开关状态
       }, 10000);
       setInterval(() => { autoRefreshDocs(); }, 15000); // 文档页静默自动刷新
-      setInterval(() => { autoRefreshLogs(); }, 20000); // 变更日志静默自动刷新（仅第 1 页）
+      setInterval(() => { autoRefreshLogs(); }, 20000); // 日志静默自动刷新（仅第 1 页）
       setInterval(() => { autoRefreshApprovals(); }, 15000); // 审批页静默自动刷新，保留勾选与筛选
       setInterval(() => { autoRefreshHome(); }, 30000); // 概览静默自动刷新，无变化不重绘
       setInterval(() => { autoRefreshGlobalPending(); }, 30000); // 任意页面同步待审批角标与通知
@@ -747,6 +752,7 @@
       api.request(`/v1/changes/stats?from=${encodeURIComponent(new Date(new Date().setHours(0, 0, 0, 0)).toISOString())}`),
       api.request('/v1/ops/tasks'),
       api.request('/v1/system/info'),
+      api.request('/v1/builtin-tools'),
     ]);
     const value = (index) => results[index].status === 'fulfilled' ? results[index].value : null;
     overview = value(0) || { kpi: {}, trend: [], spaces: [] };
@@ -760,6 +766,7 @@
     fillApprovals(value(6) || []);
     state.pendingStats = value(7) || { pending: 0, todayApproved: 0, avgHandleMs: 0, blocked: 0 };
     fillTools(value(8) || []);
+    fillBuiltinTools(value(23));
     fillCalls(value(9) || { items: [] });
     fillLogs(value(10) || { items: [], total: 0 });
     fillModels(value(11) || []);
@@ -1080,6 +1087,91 @@
         spacePermissions: Array.isArray(item.spacePermissions) ? item.spacePermissions : [],
       });
     });
+  }
+  function fillBuiltinTools(payload) {
+    if (!payload) return;
+    builtinToolsCache = Array.isArray(payload.tools) ? payload.tools : [];
+    if (payload.bootRule) bootRuleCache = payload.bootRule;
+  }
+  function updateBootRuleMeta() {
+    const editor = $el('#bootRuleEditor');
+    const content = editor ? editor.value : String(bootRuleCache.content || '');
+    const meta = $el('#bootRuleMeta');
+    if (meta) {
+      const parts = [`${content.length} / ${BOOT_RULE_MAX_CHARS} 字`];
+      if (bootRuleCache.hash) parts.push(`hash ${String(bootRuleCache.hash).slice(0, 10)}`);
+      if (bootRuleCache.updatedAt) parts.push(`更新于 ${relTime(bootRuleCache.updatedAt)}`);
+      else if (!bootRuleCache.customized) parts.push('使用默认规则');
+      meta.textContent = parts.join(' · ');
+    }
+    const status = $el('#bootRuleStatus');
+    if (status) {
+      if (bootRuleSaving) { status.className = 'pill subtle'; status.innerHTML = '<i></i>保存中'; }
+      else if (bootRuleDirty) { status.className = 'pill warn'; status.innerHTML = '<i></i>有未保存修改'; }
+      else { status.className = 'pill ok'; status.innerHTML = '<i></i>已同步'; }
+    }
+    const save = $el('#bootRuleSave');
+    if (save) save.disabled = bootRuleSaving || !bootRuleDirty || !content.trim();
+    const reload = $el('#bootRuleReload');
+    if (reload) reload.disabled = bootRuleSaving || !bootRuleDirty;
+  }
+  function renderToolbox() {
+    const grid = $el('#builtinToolGrid');
+    if (grid) {
+      grid.innerHTML = builtinToolsCache.map((tool) => {
+        const cap = tool.capability === 'write' ? '写入' : '只读';
+        const editable = tool.ruleEditable === true;
+        return `<article class="builtin-tool${editable ? ' is-editable' : ''}"${editable ? ' data-tool-rule="1"' : ''}>
+          <div class="builtin-tool-head"><code class="builtin-tool-name">${esc(tool.name)}</code><span class="cap">${cap}</span>${editable ? '<span class="pill blue tiny"><i></i>规则可编辑</span>' : ''}</div>
+          <p>${esc(tool.description || '')}</p>
+        </article>`;
+      }).join('') || '<div class="empty-mini">暂无内置工具</div>';
+      grid.querySelectorAll('[data-tool-rule]').forEach((card) => card.addEventListener('click', () => $el('#bootRuleEditor')?.focus()));
+    }
+    const count = $el('#builtinToolCount');
+    if (count) count.innerHTML = `<i></i>${builtinToolsCache.length} 个工具`;
+    const editor = $el('#bootRuleEditor');
+    if (editor && !bootRuleDirty) {
+      const content = String(bootRuleCache.content || '');
+      if (editor.value !== content) editor.value = content;
+    }
+    updateBootRuleMeta();
+  }
+  async function refreshToolboxLive() {
+    if (!state.loggedIn) return;
+    try {
+      const payload = await api.request('/v1/builtin-tools');
+      fillBuiltinTools(payload);
+      renderToolbox();
+    } catch (error) { /* 自动刷新失败保留当前显示，下一次导航或轮询再重试 */ }
+  }
+  async function saveBootRule() {
+    const editor = $el('#bootRuleEditor');
+    if (!editor || bootRuleSaving) return;
+    const content = editor.value;
+    if (!content.trim()) { toast('规则文本不能为空', 'warn'); return; }
+    if (content.length > BOOT_RULE_MAX_CHARS) { toast(`规则文本最多 ${BOOT_RULE_MAX_CHARS} 字`, 'warn'); return; }
+    bootRuleSaving = true;
+    updateBootRuleMeta();
+    try {
+      const saved = await api.request('/v1/builtin-tools/aice_boot/rule', { method: 'PUT', body: { content } });
+      if (saved) bootRuleCache = saved;
+      bootRuleDirty = false;
+      bootRuleSaving = false;
+      renderToolbox();
+      toast('aice_boot 规则文本已保存');
+    } catch (error) {
+      bootRuleSaving = false;
+      updateBootRuleMeta();
+      toast(error.message || '保存规则文本失败', 'danger');
+    }
+  }
+  function resetBootRuleDraft() {
+    const editor = $el('#bootRuleEditor');
+    if (!editor) return;
+    editor.value = String(bootRuleCache.content || '');
+    bootRuleDirty = false;
+    renderToolbox();
   }
   function fillToolSummary() {
     const count = tools.length;
@@ -1648,7 +1740,7 @@
     const modelName = model?.name || '未配置模型';
     if (!conv) {
       box.innerHTML = `<div class="chat-empty"><span class="empty-mark">${icon('spark')}</span><h3>开始新对话</h3><p>答案只来自本地记忆树</p><div class="suggestions">
-        <button type="button" class="suggestion" data-suggest="总结本周的变更日志">总结本周的变更日志</button>
+        <button type="button" class="suggestion" data-suggest="总结本周的日志">总结本周的日志</button>
         <button type="button" class="suggestion" data-suggest="检索权限模型的设计">检索权限模型的设计</button>
         <button type="button" class="suggestion" data-suggest="比较三种检索模式">比较三种检索模式</button>
       </div></div>`;
@@ -1916,7 +2008,7 @@
   openRejectModal = function (item) {
     openModal({
       title: '拒绝审批', sub: item.title, size: 'sm',
-      body: `<div class="form-modal"><label class="field"><span>拒绝原因（会写入变更日志）</span><textarea id="rejectReason" placeholder="例如：未提供备份，暂不允许删除"></textarea></label></div>`,
+      body: `<div class="form-modal"><label class="field"><span>拒绝原因（会写入日志）</span><textarea id="rejectReason" placeholder="例如：未提供备份，暂不允许删除"></textarea></label></div>`,
       footer: `<button type="button" class="btn ghost" data-close>取消</button><button type="button" class="btn danger" id="confirmReject">确认拒绝</button>`,
       onMount(root) {
         root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
@@ -1956,7 +2048,7 @@
     if (!ids.length) { toast('请先选择审批项', 'warn'); return; }
     openModal({
       title: '批量拒绝', sub: `${ids.length} 条待处理请求`, size: 'sm',
-      body: `<div class="form-modal"><label class="field"><span>拒绝原因（会写入每条变更日志）</span><textarea id="batchRejectReason" placeholder="例如：批量导入内容待重新整理"></textarea></label></div>`,
+      body: `<div class="form-modal"><label class="field"><span>拒绝原因（会写入每条日志）</span><textarea id="batchRejectReason" placeholder="例如：批量导入内容待重新整理"></textarea></label></div>`,
       footer: `<button type="button" class="btn ghost" data-close>取消</button><button type="button" class="btn danger" id="confirmBatchReject">拒绝 ${ids.length} 条</button>`,
       onMount(root) {
         root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', closeModal));
@@ -3040,7 +3132,7 @@
     const endpoint = toolEndpointCache.url || `http://127.0.0.1:${state.service.appliedPort || api.currentPort()}/mcp`;
     const sample = toolAccess.stringifyConfig({ name: 'aice', url: endpoint, token: '', auth: 'x-api-key' });
     openModal({
-      title: '工具接入指南', sub: '按接入方式选择客户端配置', size: 'md',
+      title: '接入指南', sub: '按接入方式选择客户端配置', size: 'md',
       body: `<div class="access-guide-summary"><span class="pill ok tiny"><i></i>MCP ${counts.mcp}</span><span class="pill blue tiny"><i></i>HTTP ${counts.http}</span><span class="muted">已登记工具按接入方式统计</span></div>
         <div class="access-guide-list">
           <div class="access-guide-row"><span class="access-guide-icon">01</span><div><b>Streamable HTTP · X-API-Key</b><p>客户端填写 MCP URL 和请求头 <code>X-API-Key</code>，适用于支持自定义请求头的桌面客户端与 Agent。</p></div><span class="pill ok tiny">推荐</span></div>
@@ -3075,7 +3167,7 @@
         document.body.appendChild(link);
         link.click();
         link.remove();
-        toast('已导出变更日志');
+        toast('已导出日志');
       })
       .catch((error) => toast(error.message || '导出失败', 'danger'));
   };
@@ -3362,6 +3454,15 @@
   function wireStaticButtons() {
     rebind('#addToolBtn', 'click', () => openAddToolModal()); // 原型脚本在桥接覆盖前已直接绑定旧函数，必须重新挂载真实接入向导
     rebind('#toolAccessGuideBtn', 'click', () => openToolAccessGuide()); // 接入方式分类与可复制配置入口
+    const bootEditor = $el('#bootRuleEditor');
+    if (bootEditor) {
+      bootEditor.addEventListener('input', () => {
+        bootRuleDirty = bootEditor.value !== String(bootRuleCache.content || '');
+        updateBootRuleMeta();
+      });
+    }
+    $el('#bootRuleSave')?.addEventListener('click', saveBootRule);
+    $el('#bootRuleReload')?.addEventListener('click', resetBootRuleDraft);
     rebind('#saveSettingsBtn', 'click', saveSettingsToServer);
     const qaTtl = document.querySelector('#settingQaSessionTtl');
     const securityTtl = document.querySelector('#settingJwtTtl');
@@ -3658,7 +3759,7 @@
       button.disabled = true;
       button.classList.add('is-loading');
       try {
-        if (await loadLogs()) toast('变更日志已刷新');
+        if (await loadLogs()) toast('日志已刷新');
       } finally {
         button.disabled = false;
         button.classList.remove('is-loading');
@@ -3922,6 +4023,7 @@
   const baseRenderAll = renderAll;
   renderAll = function () {
     baseRenderAll();
+    renderToolbox();
     refreshStaticStats();
     updateBadges();
   };
@@ -4162,7 +4264,7 @@
       changeStatsCache = stats || changeStatsCache;
       renderLogs();
       return true;
-    } catch (error) { if (!silent) toast(error.message || '加载变更日志失败', 'danger'); return false; }
+    } catch (error) { if (!silent) toast(error.message || '加载日志失败', 'danger'); return false; }
   }
   renderLogs = function () {
     const tbody = $el('#logRows');
@@ -4340,7 +4442,7 @@
       if (item) { openLogModal(item.id); return; }
     } catch (error) { /* 查询失败时回退到日志页 */ }
     navigate('logs');
-    toast(`最近提交 ${hash}，可在变更日志中查看`);
+    toast(`最近提交 ${hash}，可在日志中查看`);
   }
 
   renderTools = function () {
@@ -4366,6 +4468,7 @@
   navigate = function (view, opts = {}) {
     baseNavigate(view, opts);
     if (view === 'tools' && state.loggedIn) refreshToolsLive();
+    if (view === 'toolbox' && state.loggedIn) refreshToolboxLive();
     if (view === 'settings' && state.loggedIn && state.settingsSection === 'git') { gitRemoteFormDirty = false; loadGitRemotes(); } // 每次进入 Git 远程页都重新读取已保存配置
     if (state.loggedIn) { // 切换回支持自动刷新的页面时立即静默同步一次，不必等下一个周期
       if (state.view === 'docs') autoRefreshDocs();

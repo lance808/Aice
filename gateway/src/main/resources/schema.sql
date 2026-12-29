@@ -291,6 +291,12 @@ CREATE TABLE IF NOT EXISTS tool_call ( -- 迁移：工具调用记录
     result TEXT NOT NULL DEFAULT 'SUCCESS',
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 ); -- 结束工具调用表
+CREATE TABLE IF NOT EXISTS tool_rule ( -- 内置工具规则文本，如 aice_boot
+    tool TEXT PRIMARY KEY,
+    content TEXT NOT NULL DEFAULT '',
+    updated_by INTEGER,
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+); -- 结束工具规则表
 CREATE TABLE IF NOT EXISTS attachment ( -- 迁移：会话附件
     id TEXT PRIMARY KEY,
     user_id INTEGER NOT NULL REFERENCES user(id),

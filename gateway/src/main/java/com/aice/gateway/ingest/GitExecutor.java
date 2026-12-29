@@ -58,7 +58,14 @@ public class GitExecutor { // 不提供任意命令或任意仓库参数的公�
             } // 结束占用判断
             return new Lease(channel, lock); // 调用者在整个审批流程持有租约
         } catch (RuntimeException | IOException error) { // 同JVM重叠锁与文件错误均必须释放句柄
-            channel.close(); // 关闭未成功交出的资源
+            try { // 关闭未成功交出的资源，关闭失败不覆盖原始锁错误
+                channel.close();
+            } catch (IOException ignored) {
+                // 原始错误更重要
+            }
+            if (error instanceof java.nio.channels.OverlappingFileLockException) { // 同JVM其他线程持锁时统一按忙碌处理
+                throw new IOException("vault提交者正忙", error);
+            }
             throw error; // 不吞掉互斥失败
         } // 结束加锁失败处理
     } // 结束仓库互斥获取
@@ -261,6 +268,39 @@ public class GitExecutor { // 不提供任意命令或任意仓库参数的公�
         } // 结束恢复候选扫描
         return null; // 无提交证据时执行普通审批冲突检查
     } // 结束Git成功恢复验证
+    public String recoverDeleted(StagedIngest row, Path target) throws IOException { // 数据库失败后验证删除提交是否已生效
+        String commits = command(List.of("log", "--all", "--format=%H", "--fixed-strings", "--grep=Aice ingest " + row.id()), true); // UUID仅由服务器生成
+        for (String commit : commits.lines().toList()) {
+            if (!commit.matches("[0-9a-f]{40,64}")) {
+                continue;
+            }
+            String message = command(List.of("show", "-s", "--format=%s", commit), false).trim();
+            String relativeTarget = relative(target);
+            String rawChanged = command(List.of("diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", commit), false);
+            Set<String> changed = new LinkedHashSet<>();
+            for (String path : rawChanged.split("\\u0000")) {
+                if (!path.isBlank()) {
+                    changed.add(path);
+                }
+            }
+            Set<String> allowed = new LinkedHashSet<>();
+            allowed.add(relativeTarget);
+            int slash = relativeTarget.lastIndexOf('/');
+            while (slash > 0) { // 同一空间的当前目录及所有父目录 index.md
+                allowed.add(relativeTarget.substring(0, slash) + "/index.md");
+                slash = relativeTarget.lastIndexOf('/', slash - 1);
+            }
+            boolean onlyAllowed = !changed.isEmpty() && changed.contains(relativeTarget) && allowed.containsAll(changed);
+            if (message.equals("Aice ingest " + row.id()) && onlyAllowed && run(List.of("merge-base", "--is-ancestor", commit, "HEAD")).code() == 0) { // 只恢复当前分支已包含的删除提交
+                Result current = run(List.of("show", "HEAD:" + relativeTarget));
+                if (current.code() != 0) { // 当前分支已无该目标，证明删除已生效
+                    return commit;
+                }
+                throw new IOException("已生效删除提交之后目标又出现，需要人工恢复元数据");
+            }
+        }
+        return null;
+    } // 结束删除提交恢复验证
     private String relative(Path target) throws IOException { // 保证所有Git路径位于固定根目录内
         if (!target.startsWith(paths.root()) || target.equals(paths.root())) { // 不允许仓库根或库外路径
             throw new IOException("Git目标越界"); // 不执行危险宽泛路径命令

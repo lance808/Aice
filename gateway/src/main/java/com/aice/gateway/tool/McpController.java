@@ -38,11 +38,12 @@ public class McpController {
     private final ObjectMapper json; // JSON 序列化
     private final ToolService tools; // 记录真实 tools/call 调用
     private final VaultListService tree; // 只读目录枚举
+    private final BootRuleService rules; // aice_boot 规则文本
 
     public McpController(ScopeChecker scopes, CapabilityClient capability, AuditService audit,
             DocumentHashService hashes, DocumentService documents, IngestController ingest,
             com.aice.gateway.ops.VaultController vault, ObjectMapper json, ToolService tools,
-            VaultListService tree) {
+            VaultListService tree, BootRuleService rules) {
         this.scopes = scopes;
         this.capability = capability;
         this.audit = audit;
@@ -53,6 +54,7 @@ public class McpController {
         this.json = json;
         this.tools = tools;
         this.tree = tree;
+        this.rules = rules;
     }
 
     @PostMapping("/mcp") // initialize/tools/list/tools/call
@@ -78,7 +80,7 @@ public class McpController {
                 response.put("result", result);
             }
             case "ping" -> response.put("result", Map.of());
-            case "tools/list" -> response.put("result", Map.of("tools", tools()));
+            case "tools/list" -> response.put("result", Map.of("tools", McpToolCatalog.definitions()));
             case "tools/call" -> response.put("result", call(request, body.get("params")));
             default -> response.put("error", Map.of("code", -32601, "message", "Method not found"));
         }
@@ -92,55 +94,6 @@ public class McpController {
         String names = String.join("、", accessible.keySet());
         return "Aice 本地记忆库只读检索与待审写入工具。当前绑定：" + binding + "；可访问空间：" + names
                 + "。首次使用先调用 aice_whoami。写入只会进入 pending/，必须由人在桌面批准；多空间 Key 写入或删除必须显式传 space。";
-    }
-
-    private static Map<String, Object> spaceProperty() {
-        return Map.of("type", "string", "description", "目标空间ID。单空间 Key 可省略；多空间 Key 写入/删除必须显式传入，先调用 aice_whoami 查看可用空间");
-    }
-
-    private List<Map<String, Object>> tools() {
-        return List.of(
-                Map.of("name", "aice_whoami", "description", "只读身份与权限探针：返回认证类型、绑定空间、全局能力、默认空间及可访问空间列表。", "inputSchema", Map.of("type", "object", "properties", Map.of())),
-                Map.of("name", "aice_search", "description", "在指定空间中检索记忆切片，返回带文件与行号的引用。", "inputSchema", Map.of(
-                        "type", "object",
-                        "properties", Map.of(
-                                "space", spaceProperty(),
-                                "query", Map.of("type", "string", "description", "检索词或问题，最多 2000 字"),
-                                "mode", Map.of("type", "string", "enum", List.of("fts", "vector", "rrf"), "description", "默认 rrf"),
-                                "topK", Map.of("type", "integer", "minimum", 1, "maximum", 50, "description", "默认 5")),
-                        "required", List.of("query"))),
-                Map.of("name", "aice_list_tree", "description", "只读枚举授权空间内的目录与 Markdown 文档（不返回正文）。可按目录、深度分页；includeIndexes=true 才把 index.md 作为文件条目返回。", "inputSchema", Map.of(
-                        "type", "object",
-                        "properties", Map.of(
-                                "space", spaceProperty(),
-                                "folder", Map.of("type", "string", "description", "空间内相对目录，省略或空串表示空间根"),
-                                "depth", Map.of("type", "integer", "minimum", 0, "maximum", 10, "description", "相对 folder 的递归深度，默认 3；0 只列当前目录"),
-                                "includeIndexes", Map.of("type", "boolean", "description", "是否把 index.md/_index.md 作为文件条目返回，默认 false"),
-                                "limit", Map.of("type", "integer", "minimum", 1, "maximum", 500, "description", "单页条目数，默认 200"),
-                                "after", Map.of("type", "string", "description", "上一页返回的 nextAfter 路径，用于继续分页")),
-                        "required", List.of())),
-                Map.of("name", "aice_document_hash", "description", "取得已有 Markdown 的当前 SHA256，用作 ingest 的 baseHash；不返回正文。", "inputSchema", Map.of(
-                        "type", "object",
-                        "properties", Map.of("space", spaceProperty(), "path", Map.of("type", "string", "description", "空间内相对 .md 路径")),
-                        "required", List.of("path"))),
-                Map.of("name", "aice_get_document", "description", "读取指定空间内整篇 Markdown，返回 content 与 hash，最多 2 MiB。", "inputSchema", Map.of(
-                        "type", "object",
-                        "properties", Map.of("space", spaceProperty(), "path", Map.of("type", "string", "description", "空间内相对 .md 路径")),
-                        "required", List.of("path"))),
-                Map.of("name", "aice_ingest", "description", "把候选正文提交到指定空间的 pending/ 等待人工批准；不会直接修改记忆树。多空间 Key 必须显式传 space。", "inputSchema", Map.of(
-                        "type", "object",
-                        "properties", Map.of(
-                                "space", spaceProperty(),
-                                "targetPath", Map.of("type", "string", "description", "空间内相对 .md 路径"),
-                                "content", Map.of("type", "string", "description", "完整 Markdown 正文，至多一个 h1"),
-                                "baseHash", Map.of("type", "string", "description", "更新已有文件时必填，来自 aice_document_hash"),
-                                "reason", Map.of("type", "string", "description", "变更目的，供人工审阅"),
-                                "operation", Map.of("type", "string", "enum", List.of("WRITE", "DELETE", "CONFIG"))),
-                        "required", List.of("targetPath", "content"))),
-                Map.of("name", "aice_ingest_status", "description", "查询自己提交的暂存/审批状态，不返回正文；可传 space 校验记录空间。", "inputSchema", Map.of(
-                        "type", "object",
-                        "properties", Map.of("space", spaceProperty(), "id", Map.of("type", "string", "description", "提交返回的暂存编号")),
-                        "required", List.of("id"))));
     }
 
     private Map<String, Object> call(HttpServletRequest request, Object rawParams) {
@@ -158,6 +111,7 @@ public class McpController {
                 case "aice_get_document" -> getDocument(request, args);
                 case "aice_ingest" -> stage(request, args);
                 case "aice_ingest_status" -> status(request, args);
+                case "aice_boot" -> toolText(rules.payload());
                 default -> toolError("未知工具: " + name);
             };
         } catch (HttpException error) {
@@ -178,7 +132,7 @@ public class McpController {
 
     private static String callCapability(String name, Map<String, Object> args) { // 按实际工具动作归类只读、写入与删除能力
         return switch (name) {
-            case "aice_whoami", "aice_search", "aice_list_tree", "aice_document_hash", "aice_get_document", "aice_ingest_status" -> "read";
+            case "aice_whoami", "aice_search", "aice_list_tree", "aice_document_hash", "aice_get_document", "aice_ingest_status", "aice_boot" -> "read";
             case "aice_ingest" -> "DELETE".equalsIgnoreCase(text(args.get("operation"))) ? "delete" : "write";
             default -> "";
         };
@@ -195,6 +149,7 @@ public class McpController {
             case "aice_document_hash", "aice_get_document" -> text(args.get("path"));
             case "aice_ingest" -> text(args.get("targetPath"));
             case "aice_ingest_status" -> text(args.get("id"));
+            case "aice_boot" -> "规则文本";
             default -> "";
         };
     }

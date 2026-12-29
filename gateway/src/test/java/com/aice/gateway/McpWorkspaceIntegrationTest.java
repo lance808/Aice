@@ -25,6 +25,7 @@ import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilde
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @SpringBootTest(properties = {
@@ -43,7 +44,7 @@ class McpWorkspaceIntegrationTest {
     private static final Path DB = Path.of("target", "mcp-workspace-" + RUN + ".db").toAbsolutePath();
     private static final Path VAULT = Path.of("target", "mcp-workspace-vault-" + RUN).toAbsolutePath();
     private static final List<String> TOOL_NAMES = List.of("aice_whoami", "aice_search", "aice_list_tree",
-            "aice_document_hash", "aice_get_document", "aice_ingest", "aice_ingest_status");
+            "aice_document_hash", "aice_get_document", "aice_ingest", "aice_ingest_status", "aice_boot");
 
     @DynamicPropertySource
     static void properties(DynamicPropertyRegistry registry) throws IOException {
@@ -97,6 +98,44 @@ class McpWorkspaceIntegrationTest {
         JsonNode denied = tool(key, "aice_list_tree", Map.of("space", "other"));
         assertThat(denied.path("isError").asBoolean()).isTrue();
         assertThat(denied.path("content").get(0).path("text").asText()).contains("绑定空间之外");
+    }
+
+    @Test
+    void bootRuleIsReadableThroughMcpAndEditableOnlyByJwt() throws Exception {
+        String key = createLegacyTool("personal", List.of("read")).path("key").asText();
+        JsonNode listed = rpc(key, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}").path("result").path("tools");
+        JsonNode bootTool = null;
+        for (JsonNode candidate : listed) {
+            if ("aice_boot".equals(candidate.path("name").asText())) {
+                bootTool = candidate;
+            }
+        }
+        assertThat(bootTool).isNotNull();
+        assertThat(bootTool.path("inputSchema").path("properties").size()).isZero();
+
+        JsonNode initial = payload(tool(key, "aice_boot", Map.of()));
+        assertThat(initial.path("content").asText()).contains("Aice 规则");
+        assertThat(initial.path("hash").asText()).hasSize(64);
+        assertThat(initial.path("customized").asBoolean()).isFalse();
+
+        String admin = adminToken();
+        JsonNode listedAdmin = call(authorized(get("/v1/builtin-tools"), admin), 200).path("data");
+        assertThat(listedAdmin.path("tools")).hasSize(8);
+        assertThat(listedAdmin.path("bootRule").path("hash").asText()).isEqualTo(initial.path("hash").asText());
+
+        String updated = "# 测试规则\n\n1. 只回答规则内的内容";
+        JsonNode saved = call(authorized(put("/v1/builtin-tools/aice_boot/rule"), admin)
+                .content(json.writeValueAsString(Map.of("content", updated + "\n"))), 200).path("data");
+        assertThat(saved.path("content").asText()).isEqualTo(updated);
+        assertThat(saved.path("customized").asBoolean()).isTrue();
+        assertThat(saved.path("updatedAt").isNull()).isFalse();
+
+        JsonNode after = payload(tool(key, "aice_boot", Map.of()));
+        assertThat(after.path("content").asText()).isEqualTo(updated);
+        assertThat(after.path("hash").asText()).isEqualTo(saved.path("hash").asText());
+
+        call(authorized(put("/v1/builtin-tools/aice_boot/rule"), admin).content("{\"content\":\"   \"}"), 400);
+        call(get("/v1/builtin-tools").header("X-API-Key", key), 403);
     }
 
     @Test

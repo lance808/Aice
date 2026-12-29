@@ -3,6 +3,7 @@ import com.aice.gateway.auth.UserContext; // 当前用户
 import com.aice.gateway.common.ApiResponse; // 统一响应
 import com.aice.gateway.common.HttpException; // 管理接口拒绝 Key
 import jakarta.servlet.http.HttpServletRequest; // 请求身份
+import java.util.LinkedHashMap; // 稳定响应字段
 import java.util.List; // 列表
 import java.util.Map; // 对象
 import org.springframework.web.bind.annotation.GetMapping; // 查询
@@ -18,9 +19,11 @@ import org.springframework.web.bind.annotation.RestController; // 控制器
 @RestController // 工具管理仅允许 JWT
 public class ToolController {
     private final ToolService tools;
+    private final BootRuleService rules;
 
-    public ToolController(ToolService tools) {
+    public ToolController(ToolService tools, BootRuleService rules) {
         this.tools = tools;
+        this.rules = rules;
     }
 
     @GetMapping("/v1/tools") // 工具列表
@@ -96,6 +99,26 @@ public class ToolController {
     @PostMapping("/v1/tools/{id}/rotate-token") // 重新签发令牌
     public ApiResponse<Map<String, Object>> rotate(HttpServletRequest request, @PathVariable String id) {
         return ApiResponse.ok(tools.rotate(user(request), id));
+    }
+
+    @GetMapping("/v1/builtin-tools") // 应用提供的内置工具与 aice_boot 规则文本
+    public ApiResponse<Map<String, Object>> builtin(HttpServletRequest request) {
+        user(request);
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("tools", McpToolCatalog.adminList());
+        result.put("bootRule", rules.payload());
+        return ApiResponse.ok(result);
+    }
+
+    @PutMapping("/v1/builtin-tools/aice_boot/rule") // 保存 aice_boot 返回给模型的规则文本
+    public ApiResponse<Map<String, Object>> saveBootRule(HttpServletRequest request,
+            @RequestBody(required = false) Map<String, Object> body) {
+        long userId = user(request);
+        Object raw = body == null ? null : body.get("content");
+        if (!(raw instanceof String content)) {
+            throw new HttpException(400, 40001, "规则文本不能为空");
+        }
+        return ApiResponse.ok(rules.save(userId, content));
     }
 
     private static long user(HttpServletRequest request) {

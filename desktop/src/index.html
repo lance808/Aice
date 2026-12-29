@@ -17,6 +17,7 @@
   <symbol id="i-doc" viewBox="0 0 24 24"><path d="M7 3.5h6.5L18 8v12.5H7z"/><path d="M13 3.5V8h4.6"/><path d="M9.6 12.2h5.8M9.6 15.2h5.8M9.6 18h3.8"/></symbol>
   <symbol id="i-approve" viewBox="0 0 24 24"><path d="M7.4 4.6h9.2v15.8H7.4z"/><path d="M9.6 4.6V3h4.8v1.6"/><path d="m9.2 12.8 2 2 3.6-4"/></symbol>
   <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 3.5v5M15 3.5v5"/><path d="M6 8.5h12v3a6 6 0 0 1-6 6 6 6 0 0 1-6-6z"/><path d="M12 17.5v3"/></symbol>
+  <symbol id="i-tool" viewBox="0 0 24 24"><path d="M14.6 5.4a4.4 4.4 0 0 0-5.9 5.9L4.2 15.8a2.1 2.1 0 0 0 3 3l4.5-4.5a4.4 4.4 0 0 0 5.9-5.9l-2.7 2.7-2.2-2.2z"/></symbol>
   <symbol id="i-log" viewBox="0 0 24 24"><path d="M6 3.5v17"/><circle cx="6" cy="8" r="2"/><circle cx="6" cy="16" r="2"/><path d="M10 8h9M10 16h7"/></symbol>
   <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3.4l1.9 4.9 4.9 1.9-4.9 1.9L12 17l-1.9-4.9L5.2 10.2l4.9-1.9z"/><path d="M18.4 15.4l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z"/></symbol>
   <symbol id="i-set" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/></symbol>
@@ -111,9 +112,10 @@
             <button type="button" data-nav="chat"><span>问答</span><kbd>2</kbd></button>
             <button type="button" data-nav="docs"><span>文档</span><kbd>3</kbd></button>
             <button type="button" data-nav="approvals"><span>审批</span><kbd>4</kbd></button>
-            <button type="button" data-nav="tools"><span>工具接入</span><kbd>5</kbd></button>
-            <button type="button" data-nav="logs"><span>变更日志</span><kbd>6</kbd></button>
-            <button type="button" data-nav="models"><span>模型与人设</span><kbd>7</kbd></button>
+            <button type="button" data-nav="tools"><span>接入</span><kbd>5</kbd></button>
+            <button type="button" data-nav="toolbox"><span>工具</span></button>
+            <button type="button" data-nav="logs"><span>日志</span><kbd>6</kbd></button>
+            <button type="button" data-nav="models"><span>模型</span><kbd>7</kbd></button>
             <button type="button" data-nav="settings"><span>设置</span><kbd>8</kbd></button>
             <div class="menu-sep"></div>
             <button type="button" data-action="theme"><span>切换主题</span><kbd>Ctrl D</kbd></button>
@@ -159,9 +161,10 @@
           <button type="button" class="nav-item" data-view="docs" data-tip="文档"><svg class="ic"><use href="#i-doc"/></svg><span>文档</span></button>
           <button type="button" class="nav-item" data-view="approvals" data-tip="审批"><svg class="ic"><use href="#i-approve"/></svg><span>审批</span><em class="nav-badge" id="navApprovalBadge" hidden>0</em></button>
           <div class="nav-label"><span>管理</span></div>
-          <button type="button" class="nav-item" data-view="tools" data-tip="工具接入"><svg class="ic"><use href="#i-plug"/></svg><span>工具接入</span></button>
-          <button type="button" class="nav-item" data-view="logs" data-tip="变更日志"><svg class="ic"><use href="#i-log"/></svg><span>变更日志</span></button>
-          <button type="button" class="nav-item" data-view="models" data-tip="模型与人设"><svg class="ic"><use href="#i-spark"/></svg><span>模型与人设</span></button>
+          <button type="button" class="nav-item" data-view="tools" data-tip="接入"><svg class="ic"><use href="#i-plug"/></svg><span>接入</span></button>
+          <button type="button" class="nav-item" data-view="toolbox" data-tip="工具"><svg class="ic"><use href="#i-tool"/></svg><span>工具</span></button>
+          <button type="button" class="nav-item" data-view="logs" data-tip="日志"><svg class="ic"><use href="#i-log"/></svg><span>日志</span></button>
+          <button type="button" class="nav-item" data-view="models" data-tip="模型"><svg class="ic"><use href="#i-spark"/></svg><span>模型</span></button>
           <button type="button" class="nav-item" data-view="settings" data-tip="设置"><svg class="ic"><use href="#i-set"/></svg><span>设置</span></button>
         </nav>
 
@@ -461,12 +464,12 @@
                     <tbody id="approvalRows"></tbody>
                   </table>
                 </div>
-                <div class="table-foot"><span id="approvalCount">— 条待处理</span><span class="muted">审批结果将写入变更日志</span></div>
+                <div class="table-foot"><span id="approvalCount">— 条待处理</span><span class="muted">审批结果将写入日志</span></div>
               </section>
             </div>
           </section>
 
-          <!-- ================= 工具接入 ================= -->
+          <!-- ================= 接入 ================= -->
           <section class="view" id="view-tools">
             <div class="page-stack tools-stack">
               <section class="card endpoint-card">
@@ -495,7 +498,35 @@
             </div>
           </section>
 
-          <!-- ================= 变更日志 ================= -->
+          <!-- ================= 工具 ================= -->
+          <section class="view" id="view-toolbox">
+            <div class="page-stack toolbox-stack">
+              <section class="card builtin-tools-card">
+                <div class="card-head">
+                  <div class="ch-left"><div><h2>应用提供的工具</h2><p>通过 MCP 提供给已连接 AI 的内置工具</p></div></div>
+                  <span class="pill subtle" id="builtinToolCount"><i></i>— 个工具</span>
+                </div>
+                <div class="builtin-tool-grid" id="builtinToolGrid"></div>
+              </section>
+              <section class="card boot-rule-card">
+                <div class="card-head">
+                  <div class="ch-left"><div><h2>aice_boot 规则文本</h2><p>模型调用 aice_boot 时返回给模型的规则正文</p></div></div>
+                  <span class="pill subtle" id="bootRuleStatus"><i></i>读取中</span>
+                </div>
+                <div class="boot-rule-body">
+                  <textarea class="boot-rule-editor" id="bootRuleEditor" spellcheck="false" placeholder="输入 aice_boot 返回给模型的规则文本"></textarea>
+                  <div class="boot-rule-foot">
+                    <span class="boot-rule-meta" id="bootRuleMeta">—</span>
+                    <span class="spacer"></span>
+                    <button type="button" class="btn ghost sm" id="bootRuleReload"><svg class="ic ic-14"><use href="#i-refresh"/></svg><span>还原</span></button>
+                    <button type="button" class="btn primary sm" id="bootRuleSave"><svg class="ic ic-14"><use href="#i-check"/></svg><span>保存规则</span></button>
+                  </div>
+                </div>
+              </section>
+            </div>
+          </section>
+
+          <!-- ================= 日志 ================= -->
           <section class="view" id="view-logs">
             <div class="page-stack logs-stack">
               <section class="card table-card logs-card">
@@ -509,7 +540,7 @@
                   </select>
                   <div class="seg" id="logRange"><button type="button" data-range="today" class="is-active">今天</button><button type="button" data-range="7">7 天</button><button type="button" data-range="30">30 天</button></div>
                   <span class="spacer"></span>
-                  <button type="button" class="btn ghost sm" id="refreshLogsBtn" title="重新读取当前筛选的变更日志"><svg class="ic ic-14"><use href="#i-refresh"/></svg><span>刷新</span></button>
+                  <button type="button" class="btn ghost sm" id="refreshLogsBtn" title="重新读取当前筛选的日志"><svg class="ic ic-14"><use href="#i-refresh"/></svg><span>刷新</span></button>
                   <button type="button" class="btn ghost sm" id="exportLogsBtn"><svg class="ic ic-14"><use href="#i-download"/></svg><span>导出</span></button>
                 </div>
                 <div class="log-summary">
@@ -526,7 +557,7 @@
             </div>
           </section>
 
-          <!-- ================= 模型与人设 ================= -->
+          <!-- ================= 模型 ================= -->
           <section class="view" id="view-models">
             <div class="page-stack models-stack">
               <div class="page-tabs" id="modelTabs">
@@ -632,7 +663,7 @@
                       </div>
                     </div>
                     <div class="setting-row"><div class="setting-label"><b>语言</b><span>界面显示语言</span></div><select class="select" id="settingLanguage"><option>简体中文</option></select></div>
-                    <div class="setting-row"><div class="setting-label"><b>启动页</b><span>打开应用后进入</span></div><select class="select" id="settingStartPage"><option value="home">概览</option><option value="chat">问答</option><option value="docs">文档</option><option value="approvals">审批</option><option value="tools">工具接入</option><option value="logs">变更日志</option><option value="models">模型与人设</option><option value="settings">设置</option></select></div>
+                    <div class="setting-row"><div class="setting-label"><b>启动页</b><span>打开应用后进入</span></div><select class="select" id="settingStartPage"><option value="home">概览</option><option value="chat">问答</option><option value="docs">文档</option><option value="approvals">审批</option><option value="tools">接入</option><option value="toolbox">工具</option><option value="logs">日志</option><option value="models">模型</option><option value="settings">设置</option></select></div>
                     <div class="setting-row"><div class="setting-label"><b>界面密度</b><span>列表与表格间距</span></div><div class="seg" id="densitySeg"><button type="button" class="is-active">舒适</button><button type="button">紧凑</button></div></div>
                     <div class="setting-row"><div class="setting-label"><b>减少动效</b><span>关闭页面与图表动效</span></div><label class="switch"><input type="checkbox" id="reduceMotion"><i></i></label></div>
                     <div class="setting-row"><div class="setting-label"><b>快捷键</b><span>键盘操作一览</span></div><button type="button" class="btn ghost sm" data-action="shortcuts"><svg class="ic ic-14"><use href="#i-command"/></svg><span>查看</span></button></div>
@@ -688,7 +719,7 @@
 
                   <section class="settings-section" data-panel="security">
                     <div class="setting-row"><div class="setting-label"><b>会话有效期</b><span>JWT 过期时间</span></div><select class="select" id="settingJwtTtl"><option>1 小时</option><option>8 小时</option><option>24 小时</option></select></div>
-                    <div class="setting-row"><div class="setting-label"><b>审计保留</b><span>变更日志保存时长</span></div><select class="select" id="settingAuditRetention"><option>180 天</option><option>90 天</option><option>永久</option></select></div>
+                    <div class="setting-row"><div class="setting-label"><b>审计保留</b><span>日志保存时长</span></div><select class="select" id="settingAuditRetention"><option>180 天</option><option>90 天</option><option>永久</option></select></div>
                     <div class="setting-row"><div class="setting-label"><b>外部写入需审批</b><span>AI 工具写入先进入暂存区</span></div><label class="switch"><input type="checkbox" id="settingRequireApproval" checked><i></i></label></div>
                     <div class="setting-row"><div class="setting-label"><b>API 访问</b><span>允许本地 MCP 客户端连接</span></div><label class="switch"><input type="checkbox" id="settingApiAccess" checked><i></i></label></div>
                     <div class="setting-actions"><button type="button" class="btn ghost" id="changePwdBtn"><svg class="ic ic-14"><use href="#i-key"/></svg><span>修改密码</span></button><button type="button" class="btn ghost danger-text" id="lockBtn"><svg class="ic ic-14"><use href="#i-lock"/></svg><span>锁定工作台</span></button></div>

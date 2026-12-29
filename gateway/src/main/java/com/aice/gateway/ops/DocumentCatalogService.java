@@ -312,6 +312,9 @@ public class DocumentCatalogService {
             }
             String detail = error.getMessage() == null ? "" : error.getMessage();
             LOG.warn("直接删除失败: {}: {}", error.getClass().getSimpleName(), detail, error); // 记录完整堆栈用于定位失败点
+            if (detail.contains("正忙")) { // 同JVM或跨进程已有提交者占用仓库锁时给出可重试提示
+                throw new HttpException(409, 40900, "仓库正忙，请稍后重试");
+            }
             if (detail.contains("拒绝访问") || detail.toLowerCase(java.util.Locale.ROOT).contains("access denied") || detail.contains("权限")) { // 权限问题需要用户处理目录访问
                 throw new HttpException(500, 50083, "应用没有记忆树写入权限，请关闭后用当前用户重新启动应用，或检查 memory-vault 目录权限"); // 明确可操作的修复方向
             } // 权限检查结束

@@ -91,6 +91,25 @@ class WeekSevenIntegrationTest { // 测试不访问真实memory-vault也不修�
         prefix = "case-" + UUID.randomUUID(); // 不同用例不共享目标文件
         assertThat(git("status", "--porcelain=v1")).isBlank(); // 前一用例必须保留干净仓库
     } // 结束每用例隔离
+    @Test void deleteApprovalRemovesFileAndUpdatesIndex() throws Exception { // 审批 DELETE 暂存必须真正删除文件并提交索引
+        String target = prefix + "/delete-me.md";
+        String content = "# 待删除\n\n这是一份删除测试正文。\n";
+        JsonNode created = stage(target, null, content, 201);
+        approve(created.path("id").asText(), 200);
+        assertThat(Files.isRegularFile(file(target))).isTrue();
+        JsonNode stagedDelete = call(auth(post("/v1/ingest")).content(json.writeValueAsString(Map.of(
+                "clientId", "week-seven-client", "space", "personal", "targetPath", target,
+                "baseHash", sha(content), "content", content, "operation", "DELETE"))), 201);
+        assertThat(stagedDelete.path("status").asText()).isEqualTo("STAGED"); // 删除请求不因内容与现有正文相同被去重
+        int before = commits();
+        JsonNode approved = approve(stagedDelete.path("id").asText(), 200);
+        assertThat(approved.path("status").asText()).isEqualTo("COMMITTED");
+        assertThat(Files.exists(file(target))).isFalse(); // 删除审批后目标文件消失
+        assertThat(commits()).isEqualTo(before + 1); // 删除与目录索引只形成一个提交
+        assertThat(git("show", "--pretty=", "--name-status", "HEAD")).contains("delete-me.md");
+        assertThat(Files.readString(VAULT.resolve("个人").resolve(prefix).resolve("index.md"), StandardCharsets.UTF_8)).doesNotContain("delete-me.md");
+    }
+
     @Test void stageDoesNotTouchSourceAndApproveMakesExactlyOneCommit() throws Exception { // 验证人工审阅之前不修改真相源
         String target = prefix + "/note.md"; // 当前用户独立新文档
         String content = "# 人工确认\n\n正文只在审批后写入。\n"; // 一个一级标题的有效Markdown

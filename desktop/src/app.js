@@ -49,9 +49,10 @@ const VIEW_META = {
   chat: { title: '问答', sub: '基于本地知识的可溯源回答' },
   docs: { title: '文档', sub: 'Markdown 记忆树与索引' },
   approvals: { title: '审批', sub: '外部写入与高风险操作' },
-  tools: { title: '工具接入', sub: 'MCP 客户端与能力授权' },
-  logs: { title: '变更日志', sub: '完整审计与版本记录' },
-  models: { title: '模型与人设', sub: '问答模型接入与回答风格' },
+  tools: { title: '接入', sub: 'MCP 客户端与能力授权' },
+  toolbox: { title: '工具', sub: '应用提供的工具与规则文本' },
+  logs: { title: '日志', sub: '完整审计与版本记录' },
+  models: { title: '模型', sub: '问答模型接入与回答风格' },
   settings: { title: '设置', sub: '应用与服务偏好' }
 };
 
@@ -857,7 +858,7 @@ function renderChat() {
       <h3>开始新对话</h3>
       <p>答案只来自本地记忆树</p>
       <div class="suggestions">
-        <button type="button" class="suggestion" data-suggest="总结本周的变更日志">总结本周的变更日志</button>
+        <button type="button" class="suggestion" data-suggest="总结本周的日志">总结本周的日志</button>
         <button type="button" class="suggestion" data-suggest="检索权限模型的设计">检索权限模型的设计</button>
         <button type="button" class="suggestion" data-suggest="比较三种检索模式">比较三种检索模式</button>
       </div>
@@ -1404,7 +1405,7 @@ function openApprovalModal(id) {
 function openRejectModal(a) {
   openModal({
     title: '拒绝审批', sub: a.title, size: 'sm',
-    body: `<div class="form-modal"><label class="field"><span>拒绝原因（会写入变更日志）</span><textarea id="rejectReason" placeholder="例如：未提供备份，暂不允许删除"></textarea></label></div>`,
+    body: `<div class="form-modal"><label class="field"><span>拒绝原因（会写入日志）</span><textarea id="rejectReason" placeholder="例如：未提供备份，暂不允许删除"></textarea></label></div>`,
     footer: `<button type="button" class="btn ghost" data-close>取消</button><button type="button" class="btn danger" id="confirmReject">确认拒绝</button>`,
     onMount(root) {
       root.querySelector('[data-close]')?.addEventListener('click', closeModal);
@@ -1885,9 +1886,10 @@ function openPalette() {
     { group: '页面', label: '问答', icon: 'chat', action: () => navigate('chat'), key: '2' },
     { group: '页面', label: '文档', icon: 'doc', action: () => navigate('docs'), key: '3' },
     { group: '页面', label: '审批', icon: 'approve', action: () => navigate('approvals'), key: '4' },
-    { group: '页面', label: '工具接入', icon: 'plug', action: () => navigate('tools'), key: '5' },
-    { group: '页面', label: '变更日志', icon: 'log', action: () => navigate('logs'), key: '6' },
-    { group: '页面', label: '模型与人设', icon: 'spark', action: () => navigate('models'), key: '7' },
+    { group: '页面', label: '接入', icon: 'plug', action: () => navigate('tools'), key: '5' },
+    { group: '页面', label: '工具', icon: 'tool', action: () => navigate('toolbox') },
+    { group: '页面', label: '日志', icon: 'log', action: () => navigate('logs'), key: '6' },
+    { group: '页面', label: '模型', icon: 'spark', action: () => navigate('models'), key: '7' },
     { group: '页面', label: '设置', icon: 'set', action: () => navigate('settings'), key: '8' },
     { group: '操作', label: '新建对话', icon: 'plus', action: () => { navigate('chat'); newChat(); }, key: 'Ctrl N' },
     { group: '操作', label: '导入文档', icon: 'upload', action: () => { navigate('docs'); openImportModal(); } },

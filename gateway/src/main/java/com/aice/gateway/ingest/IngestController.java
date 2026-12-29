@@ -85,7 +85,7 @@ public class IngestController { // 外部Key只能暂存且永远不可批准
         String hash = IngestPaths.hash(body.content()); // 数据库只保存候选正文摘要
         Long duplicate = documents.duplicate(user, space, body.targetPath(), hash); // 只检查同一实际路径的已提交内容
         try { // 文件读取和原子暂存失败都返回明确服务器错误
-            if (duplicate != null && Files.isRegularFile(target, java.nio.file.LinkOption.NOFOLLOW_LINKS) && hash.equals(IngestPaths.hash(Files.readAllBytes(target)))) { // 数据库与真实正文必须同时证明去重
+            if (!"DELETE".equals(operation) && duplicate != null && Files.isRegularFile(target, java.nio.file.LinkOption.NOFOLLOW_LINKS) && hash.equals(IngestPaths.hash(Files.readAllBytes(target)))) { // 数据库与真实正文必须同时证明去重；删除请求不能被内容去重吞掉
                 return ResponseEntity.status(201).body(ApiResponse.ok(Map.<String, Object>of("status", "DEDUPLICATED", "docId", duplicate))); // 同一路径无需重复审批或重复Git提交
             } // 结束已提交去重分支
             String id = UUID.randomUUID().toString(); // 客户端无法指定磁盘文件名与暂存主键
@@ -167,7 +167,7 @@ public class IngestController { // 外部Key只能暂存且永远不可批准
                 value.put("contentHash", row.contentHash()); // 显示提议内容摘要
                 value.put("beforeContent", before); // 人工UI直接显示当前真相正文
                 value.put("afterContent", payload.content()); // 仅向owner公开已核对的候选正文
-                value.put("diff", Map.of("format", "before-after-lines", "before", before.lines().toList(), "after", payload.content().lines().toList())); // 主UI可用行数组直接展示前后差异
+                value.put("diff", Map.of("format", "before-after-lines", "before", before.lines().toList(), "after", "DELETE".equals(row.operation()) ? List.<String>of() : payload.content().lines().toList())); // 主UI可用行数组直接展示前后差异，删除请求展示为清空
                 value.put("errorMessage", row.errorMessage()); // 冲突和索引待重试状态均可查询
                 value.put("reason", row.reason()); // 变更目的供人工判断
                 value.put("risk", row.risk()); // 后端推导的风险等级

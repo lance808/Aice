@@ -55,6 +55,7 @@ public class CommitterService { // 审批、拒绝与恢复均排入同一全局
     private Map<String, Object> commit(String id, long user) { // 所有原文变更只发生在本方法
         StagedIngest row = documents.owned(id, user); // 先验证用户所有权
         documents.requireStaged(row); // 非法状态流转保持原有状态并返回409
+        boolean deleting = "DELETE".equals(row.operation()); // 删除操作只移除目标文件，不写入暂存正文
         Path target = null; // 路径验证完成后才允许文件操作
         byte[] before = null; // 保存精确原始字节供失败补偿
         boolean existed = false; // 新文件补偿需要删除而非写空内容
@@ -71,13 +72,13 @@ public class CommitterService { // 审批、拒绝与恢复均排入同一全局
             desired = payload.content().getBytes(StandardCharsets.UTF_8); // 写入字节与DB摘要一致
             lease = git.lock(); // 从冲突检查直到失败补偿完成持续持有跨进程应用锁
             { // 将正常审批局部变量限制在持锁流程中
-                String recovered = git.recover(row, target); // 先识别此前Git成功但DB提交失败的证据
+                String recovered = deleting ? git.recoverDeleted(row, target) : git.recover(row, target); // 先识别此前Git成功但DB提交失败的证据
                 if (recovered != null) { // 已生效提交不允许再次写文件或创建提交
                     return complete(row, recovered); // 显式人工审批调用负责恢复元数据
                 } // 结束已提交恢复分支
                 existed = Files.exists(target, LinkOption.NOFOLLOW_LINKS); // 保存审批时实际存在性
                 before = existed ? Files.readAllBytes(target) : null; // 精确读取待对比原始内容
-                if (!baseMatches(row.baseHash(), before)) { // 新文件只接受空基线且旧文件必须提供精确SHA256
+                if (!baseMatches(row.baseHash(), before) || (deleting && !existed)) { // 新文件只接受空基线且旧文件必须提供精确SHA256，删除必须命中现存文件
                     Map<String, Object> conflict = new LinkedHashMap<>(result(row, "CONFLICT", null, false)); // 冲突JSON包含数据库可信身份与目标
                     conflict.put("userId", row.userId()); // 归属仅供服务器读取时校验
                     conflict.put("space", row.space()); // 空间绑定数据库
@@ -91,6 +92,27 @@ public class CommitterService { // 审批、拒绝与恢复均排入同一全局
                 } // 结束基线冲突处理
                 git.clean(); // 任何用户dirty变更都会在写目标之前阻止提交
                 originalHead = git.head(); // 保存本次操作前仓库提交
+                if (deleting) { // 删除只移除目标并整理目录索引，不写入暂存正文
+                    target = paths.target(row.space(), row.targetPath()); // 紧邻删除前再次检查所有路径与链接
+                    if (!Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(target)) {
+                        throw new IOException("目标文档不存在");
+                    }
+                    wrote = true; // 删除后失败需要恢复原始字节
+                    Files.delete(target);
+                    indexRefresh = directoryIndex.refreshForCommit(row.space(), parentPath(row.targetPath())); // 受影响目录与所有父级写入可回滚快照
+                    submittedPaths.add(target);
+                    for (Path index : indexRefresh.changed()) {
+                        if (!submittedPaths.contains(index)) {
+                            submittedPaths.add(index);
+                        }
+                    }
+                    if (!java.util.Objects.equals(originalHead, git.head())) {
+                        throw new IOException("Git HEAD已被外部修改");
+                    }
+                    git.onlyPathsDeleted(target, indexRefresh.changed()); // 删除之后只允许目标删除与目录索引变化
+                    committed = git.commitPaths(submittedPaths, row.id()); // 删除与目录索引同一提交
+                    return complete(row, committed);
+                }
                 Files.createDirectories(target.getParent()); // 仅在已经授权的目标空间建立缺失父目录
                 target = paths.target(row.space(), row.targetPath()); // 创建后且紧邻写入前再次检查所有路径与链接
                 wrote = true; // 写入可能中途失败也需要依据内容执行安全补偿
@@ -120,7 +142,7 @@ public class CommitterService { // 审批、拒绝与恢复均排入同一全局
         } catch (Exception error) { // 文件、Git和数据库异常需要区分是否已生效
             if (wrote && target != null && committed == null) { // Git进程超时或返回编号失败也可能已有生效提交
                 try { // 在任何原文回滚前先检查真实Git证据
-                    committed = git.recover(row, target); // 已生效提交永远不能作为失败文件回滚
+                    committed = deleting ? git.recoverDeleted(row, target) : git.recover(row, target); // 已生效提交永远不能作为失败文件回滚
                 } catch (Exception recoveryError) { // 不能证明Git结果时保持现场供人工恢复
                     LOG.error("Git结果核验失败，保留现场待恢复，ingestId={}", row.id()); // 不冒险把可能已提交内容回滚
                     markError(row, "GIT_RESULT_UNKNOWN_MANUAL_RECOVERY"); // 明确标记需要人工核验的失败
@@ -142,7 +164,19 @@ public class CommitterService { // 审批、拒绝与恢复均排入同一全局
                     LOG.error("目录索引回滚失败，ingestId={}", row.id());
                 }
             }
-            if (wrote && target != null && desired != null) { // 只回滚本次可能写过的文件
+            if (wrote && target != null && deleting) { // 删除后失败需要恢复原始字节
+                try {
+                    paths.target(row.space(), row.targetPath());
+                    if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+                        writeChecked(target, null, before); // 目标仍缺失时重建原始内容
+                    } else if (before == null || !IngestPaths.hash(Files.readAllBytes(target)).equals(IngestPaths.hash(before))) {
+                        restored = false; // 外部已重建不同内容时保留现场
+                    }
+                } catch (Exception rollback) {
+                    restored = false;
+                    LOG.error("删除提交补偿失败，ingestId={}", row.id());
+                }
+            } else if (wrote && target != null && desired != null) { // 只回滚本次可能写过的文件
                 try { // 外部并发修改时停止补偿以免覆盖他人内容
                     paths.target(row.space(), row.targetPath()); // 恢复前再次验证真实路径
                     if (Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS) && IngestPaths.hash(Files.readAllBytes(target)).equals(IngestPaths.hash(desired))) { // 仅在目标仍是本次内容时允许恢复
