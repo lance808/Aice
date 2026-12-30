@@ -38,7 +38,19 @@ impl ServiceManager { // 供主程序在启动阶段注册状态。
     pub(crate) fn is_busy(&self) -> bool { // 托盘退出前只等待原生宿主自己发起的变更 helper 完成。
         self.child.lock().map(|guard| guard.is_some()).unwrap_or(true) // 锁不可用时按仍在执行处理。
     }
+    pub(crate) fn launcher_settings(&self) -> Result<LauncherSettingsView, String> { // 桌面设置页与启动器共用同一份设置。
+        Ok(LauncherSettingsView { autostart: launcher_autostart_enabled()?, silent_start: silent_start_enabled(&self.home) })
+    }
+    pub(crate) fn silent_start(&self) -> bool { silent_start_enabled(&self.home) } // 只读静默启动开关。
+    pub(crate) fn set_silent_start(&self, enabled: bool) -> Result<(), String> { write_silent_start(&self.home, enabled) } // 写入便携配置文件。
 } // 状态实现结束。
+
+#[derive(Debug, Clone, Serialize, Deserialize)] // 启动器设置：开机自启来自注册表，静默启动来自便携配置文件。
+#[serde(rename_all = "camelCase")]
+pub struct LauncherSettingsView {
+    pub autostart: bool, // 注册表 Run 键是否存在启动器自启项。
+    pub silent_start: bool, // 开机自启后是否自动缩小到托盘。
+}
 
 #[derive(Debug, Serialize, Deserialize)] // 标准输出只接受明确无秘密的状态字段。
 #[serde(rename_all = "camelCase", deny_unknown_fields)] // 拒绝 helper 意外返回额外敏感字段。
@@ -241,52 +253,184 @@ pub async fn open_path(target: String, state: State<'_, ServiceManager>) -> Resu
     }
 } // 结束打开目录命令。
 
-#[cfg(windows)] // 仅当前用户注册表 Run 键，不写系统级启动项。
-pub(crate) fn autostart_enabled() -> Result<bool, String> { // 未写入即默认关闭，托盘勾选与设置页都以这里为准。
-    let mut command = std::process::Command::new("reg");
-    command.args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "Aice"]).creation_flags(0x08000000); // 后台命令不弹出控制台窗口。
-    let output = command.output().map_err(|_| "无法读取开机自启设置。".to_string())?;
-    if output.status.success() {
-        Ok(true)
-    } else if output.status.code() == Some(1) {
-        Ok(false) // reg query 找不到值时返回 1，按默认关闭处理。
-    } else {
-        Err("无法读取开机自启设置。".to_string())
+fn launcher_settings_path(home: &std::path::Path) -> PathBuf { // 启动器设置固定保存在便携桌面数据目录。
+    home.join("runtime").join("desktop").join("launcher.json")
+}
+
+pub(crate) fn silent_start_enabled(home: &std::path::Path) -> bool { // 未配置或内容无效时默认关闭，不阻断启动器启动。
+    let Ok(text) = std::fs::read_to_string(launcher_settings_path(home)) else { return false; };
+    let text = text.trim_start_matches('\u{feff}'); // 容忍外部工具写入的 UTF-8 BOM。
+    serde_json::from_str::<serde_json::Value>(text).ok().and_then(|value| value.get("silentStart").and_then(|item| item.as_bool())).unwrap_or(false)
+}
+
+fn write_silent_start(home: &std::path::Path, enabled: bool) -> Result<(), String> { // 先写临时文件再原子替换，避免半截配置。
+    let path = launcher_settings_path(home);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|_| "无法保存启动器设置。".to_string())?;
+    }
+    let payload = serde_json::to_vec_pretty(&serde_json::json!({ "silentStart": enabled })).map_err(|_| "无法保存启动器设置。".to_string())?;
+    let temp = path.with_extension("json.tmp");
+    std::fs::write(&temp, payload).map_err(|_| "无法保存启动器设置。".to_string())?;
+    std::fs::rename(&temp, &path).map_err(|_| { let _ = std::fs::remove_file(&temp); "无法保存启动器设置。".to_string() })
+}
+
+#[cfg(windows)] // 直接读写当前用户注册表 Run 键，避免每次同步状态都启动外部进程。
+mod autostart_registry {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    type HKey = isize;
+    const HKEY_CURRENT_USER: HKey = 0x8000_0001u32 as i32 as HKey; // 当前用户根键，免管理员权限。
+    const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run"; // 只写当前用户登录启动项。
+    const VALUE_NAME: &str = "Aice"; // 沿用应用名作为值名，与旧版自启项保持一致。
+    const KEY_QUERY_VALUE: u32 = 0x0001;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_SZ: u32 = 1;
+    const ERROR_SUCCESS: i32 = 0;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(key: HKey, subkey: *const u16, options: u32, access: u32, result: *mut HKey) -> i32;
+        fn RegQueryValueExW(key: HKey, name: *const u16, reserved: *mut u32, kind: *mut u32, data: *mut u8, size: *mut u32) -> i32;
+        fn RegSetValueExW(key: HKey, name: *const u16, reserved: u32, kind: u32, data: *const u8, size: u32) -> i32;
+        fn RegDeleteValueW(key: HKey, name: *const u16) -> i32;
+        fn RegCloseKey(key: HKey) -> i32;
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        OsStr::new(text).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn read() -> Result<Option<String>, String> { // 返回 Run 键中 Aice 值的完整命令，不存在时为 None。
+        let subkey = wide(RUN_SUBKEY);
+        let mut key: HKey = 0;
+        let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_QUERY_VALUE, &mut key) };
+        if status == ERROR_FILE_NOT_FOUND { return Ok(None); }
+        if status != ERROR_SUCCESS { return Err("无法读取开机自启设置。".to_string()); }
+        let name = wide(VALUE_NAME);
+        let mut kind: u32 = 0;
+        let mut size: u32 = 0;
+        let status = unsafe { RegQueryValueExW(key, name.as_ptr(), std::ptr::null_mut(), &mut kind, std::ptr::null_mut(), &mut size) };
+        if status == ERROR_FILE_NOT_FOUND {
+            unsafe { RegCloseKey(key); }
+            return Ok(None);
+        }
+        if status != ERROR_SUCCESS || kind != REG_SZ || size == 0 || size > 8192 { // 只接受正常长度的字符串值。
+            unsafe { RegCloseKey(key); }
+            return Err("无法读取开机自启设置。".to_string());
+        }
+        let mut buffer = vec![0u8; size as usize];
+        let status = unsafe { RegQueryValueExW(key, name.as_ptr(), std::ptr::null_mut(), &mut kind, buffer.as_mut_ptr(), &mut size) };
+        unsafe { RegCloseKey(key); }
+        if status != ERROR_SUCCESS { return Err("无法读取开机自启设置。".to_string()); }
+        let units: Vec<u16> = buffer.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+        Ok(Some(String::from_utf16_lossy(&units).trim_end_matches('\0').to_string()))
+    }
+
+    pub fn write(value: Option<&str>) -> Result<(), String> { // 写入或删除启动项，删除不存在的值视为成功。
+        let subkey = wide(RUN_SUBKEY);
+        let mut key: HKey = 0;
+        let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut key) };
+        if status != ERROR_SUCCESS { return Err("无法修改开机自启设置。".to_string()); }
+        let name = wide(VALUE_NAME);
+        let status = match value {
+            Some(text) => {
+                let data: Vec<u16> = OsStr::new(text).encode_wide().chain(std::iter::once(0)).collect();
+                unsafe { RegSetValueExW(key, name.as_ptr(), 0, REG_SZ, data.as_ptr() as *const u8, (data.len() * 2) as u32) }
+            }
+            None => unsafe { RegDeleteValueW(key, name.as_ptr()) },
+        };
+        unsafe { RegCloseKey(key); }
+        if status == ERROR_SUCCESS || (value.is_none() && status == ERROR_FILE_NOT_FOUND) { Ok(()) } else { Err("无法修改开机自启设置。".to_string()) }
     }
 }
 
-#[cfg(not(windows))] // 非 Windows 构建明确不支持。
-pub(crate) fn autostart_enabled() -> Result<bool, String> {
-    Err("当前平台不支持开机自启。".to_string())
-}
-
-#[cfg(windows)] // 开机自启仅写当前用户注册表 Run 键。
-pub(crate) fn write_autostart(enabled: bool) -> Result<bool, String> { // 不接受自定义命令或路径。
+fn launcher_command() -> Result<String, String> { // 自启命令固定指向当前程序并带启动器与自启标记。
     let exe = std::env::current_exe().map_err(|_| "无法定位程序路径。".to_string())?;
-    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-    let mut command = std::process::Command::new("reg");
-    if enabled {
-        command.args(["add", key, "/v", "Aice", "/t", "REG_SZ", "/d"]).arg(&exe).args(["/f"]);
-    } else {
-        command.args(["delete", key, "/v", "Aice", "/f"]);
-    }
-    command.creation_flags(0x08000000); // 后台命令不弹出控制台窗口。
-    let status = command.status().map_err(|_| "无法修改开机自启设置。".to_string())?;
-    if status.success() || !enabled { Ok(enabled) } else { Err("无法修改开机自启设置。".to_string()) }
+    Ok(format!("\"{}\" --launcher --autostart", exe.display()))
+}
+
+#[cfg(windows)]
+pub(crate) fn launcher_autostart_enabled() -> Result<bool, String> { // 值存在即视为开启，不因路径暂旧而显示关闭。
+    Ok(autostart_registry::read()?.is_some())
 }
 
 #[cfg(not(windows))]
-pub(crate) fn write_autostart(enabled: bool) -> Result<bool, String> {
-    let _ = enabled;
+pub(crate) fn launcher_autostart_enabled() -> Result<bool, String> {
     Err("当前平台不支持开机自启。".to_string())
 }
 
-#[tauri::command] // 设置页修改开机自启后同步托盘勾选状态。
-pub async fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
+#[cfg(windows)]
+pub(crate) fn write_launcher_autostart(enabled: bool) -> Result<bool, String> { // 写入后立即回读，确认未被系统或安全软件移走。
+    let expected = launcher_command()?;
+    if enabled {
+        autostart_registry::write(Some(&expected))?;
+        match autostart_registry::read()? {
+            Some(actual) if actual == expected => Ok(true),
+            _ => Err("开机自启写入后未能读回，请稍后重试。".to_string()),
+        }
+    } else {
+        autostart_registry::write(None)?;
+        if autostart_registry::read()?.is_some() { Err("开机自启未能关闭，请稍后重试。".to_string()) } else { Ok(false) }
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn write_launcher_autostart(_enabled: bool) -> Result<bool, String> {
+    Err("当前平台不支持开机自启。".to_string())
+}
+
+pub(crate) fn repair_launcher_autostart() { // 启动时发现旧值指向旧路径或缺少启动器参数时自动改写为当前命令。
+    #[cfg(windows)]
+    {
+        if let Ok(expected) = launcher_command() {
+            if let Ok(Some(actual)) = autostart_registry::read() {
+                if actual != expected { let _ = autostart_registry::write(Some(&expected)); }
+            }
+        }
+    }
+}
+
+fn spawn_self(arguments: &[&str]) -> Result<(), String> { // 只启动当前程序自身，不接受网页传入路径或命令。
+    let exe = std::env::current_exe().map_err(|_| "无法定位程序路径。".to_string())?;
+    let mut command = Command::new(exe);
+    command.args(arguments);
+    #[cfg(windows)]
+    command.creation_flags(0x08000000); // 后台创建不弹出控制台窗口。
+    command.spawn().map(|_| ()).map_err(|_| "无法启动程序。".to_string())
+}
+
+#[tauri::command] // 启动器与主程序设置页共用同一份启动器设置。
+pub fn get_launcher_settings(state: State<'_, ServiceManager>) -> Result<LauncherSettingsView, String> {
+    state.inner().launcher_settings()
+}
+
+#[tauri::command] // 读取最近一次启动耗时记录供启动页显示真实阶段耗时，只读固定日志文件。
+pub fn startup_timing(state: State<'_, ServiceManager>) -> Result<serde_json::Value, String> {
+    let path = state.home.join("runtime").join("logs").join("startup-timing.json"); // 固定路径不接受前端输入。
+    let Ok(meta) = std::fs::metadata(&path) else { return Ok(serde_json::Value::Null); }; // 尚未生成时返回空值。
+    if !meta.is_file() || meta.len() > 65536 { return Ok(serde_json::Value::Null); } // 拒绝异常大文件。
+    let Ok(text) = std::fs::read_to_string(&path) else { return Ok(serde_json::Value::Null); };
+    Ok(serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or(serde_json::Value::Null)) // 无效内容按无记录处理。
+}
+
+#[tauri::command] // 修改启动器开机自启，写入注册表后回读并同步托盘勾选。
+pub async fn set_launcher_autostart(app: tauri::AppHandle, enabled: bool) -> Result<LauncherSettingsView, String> {
     crate::tray::apply_autostart(&app, enabled)
 }
 
-#[tauri::command] // 设置页启动时读取真实注册表状态，未设置时为关闭。
-pub fn get_autostart() -> Result<bool, String> {
-    autostart_enabled()
+#[tauri::command] // 修改静默启动，写入便携配置并同步托盘勾选。
+pub async fn set_launcher_silent_start(app: tauri::AppHandle, state: State<'_, ServiceManager>, enabled: bool) -> Result<LauncherSettingsView, String> {
+    crate::tray::apply_silent_start(&app, state.inner().clone(), enabled)
+}
+
+#[tauri::command] // 打开主程序：已有实例时由单实例事件唤起其窗口。
+pub fn open_main_program() -> Result<(), String> {
+    spawn_self(&[])
+}
+
+#[tauri::command] // 打开启动器：已有实例时由单实例事件唤起其窗口。
+pub fn open_launcher() -> Result<(), String> {
+    spawn_self(&["--launcher"])
 }

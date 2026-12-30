@@ -203,22 +203,27 @@
           <section class="view view-home is-active" id="view-home">
             <div class="home">
               <div class="kpi-row">
-                <article class="kpi-card">
+                <article class="kpi-card kpi-card-calls is-active" data-kpi-trend="calls" role="button" tabindex="0" aria-label="查看调用趋势">
+                  <div class="kpi-head"><span class="kpi-icon sky"><svg class="ic"><use href="#i-activity"/></svg></span><span>今日调用</span><span class="delta" id="deltaCalls" hidden></span></div>
+                  <div class="kpi-value"><b id="kpiCalls">0</b><span>次</span></div>
+                  <div class="kpi-spark" id="sparkCalls"></div>
+                </article>
+                <article class="kpi-card" data-kpi-trend="chat" role="button" tabindex="0" aria-label="查看问答趋势">
                   <div class="kpi-head"><span class="kpi-icon blue"><svg class="ic"><use href="#i-chat"/></svg></span><span>今日问答</span><span class="delta" id="deltaChat" hidden></span></div>
                   <div class="kpi-value"><b id="kpiChat">0</b><span>次</span></div>
                   <div class="kpi-spark" id="sparkChat"></div>
                 </article>
-                <article class="kpi-card">
+                <article class="kpi-card" data-kpi-trend="docs" role="button" tabindex="0" aria-label="查看知识文档趋势">
                   <div class="kpi-head"><span class="kpi-icon teal"><svg class="ic"><use href="#i-doc"/></svg></span><span>知识文档</span><span class="delta" id="deltaDocs" hidden></span></div>
                   <div class="kpi-value"><b id="kpiDocs">0</b><span>篇</span></div>
                   <div class="kpi-spark" id="sparkDocs"></div>
                 </article>
-                <article class="kpi-card">
+                <article class="kpi-card" data-kpi-trend="chunks" role="button" tabindex="0" aria-label="查看检索块趋势">
                   <div class="kpi-head"><span class="kpi-icon violet"><svg class="ic"><use href="#i-layers"/></svg></span><span>检索块</span><span class="delta" id="deltaChunks" hidden></span></div>
                   <div class="kpi-value"><b id="kpiChunks">0</b><span>块</span></div>
                   <div class="kpi-spark" id="sparkChunks"></div>
                 </article>
-                <article class="kpi-card">
+                <article class="kpi-card" data-kpi-trend="approvals" role="button" tabindex="0" aria-label="查看审批趋势">
                   <div class="kpi-head"><span class="kpi-icon amber"><svg class="ic"><use href="#i-approve"/></svg></span><span>待审批</span><span class="delta warn" id="deltaPending">需处理</span></div>
                   <div class="kpi-value"><b id="kpiPending">0</b><span>条</span></div>
                   <div class="kpi-spark" id="sparkPending"></div>
@@ -279,10 +284,10 @@
 
                   <section class="card trend-card">
                     <div class="card-head">
-                      <div class="ch-left"><div><h2>问答趋势</h2><p id="trendSub">近 14 天</p></div></div>
+                      <div class="ch-left"><div><h2 id="trendTitle">调用趋势</h2><p id="trendSub">近 14 天</p></div></div>
                       <div class="trend-head-right">
                         <span class="chart-stat">今日 <b id="chartToday">0</b></span>
-                        <span class="chart-stat">均值 <b id="chartAvg">24.6</b></span>
+                        <span class="chart-stat">均值 <b id="chartAvg">0</b></span>
                         <div class="seg mini" id="trendRange">
                           <button type="button" data-days="7">7天</button>
                           <button type="button" data-days="14" class="is-active">14天</button>
@@ -311,10 +316,13 @@
 
                   <section class="card storage-card">
                     <div class="card-head">
-                      <div class="ch-left"><div><h2>知识库构成</h2><p id="donutSub">— 个检索块</p></div></div>
-                      <button type="button" class="link-btn" data-nav="docs">管理</button>
+                      <div class="ch-left"><div><h2>知识库构成</h2><p id="donutSub">次级目录占比 · — 个检索块</p></div></div>
+                      <div class="storage-head-actions">
+                        <button type="button" class="donut-mode" id="donutMode" title="点击翻转切换占比"><svg class="ic ic-12"><use href="#i-refresh"/></svg><span>次级目录</span></button>
+                        <button type="button" class="link-btn" data-nav="docs">管理</button>
+                      </div>
                     </div>
-                    <div class="storage-body">
+                    <div class="storage-body" id="storageBody" title="点击按中轴线翻转，切换次级目录 / 空间占比">
                       <div class="donut" id="donutChart"></div>
                       <ul class="legend" id="donutLegend"></ul>
                     </div>
@@ -544,7 +552,7 @@
                   <button type="button" class="btn ghost sm" id="exportLogsBtn"><svg class="ic ic-14"><use href="#i-download"/></svg><span>导出</span></button>
                 </div>
                 <div class="log-summary">
-                  <span><b id="logSumTotal">0</b> 条变更</span><span class="dot-sep"></span><span><b id="logSumAuto">0</b> 系统操作</span><span class="dot-sep"></span><span><b id="logSumHuman">0</b> 人工操作</span><span class="dot-sep"></span><span class="text-danger"><b id="logSumFail">0</b> 失败</span>
+                  <span><b id="logSumTotal">0</b> 条变更</span><span class="dot-sep"></span><span><b id="logSumAi">0</b> AI 工具操作</span><span class="dot-sep"></span><span><b id="logSumAuto">0</b> 系统操作</span><span class="dot-sep"></span><span><b id="logSumHuman">0</b> 人工操作</span><span class="dot-sep"></span><span class="text-danger"><b id="logSumFail">0</b> 失败</span>
                 </div>
                 <div class="table-wrap">
                   <table class="grid-table logs-table">
@@ -635,6 +643,7 @@
                 <button type="button" class="settings-tab is-active" data-section="general"><svg class="ic ic-14"><use href="#i-set"/></svg><span>通用</span></button>
                 <button type="button" class="settings-tab" data-section="chat"><svg class="ic ic-14"><use href="#i-chat"/></svg><span>问答</span></button>
                 <button type="button" class="settings-tab" data-section="service"><svg class="ic ic-14"><use href="#i-server"/></svg><span>服务</span></button>
+                <button type="button" class="settings-tab" data-section="launcher"><svg class="ic ic-14"><use href="#i-power"/></svg><span>启动器设置</span></button>
                 <button type="button" class="settings-tab" data-section="storage"><svg class="ic ic-14"><use href="#i-db"/></svg><span>存储</span></button>
                 <button type="button" class="settings-tab" data-section="git"><svg class="ic ic-14"><use href="#i-git"/></svg><span>Git 远程</span></button>
                 <button type="button" class="settings-tab" data-section="security"><svg class="ic ic-14"><use href="#i-shield"/></svg><span>安全</span></button>
@@ -667,7 +676,6 @@
                     <div class="setting-row"><div class="setting-label"><b>界面密度</b><span>列表与表格间距</span></div><div class="seg" id="densitySeg"><button type="button" class="is-active">舒适</button><button type="button">紧凑</button></div></div>
                     <div class="setting-row"><div class="setting-label"><b>减少动效</b><span>关闭页面与图表动效</span></div><label class="switch"><input type="checkbox" id="reduceMotion"><i></i></label></div>
                     <div class="setting-row"><div class="setting-label"><b>快捷键</b><span>键盘操作一览</span></div><button type="button" class="btn ghost sm" data-action="shortcuts"><svg class="ic ic-14"><use href="#i-command"/></svg><span>查看</span></button></div>
-                    <div class="setting-row"><div class="setting-label"><b>开机自启</b><span>登录系统后自动启动 Aice（仅桌面版）</span></div><label class="switch"><input type="checkbox" id="settingAutostart"><i></i></label></div>
                   </section>
 
                   <section class="settings-section" data-panel="chat">
@@ -687,6 +695,13 @@
                     <div class="setting-row"><div class="setting-label"><b>日志级别</b><span>写入 runtime/logs</span></div><select class="select" id="settingLogLevel"><option>INFO</option><option>DEBUG</option><option>WARN</option></select></div>
                     <div class="setting-row"><div class="setting-label"><b>空闲超时</b><span>无请求时释放资源（0 表示不启用）</span></div><div class="inline-field"><input class="input sm" type="number" id="settingIdleTimeout" min="0" value="0"><span class="muted">分钟</span></div></div>
                     <div class="setting-actions"><button type="button" class="btn ghost" id="openServiceLog">打开日志目录</button><button type="button" class="btn ghost" id="settingRestartBtn">重启服务</button></div>
+                  </section>
+
+                  <section class="settings-section" data-panel="launcher">
+                    <div class="setting-row"><div class="setting-label"><b>开机自启</b><span>登录系统后自动启动 Aice 启动器并拉起本地服务</span></div><label class="switch"><input type="checkbox" id="settingLauncherAutostart"><i></i></label></div>
+                    <div class="setting-row"><div class="setting-label"><b>静默启动</b><span>开机自启后自动缩小到托盘，不显示启动器窗口</span></div><label class="switch"><input type="checkbox" id="settingLauncherSilent"><i></i></label></div>
+                    <div class="setting-row"><div class="setting-label"><b>启动器</b><span>启动页已独立为启动器，常驻托盘管理本地服务与主程序</span></div><button type="button" class="btn ghost sm" id="openLauncherBtn"><svg class="ic ic-14"><use href="#i-power"/></svg><span>打开启动器</span></button></div>
+                    <div class="modal-note" style="margin-top:12px"><span>以上设置与启动器窗口、托盘菜单共用同一份数据并保持同步。启动器已启动服务时，打开主程序不再显示启动页，直接进入登录。</span></div>
                   </section>
 
                   <section class="settings-section" data-panel="storage">
@@ -779,7 +794,7 @@
       </div>
 
       <!-- ============ 启动服务（服务就绪后才显示登录） ============ -->
-      <div class="login-card boot-card" id="bootCard">
+      <div class="login-card boot-card" id="bootCard" hidden>
         <div class="boot-hero">
           <span class="boot-mark" id="bootMark">
             <svg class="ic boot-mark-icon" aria-hidden="true"><use href="#i-power"/></svg>
@@ -809,6 +824,7 @@
 <script src="api.js"></script>
 <script src="markdown.js"></script>
 <script src="tool-access.js"></script>
+<script src="startup-steps.js"></script>
 <script src="bridge.js"></script>
 </body>
 </html>

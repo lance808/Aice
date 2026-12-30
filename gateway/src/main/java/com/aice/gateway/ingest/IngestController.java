@@ -188,7 +188,8 @@ public class IngestController { // 外部Key只能暂存且永远不可批准
             request.setAttribute("aice.ingest.auditSpace", row.space()); // 为审批成功和冲突审计保留可信空间
             scopes.require(request, row.space(), "write"); // 审批仍受空间白名单限制
             Map<String, Object> result = await(committer.approve(id, row.userId())); // 同步响应只等待future而Git始终在串行线程执行
-            changes.record(userId, "HUMAN", "人工", "批准" + ("DELETE".equals(row.operation()) ? "删除" : "写入"), row.targetPath(), "SUCCESS", String.valueOf(result.get("commitHash")), ChangeLogService.TYPE_APPROVE, row.reason().isBlank() ? "审批通过并提交" : row.reason(), null); // 审批结果写入统一变更日志
+            ChangeLogService.Actor actor = changes.stagedActor(userId, row.keyId(), row.sourceType(), row.clientId()); // 来源按提交该变更的接入工具记录
+            changes.record(userId, actor.type(), actor.name(), "批准" + ("DELETE".equals(row.operation()) ? "删除" : "写入"), row.targetPath(), "SUCCESS", String.valueOf(result.get("commitHash")), ChangeLogService.TYPE_APPROVE, row.reason().isBlank() ? "审批通过并提交" : row.reason(), null); // 审批结果写入统一变更日志
             return ApiResponse.ok(result); // 保持既有响应字段
         }); // 结束审批审计
     } // 结束审批端点
@@ -206,7 +207,8 @@ public class IngestController { // 外部Key只能暂存且永远不可批准
             }
             documents.noteReason(id, userId, reason); // 原因随暂存记录保留
             Map<String, Object> result = await(committer.reject(id, row.userId())); // 与审批使用相同队列避免同时终结
-            changes.record(userId, "HUMAN", "人工", "拒绝" + ("DELETE".equals(row.operation()) ? "删除" : "写入"), row.targetPath(), "FAIL", null, ChangeLogService.TYPE_APPROVE, reason.isBlank() ? "审批拒绝" : "拒绝原因：" + reason, null); // 拒绝也进入变更日志
+            ChangeLogService.Actor actor = changes.stagedActor(userId, row.keyId(), row.sourceType(), row.clientId()); // 拒绝同样归属提交方工具
+            changes.record(userId, actor.type(), actor.name(), "拒绝" + ("DELETE".equals(row.operation()) ? "删除" : "写入"), row.targetPath(), "FAIL", null, ChangeLogService.TYPE_APPROVE, reason.isBlank() ? "审批拒绝" : "拒绝原因：" + reason, null); // 拒绝也进入变更日志
             return ApiResponse.ok(result); // 保持既有响应字段
         }); // 结束拒绝审计
     } // 结束拒绝端点
@@ -233,7 +235,8 @@ public class IngestController { // 外部Key只能暂存且永远不可批准
                     Map<String, Object> result = await(committer.approve(id, row.userId()));
                     item.put("status", result.get("status"));
                     item.put("commitHash", result.get("commitHash"));
-                    changes.record(userId, "HUMAN", "人工", "批量批准" + ("DELETE".equals(row.operation()) ? "删除" : "写入"), row.targetPath(), "SUCCESS", String.valueOf(result.get("commitHash")), ChangeLogService.TYPE_APPROVE, row.reason().isBlank() ? "批量审批通过" : row.reason(), null);
+                    ChangeLogService.Actor actor = changes.stagedActor(userId, row.keyId(), row.sourceType(), row.clientId()); // 批量批准逐条归属各自接入工具
+                    changes.record(userId, actor.type(), actor.name(), "批量批准" + ("DELETE".equals(row.operation()) ? "删除" : "写入"), row.targetPath(), "SUCCESS", String.valueOf(result.get("commitHash")), ChangeLogService.TYPE_APPROVE, row.reason().isBlank() ? "批量审批通过" : row.reason(), null);
                 } catch (HttpException error) {
                     item.put("status", "ERROR");
                     item.put("error", error.getMessage());

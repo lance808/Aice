@@ -180,9 +180,8 @@
   const BOOT_STEPS = [
     { key: 'config', label: '读取本地配置', detail: 'config loaded' },
     { key: 'env', label: '检查运行环境', detail: 'env ready' },
-    { key: 'db', label: '打开业务数据库', detail: 'sqlite opened' },
-    { key: 'index', label: '加载检索索引', detail: 'index loaded' },
     { key: 'gateway', label: '启动本地网关', detail: 'gateway listening' },
+    { key: 'capability', label: '启动能力服务', detail: 'capability ready' },
     { key: 'ready', label: '等待服务就绪', detail: 'health check ok' },
   ];
   let bootShownAt = 0;
@@ -196,6 +195,13 @@
   let bootFlow = false; // 启动页是否仍处于同一次启动流程；只有新流程才允许重置进度
   let bootStepsShown = 0; // 已展示的最大步骤，避免状态抖动让进度退回第一项
   let bootProgressShown = 0; // 已展示的最大进度，只允许前进
+  let startupTiming = null; // 最近一次读取的启动耗时记录，用于显示真实步骤耗时
+  let bootRequestedAt = 0; // 本次启动发起时刻；早于它的时间戳记录视为上一次启动
+  let bootLoggedKeys = new Set(); // 已写入日志的真实阶段，避免重复刷屏
+  async function fetchStartupTiming() { // 读取真实启动时间戳供启动页显示；失败保留上次记录
+    if (!native) return;
+    try { startupTiming = await api.invoke('startup_timing'); } catch (error) { /* 保留上次记录 */ }
+  }
   function setBootVisible(visible) {
     const layer = $el('#loginLayer');
     if (layer) { layer.classList.remove('is-hidden'); layer.style.display = ''; }
@@ -237,49 +243,64 @@
     if (sub) sub.textContent = `127.0.0.1:${port} · ${failed ? '需要重试' : ready ? '即将进入登录' : '冷启动'}`;
     if (badge) badge.textContent = failed ? '启动失败' : ready ? '已就绪' : '启动中';
     const elapsedSec = Math.max(0, elapsedMs / 1000);
+    const variant = failed || phase === 'error' ? 'failed' : ready ? 'ready' : 'starting';
+    const real = window.AiceStartupSteps ? window.AiceStartupSteps.compute(startupTiming, bootRequestedAt, variant) : null; // 有真实时间戳时按真实耗时显示
     let done = 0;
     let active = 0;
     let progress = 8;
-    if (ready) { // 就绪：全部完成
-      done = BOOT_STEPS.length; active = -1; progress = 100;
-      bootStepsShown = done; bootProgressShown = progress;
-    } else if (failed || phase === 'error') { // 失败：本次流程结束，重试时重新从第一项开始
-      done = 3; active = 3; progress = 55;
-      bootFlow = false;
-      bootStepsShown = 3; bootProgressShown = 55;
-    } else if (phase === 'stopped' || phase === 'stopping') { // 启动途中状态短暂回落到停止：沿用已展示的步骤，不能跳回第一项
-      done = Math.max(0, bootStepsShown);
-      active = done;
-      progress = Math.max(8, bootProgressShown);
-    } else { // 启动中：按真实等待时间推进步骤，不提前宣称完成
-      const advanced = Math.min(BOOT_STEPS.length - 1, Math.floor(elapsedSec / 0.8));
-      done = Math.max(bootStepsShown, advanced);
-      active = done;
-      progress = Math.max(bootProgressShown, Math.min(92, Math.round(((advanced + 0.5) / BOOT_STEPS.length) * 100)));
+    let listHtml = '';
+    if (real) {
+      done = real.done;
+      active = real.steps.findIndex((step) => step.state === 'active' || step.state === 'fail');
+      progress = real.progress; // 真实进度按已完成阶段数计算，不再叠加动画估算
       bootStepsShown = done;
       bootProgressShown = progress;
-    }
-    BOOT_STEPS.forEach((step, index) => {
-      if (index < done && bootStepTimes[index] == null) bootStepTimes[index] = `${elapsedSec.toFixed(1)}s`;
-    });
-    if (bar) bar.style.width = `${progress}%`;
-    if (percent) percent.textContent = `${progress}%`;
-    if (elapsed) elapsed.textContent = `${elapsedSec.toFixed(1)}s`;
-    const list = $el('#bootSteps');
-    if (list) {
-      list.innerHTML = BOOT_STEPS.map((step, index) => {
+      if (variant === 'failed') bootFlow = false;
+      real.steps.forEach((step) => {
+        if (step.state === 'done' && !bootLoggedKeys.has(step.key)) { // 真实阶段完成时写入日志，不重复刷屏
+          bootLoggedKeys.add(step.key);
+          bootLog(`${step.detail} · 127.0.0.1:${port}`);
+        }
+      });
+      listHtml = real.steps.map((step) => {
+        const cls = step.state === 'done' ? 'is-done' : step.state === 'active' ? 'is-active' : step.state === 'fail' ? 'is-fail' : '';
+        const name = step.state === 'fail' ? 'x' : 'check';
+        return `<li class="boot-step ${cls}"><i>${icon(name, 'ic ic-12')}</i><em>${esc(step.label)}</em><time>${esc(step.timeText)}</time></li>`;
+      }).join('');
+    } else {
+      if (ready) { // 就绪：全部完成
+        done = BOOT_STEPS.length; active = -1; progress = 100;
+        bootStepsShown = done; bootProgressShown = progress;
+      } else if (failed || phase === 'error') { // 失败：本次流程结束，重试时重新从第一项开始
+        done = 3; active = 3; progress = 55;
+        bootFlow = false;
+        bootStepsShown = 3; bootProgressShown = 55;
+      } else if (phase === 'stopped' || phase === 'stopping') { // 启动途中状态短暂回落到停止：沿用已展示的步骤，不能跳回第一项
+        done = Math.max(0, bootStepsShown);
+        active = done;
+        progress = Math.max(8, bootProgressShown);
+      } else { // 没有时间戳时回退：按等待时间推进步骤，进度上限保持保守，等待真实时间戳接管
+        const advanced = Math.min(BOOT_STEPS.length - 1, Math.floor(elapsedSec / 0.8));
+        done = Math.max(bootStepsShown, advanced);
+        active = done;
+        progress = Math.max(bootProgressShown, Math.min(40, Math.round(((advanced + 0.5) / BOOT_STEPS.length) * 100)));
+        bootStepsShown = done;
+        bootProgressShown = progress;
+      }
+      BOOT_STEPS.forEach((step, index) => {
+        if (index < done && bootStepTimes[index] == null) bootStepTimes[index] = `${elapsedSec.toFixed(1)}s`;
+      });
+      listHtml = BOOT_STEPS.map((step, index) => {
         const cls = failed && index === active ? 'is-fail' : index < done ? 'is-done' : index === active ? 'is-active' : '';
         const time = index < done ? (bootStepTimes[index] || '已完成') : index === active ? '进行中' : '—';
         return `<li class="boot-step ${cls}"><i>${icon(failed && index === active ? 'x' : 'check', 'ic ic-12')}</i><em>${esc(step.label)}</em><time>${esc(time)}</time></li>`;
       }).join('');
     }
-    if (!ready && !failed && active >= 0 && active < BOOT_STEPS.length) {
-      const key = BOOT_STEPS[active].key;
-      if (key !== bootActiveKey) {
-        bootActiveKey = key;
-        bootLog(`${BOOT_STEPS[active].detail} · 127.0.0.1:${port}`);
-      }
-    }
+    if (bar) bar.style.width = `${progress}%`;
+    if (percent) percent.textContent = `${progress}%`;
+    if (elapsed) elapsed.textContent = `${elapsedSec.toFixed(1)}s`;
+    const list = $el('#bootSteps');
+    if (list) list.innerHTML = listHtml;
   }
   function showBoot(status, keep = false) { // keep 为真表示同一次启动流程已展示过启动页，只更新状态不重置进度
     if (!keep) {
@@ -290,6 +311,7 @@
       bootPhaseKey = status?.phase || 'starting';
       bootStepsShown = 0;
       bootProgressShown = 0;
+      bootLoggedKeys = new Set();
       const log = $el('#bootLog'); if (log) log.innerHTML = '';
     }
     bootFlow = true;
@@ -306,6 +328,7 @@
     }, 250);
   }
   async function bootUntilReady(initial, cold = true, opts = {}) {
+    bootRequestedAt = initial?.phase === 'starting' ? 0 : Date.now(); // 区分本次启动与上一次启动留下的时间戳
     showBoot(initial, bootFlow); // 已在启动页时不重置已推进的步骤和日志
     if (initial?.phase !== 'starting') {
       api.invoke('start_local').catch(() => { /* 失败由状态轮询显示 */ }); // 启动在后台完成，避免等待命令返回时界面冻结
@@ -315,9 +338,11 @@
       let status;
       try { status = await api.invoke('local_status'); } catch (error) { continue; }
       if (cold && status.phase === 'stopped') status = { ...status, message: '正在启动本地服务。' }; // 启动命令尚未落到控制文件时按启动中展示
+      await fetchStartupTiming(); // 每次轮询同步真实阶段时间戳
       const elapsed = Date.now() - bootShownAt;
       if (status.phase === 'ready') {
         api.setPort(status.port);
+        await fetchStartupTiming(); // 就绪后再取一次，包含 helper 收尾耗时
         renderBoot(status, elapsed);
         bootLog(`服务已就绪 · 127.0.0.1:${status.port}`);
         clearInterval(bootTimer);
@@ -1375,6 +1400,7 @@
   }
   function computeKpiSeries() {
     return {
+      calls: (TREND_SERIES.calls.length ? TREND_SERIES.calls : Array(14).fill(0)).slice(-14),
       chat: trendSeries(overview.trend || [], 14),
       docs: dateSeries(docs, 'updatedAt', () => 1, 14),
       chunks: dateSeries(docs, 'updatedAt', (doc) => Number(doc.chunkCount || 0), 14),
@@ -1384,16 +1410,26 @@
   function fillOverview(statusData, animate = true) {
     const kpi = overview.kpi || {};
     const pending = Number(kpi.pending || 0);
-    state.kpi = { chat: Number(kpi.chatToday || 0), docs: Number(kpi.docs || 0), chunks: Number(kpi.chunks || 0), pending };
-    const chat = trendSeries(overview.trend || [], 30);
-    TREND_DATA[7] = chat.slice(-7);
-    TREND_DATA[14] = chat.slice(-14);
-    TREND_DATA[30] = chat.slice(-30);
-    donutData.length = 0;
-    const palette = ['var(--teal)', 'var(--accent)', 'var(--amber)', 'var(--violet)'];
-    (overview.spaces || []).forEach((item, index) => {
-      donutData.push({ label: spaceName(item.id), value: Number(item.chunks || 0), color: palette[index % palette.length] });
-    });
+    state.kpi = { calls: Number(kpi.callsToday || 0), chat: Number(kpi.chatToday || 0), docs: Number(kpi.docs || 0), chunks: Number(kpi.chunks || 0), pending };
+    const trends = overview.trends || {};
+    TREND_SERIES.calls = trendSeries(trends.calls || [], 30);
+    TREND_SERIES.chat = trendSeries(trends.chat || overview.trend || [], 30);
+    TREND_SERIES.docs = trendSeries(trends.docs || [], 30);
+    TREND_SERIES.chunks = trendSeries(trends.chunks || [], 30);
+    TREND_SERIES.approvals = trendSeries(trends.approvals || [], 30);
+    TREND_DATA[7] = TREND_SERIES.chat.slice(-7);
+    TREND_DATA[14] = TREND_SERIES.chat.slice(-14);
+    TREND_DATA[30] = TREND_SERIES.chat.slice(-30);
+    const palette = ['var(--teal)', 'var(--accent)', 'var(--amber)', 'var(--violet)', '#e0699a', '#3b9ee8', '#8cbf4a'];
+    const folderRows = (overview.folders || []).slice().sort((a, b) => Number(b.chunks || 0) - Number(a.chunks || 0)); // 次级目录按检索块占比降序
+    const folderItems = folderRows.slice(0, 6).map((item, index) => ({ label: item.name || '根目录', value: Number(item.chunks || 0), color: palette[index % palette.length] }));
+    if (folderRows.length > 6) {
+      const rest = folderRows.slice(6).reduce((sum, item) => sum + Number(item.chunks || 0), 0);
+      folderItems.push({ label: '其他', value: rest, color: palette[6 % palette.length] });
+    }
+    donutSources.folders = folderItems;
+    donutSources.spaces = (overview.spaces || []).map((item, index) => ({ label: spaceName(item.id), value: Number(item.chunks || 0), color: palette[index % palette.length] }));
+    syncDonutData(); // 默认按次级目录占比展示，翻转后切换为空间占比
     applyStorage(storageCache.usedBytes != null ? storageCache : (overview.storage || {}));
     renderKpis(animate);
     renderTrendChart();
@@ -1405,6 +1441,7 @@
   renderKpis = function (animate = false) {
     const series = computeKpiSeries();
     const pairs = [
+      ['#kpiCalls', state?.kpi?.calls || 0],
       ['#kpiChat', state?.kpi?.chat || 0],
       ['#kpiDocs', state?.kpi?.docs || 0],
       ['#kpiChunks', state?.kpi?.chunks || 0],
@@ -1415,6 +1452,7 @@
       if (!node) return;
       if (animate) animateNumber(node, value); else node.textContent = value.toLocaleString('en-US');
     });
+    sparkline($el('#sparkCalls'), series.calls.slice(-10), '#2b8fd6', 'calls');
     sparkline($el('#sparkChat'), series.chat.slice(-10), 'var(--accent)', 'chat');
     sparkline($el('#sparkDocs'), series.docs.slice(-10), 'var(--teal)', 'docs');
     sparkline($el('#sparkChunks'), series.chunks.slice(-10), 'var(--violet)', 'chunks');
@@ -1428,6 +1466,7 @@
     };
     const today = (values) => values[values.length - 1] || 0;
     const yesterday = (values) => values[values.length - 2] || 0;
+    setDelta('#deltaCalls', today(series.calls) - yesterday(series.calls), '', today(series.calls) > yesterday(series.calls) ? 'up' : 'down');
     setDelta('#deltaChat', today(series.chat) - yesterday(series.chat), '', today(series.chat) > yesterday(series.chat) ? 'up' : 'down');
     setDelta('#deltaDocs', today(series.docs), ' 更新', 'up');
     setDelta('#deltaChunks', today(series.chunks), ' 更新', 'up');
@@ -3705,21 +3744,48 @@
       try { state.service.starting = true; renderService(); await api.invoke('restart_local'); await refreshService(); toast('服务已重启'); }
       catch (error) { state.service.starting = false; renderService(); toast(error.message || '重启失败', 'danger'); }
     });
-    rebind('#settingAutostart', 'change', async (event) => {
+    rebind('#settingLauncherAutostart', 'change', async (event) => {
       const toggle = event.target;
       if (!native) { toggle.checked = false; toast('浏览器预览无法修改开机自启', 'warn'); return; }
       const desired = toggle.checked;
       toggle.disabled = true;
       try {
-        const enabled = await api.invoke('set_autostart', { enabled: desired }) === true;
-        toggle.checked = enabled;
-        toast(enabled ? '已开启开机自启' : '已关闭开机自启');
+        const view = await api.invoke('set_launcher_autostart', { enabled: desired });
+        applyLauncherSettings(view);
+        toast(view?.autostart ? '已开启启动器开机自启' : '已关闭启动器开机自启');
+        if (view?.autostart) setTimeout(async () => { // 延迟复查：启动项被系统或安全软件移除时提示重新勾选并在弹窗中允许
+          try {
+            const latest = await api.invoke('get_launcher_settings');
+            applyLauncherSettings(latest);
+            if (!latest?.autostart) toast('启动项被系统或安全软件移除，请重新勾选并在弹窗中选择允许', 'warn');
+          } catch (error) { /* 复查失败不覆盖当前显示 */ }
+        }, 3000);
       } catch (error) {
         toggle.checked = !desired;
         toast(error.message || '修改开机自启失败', 'danger');
       } finally {
         toggle.disabled = false;
       }
+    });
+    rebind('#settingLauncherSilent', 'change', async (event) => {
+      const toggle = event.target;
+      if (!native) { toggle.checked = false; toast('浏览器预览无法修改静默启动', 'warn'); return; }
+      const desired = toggle.checked;
+      toggle.disabled = true;
+      try {
+        const view = await api.invoke('set_launcher_silent_start', { enabled: desired });
+        applyLauncherSettings(view);
+        toast(view?.silentStart ? '已开启静默启动' : '已关闭静默启动');
+      } catch (error) {
+        toggle.checked = !desired;
+        toast(error.message || '修改静默启动失败', 'danger');
+      } finally {
+        toggle.disabled = false;
+      }
+    });
+    rebind('#openLauncherBtn', 'click', async () => {
+      if (!native) { toast('浏览器预览无法打开启动器', 'warn'); return; }
+      try { await api.invoke('open_launcher'); } catch (error) { toast(error.message || '无法打开启动器', 'danger'); }
     });
     [['#openDataPath', 'data'], ['#openDbPath', 'db'], ['#openIndexPath', 'index']].forEach(([selector, target]) => {
       rebind(selector, 'click', async () => {
@@ -3982,9 +4048,7 @@
       const node = $el(selector);
       if (node) node.textContent = chunks.toLocaleString('en-US');
     });
-    const donutCard = $el('#donutChart')?.closest('.card');
-    const donutSub = donutCard ? donutCard.querySelector('.ch-left p') : null;
-    if (donutSub) donutSub.textContent = `${chunks.toLocaleString('en-US')} 个检索块`;
+    updateDonutHeader(); // 同步当前占比维度与检索块总数说明
     const commitButton = $el('#latestCommitBtn');
     if (commitButton) {
       const code = commitButton.querySelector('code');
@@ -4019,6 +4083,7 @@
     const label = chart.querySelector('.donut-label');
     if (value) value.textContent = total.toLocaleString('en-US');
     if (label) label.textContent = '检索块';
+    updateDonutHeader();
   };
   const baseRenderAll = renderAll;
   renderAll = function () {
@@ -4292,6 +4357,7 @@
     const summary = changeStatsCache || {};
     const set = (selector, value) => { const node = $el(selector); if (node) node.textContent = String(value || 0); };
     set('#logSumTotal', summary.total != null ? summary.total : logTotal);
+    set('#logSumAi', summary.ai);
     set('#logSumAuto', summary.system);
     set('#logSumHuman', summary.human);
     set('#logSumFail', summary.fail);
@@ -4646,13 +4712,14 @@
     const win = $el('.win-controls'); // 保留原型自绘窗口按钮；内嵌窗口无系统边框。
     let readyStatus = null; // 记录服务就绪状态用于登录提示
     if (native) {
-      showBoot({ phase: 'starting', port: api.currentPort(), message: '正在检查本地服务状态' }); // 首屏先呈现启动过程，避免服务启动中露出登录输入框
+      setBootVisible(false); // 先以登录卡检查状态；启动器已拉起服务时不再显示启动页
       try {
         const status = await api.invoke('local_status');
         api.setPort(status.port || 1008);
         applyService(status, null);
         if (!status.configured) { clearInterval(bootTimer); showSetupWizard(status); return; }
         if (status.phase !== 'ready') {
+          showBoot({ phase: status.phase, port: status.port || api.currentPort(), message: status.message || '正在检查本地服务状态' }); // 服务未就绪时才进入启动页兜底
           const ready = await bootUntilReady(status, status.phase !== 'starting', { skipLogin: true }); // 启动完成后不立即显示登录卡
           if (!ready) {
             setServiceButton(false);
@@ -4733,24 +4800,25 @@
     } catch (error) { /* 状态事件不可用不阻断界面 */ }
   }
 
-  async function syncAutostartSetting() { // 开机自启以系统注册表为准，未设置时保持默认关闭。
+  function applyLauncherSettings(view) { // 启动器设置以注册表与便携配置为准，启动器窗口与设置页共用同一份数据。
+    if (!view || typeof view !== 'object') return;
+    const autostart = $el('#settingLauncherAutostart');
+    const silent = $el('#settingLauncherSilent');
+    if (autostart) autostart.checked = view.autostart === true;
+    if (silent) silent.checked = view.silentStart === true;
+  }
+  async function syncLauncherSettings() { // 设置页打开或窗口重新获得焦点时读取启动器真实设置。
     if (!native) return;
-    try {
-      const enabled = await api.invoke('get_autostart');
-      const toggle = $el('#settingAutostart');
-      if (toggle) toggle.checked = enabled === true;
-    } catch (error) { /* 读取失败时保留默认关闭状态 */ }
+    try { applyLauncherSettings(await api.invoke('get_launcher_settings')); } catch (error) { /* 读取失败时保留当前显示 */ }
   }
 
-  function wireNativeEvents() { // 托盘变更服务或自启后同步正在显示的工作台，并在窗口重新获得焦点时复核。
+  function wireNativeEvents() { // 启动器托盘变更服务或设置后同步正在显示的工作台，并在窗口重新获得焦点时复核。
     if (!native) return;
     listenNative('aice-service-changed', () => { refreshService(); });
-    listenNative('aice-autostart-changed', (enabled) => {
-      const toggle = $el('#settingAutostart');
-      if (toggle) toggle.checked = enabled === true;
-    });
-    window.addEventListener('focus', () => { refreshService(); syncAutostartSetting(); });
-    syncAutostartSetting();
+    listenNative('aice-launcher-settings-changed', (view) => { applyLauncherSettings(view); });
+    document.querySelectorAll('.settings-tab[data-section="launcher"]').forEach((tab) => tab.addEventListener('click', () => { syncLauncherSettings(); }));
+    window.addEventListener('focus', () => { refreshService(); syncLauncherSettings(); });
+    syncLauncherSettings();
   }
 
   document.addEventListener('DOMContentLoaded', () => {

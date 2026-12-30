@@ -388,8 +388,35 @@ def write_control(home, phase):  # 控制文件只记录非秘密阶段与时间
     path = checked(home, "runtime/desktop/control.json")  # 固定当前数据根控制路径。
     atomic_write(path, json.dumps({"phase": phase, "updated": time.time(), "pid": os.getpid()}, separators=(",", ":")).encode("utf-8"))  # 原子写入供并行状态查询使用。
 
+def now_ms():  # 统一使用 UTC 毫秒时间戳便于计算各阶段耗时。
+    return int(time.time() * 1000)
+
+def record_service_timing(home, marks):  # 将 helper 各阶段时间合并进启动耗时记录，失败不影响启停。
+    try:
+        logs = checked(home, "runtime/logs")
+        logs.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path = logs / "startup-timing.json"
+        data = {}
+        if path.is_file() and path.stat().st_size < 65536:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except ValueError:
+                data = {}
+        if not isinstance(data, dict):
+            data = {}
+        data["helper"] = marks
+        temp = path.with_name(path.name + "." + secrets.token_hex(6) + ".tmp")
+        temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(temp, path)
+        with (logs / "startup-timing-history.jsonl").open("a", encoding="utf-8") as output:
+            output.write(json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n")
+    except Exception:  # 计时仅用于分析，任何写入异常都不能影响启停。
+        pass
+
 def service(home, stop=False):  # 使用固定启动脚本同步完成启停。
+    marks = {"action": "stop" if stop else "start", "helperStarted": now_ms()}  # 记录 helper 各阶段时间戳用于启动耗时分析。
     with operation_lock(home):  # 与初始化和端口变更互斥。
+        marks["lockAcquired"] = now_ms()
         try:  # 诊断记录失败不能阻断启停。
             log_path = home / "runtime" / "logs" / "desktop-helper.log"  # 只写应用根日志。
             log_path.parent.mkdir(parents=True, exist_ok=True)  # 日志目录与启动脚本共用。
@@ -409,6 +436,7 @@ def service(home, stop=False):  # 使用固定启动脚本同步完成启停。
                 raise SafeError("正文目录缺少 .git，请准备当前数据根的 memory-vault 仓库后启动。")  # 防止写入生产正文原树。
             if not free_port(int(values.get("AICE_GATEWAY_PORT", DEFAULT_PORT))) or not free_port(8000):  # 未知监听明确拒绝启动。
                 raise SafeError("网关或内部端口被占用，桌面不会接管未知服务。")  # 不扫描或终止占用者。
+        marks["prechecksDone"] = now_ms()
         logs = checked(home, "runtime/logs")  # 脚本输出只进入应用根日志。
         logs.mkdir(parents=True, exist_ok=True, mode=0o700)  # 不写全局临时位置。
         command = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(CODE_ROOT / "start.ps1"), "-DesktopMode", "-SkipBuild", "-EnvFile", str(checked(home, ".env")), "-RuntimePath", str(checked(home, "runtime")), "-VaultPath", str(checked(home, "memory-vault"))]  # 参数完全固定且不包含密码或任意调用者命令。
@@ -420,18 +448,27 @@ def service(home, stop=False):  # 使用固定启动脚本同步完成启停。
         try:  # 所有失败都留下非秘密错误阶段。
             with open(checked(home, "runtime/logs/desktop-service.log"), "ab") as log:  # 使用固定日志文件。
                 process = subprocess.Popen(command, cwd=CODE_ROOT, env=environment, stdin=subprocess.DEVNULL, stdout=log, stderr=log, creationflags=CREATE_NO_WINDOW)  # 不使用 shell 且不让脚本继承敏感标准输入。
+                marks["scriptSpawned"] = now_ms()
                 try:  # 启停超过期限后不永久等待。
                     result = process.wait(timeout=120)  # helper 同步等待，Rust 使用后台阻塞线程。
                 except subprocess.TimeoutExpired:  # 仅结束本次持有的 PowerShell 句柄。
                     process.kill(); process.wait()  # 不猜测或杀死任何后端进程。
                     raise SafeError("本地服务操作超过 120 秒，请检查日志及运行记录后停止重试。") from None  # 不报告原始异常。
+                marks["scriptExited"] = now_ms()
             if result:  # 脚本失败必须显示 error。
                 raise SafeError("本地服务操作失败，请检查 runtime/logs/desktop-service.log。")  # 不把脚本日志或环境回传前端。
             write_control(home, "stopped" if stop else "completed")  # 结束启动中期限。
         except BaseException:  # 启动失败与超时都更新有限状态。
             write_control(home, "error")  # 下次状态查询不会永久卡住。
+            marks["outcome"] = "failed"
+            marks["helperFailed"] = now_ms()
+            record_service_timing(home, marks)  # 失败时也记录已到达阶段便于定位。
             raise  # 由顶层处理脱敏输出。
-    return status(home)  # 通过归属与健康核验决定最终 ready。
+    result = status(home)  # 通过归属与健康核验决定最终 ready。
+    marks["outcome"] = "success"
+    marks["helperFinished"] = now_ms()
+    record_service_timing(home, marks)  # 合并 helper 各阶段时间并追加历史记录。
+    return result  # 返回最终状态。
 
 def reset_password(home, payload):  # 本地管理员忘记密码时只重置散列，不覆盖配置或其他用户。
     username = valid_username(payload.get("username"))  # 复用初始化用户名校验。

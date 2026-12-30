@@ -7,11 +7,12 @@ use tauri::{
     AppHandle, Emitter, Manager, Wry,
 };
 
-use crate::service::{self, ServiceManager, ServiceStatus, BUSY_MESSAGE};
+use crate::service::{self, LauncherSettingsView, ServiceManager, ServiceStatus, BUSY_MESSAGE};
 
-const TRAY_ID: &str = "aice-tray";
+const TRAY_ID: &str = "aice-launcher-tray";
 const SERVICE_CHANGED_EVENT: &str = "aice-service-changed";
-const AUTOSTART_CHANGED_EVENT: &str = "aice-autostart-changed";
+const SETTINGS_CHANGED_EVENT: &str = "aice-launcher-settings-changed";
+const SYNC_INTERVAL: Duration = Duration::from_millis(3000);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -49,20 +50,22 @@ pub(crate) enum Activity {
     Quit,
 }
 
-/// 托盘菜单的纯展示状态：由服务阶段和当前活动推导，便于单元测试与界面保持一致。
+/// 启动器托盘菜单的纯展示状态：由服务阶段、当前活动与启动器设置推导，便于单元测试与界面保持一致。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TrayView {
     toggle_text: &'static str,
     toggle_enabled: bool,
     restart_enabled: bool,
-    autostart_enabled: bool,
+    settings_enabled: bool,
+    autostart_checked: bool,
+    silent_checked: bool,
     quit_text: &'static str,
     quit_enabled: bool,
     tooltip: &'static str,
 }
 
 impl TrayView {
-    fn compute(phase: Phase, activity: Activity) -> Self {
+    fn compute(phase: Phase, activity: Activity, autostart: bool, silent: bool) -> Self {
         let idle = activity == Activity::None;
         let toggle_text = match activity {
             Activity::Start => "正在启动服务…",
@@ -88,15 +91,17 @@ impl TrayView {
                 Phase::Stopping => "Aice · 正在停止本地服务…",
                 Phase::Error => "Aice · 本地服务异常",
                 Phase::Unconfigured => "Aice · 尚未配置",
-                Phase::Unknown => "Aice",
+                Phase::Unknown => "Aice 启动器",
             },
         };
         Self {
             toggle_text,
             toggle_enabled: idle && matches!(phase, Phase::Ready | Phase::Stopped | Phase::Error),
             restart_enabled: idle && phase == Phase::Ready,
-            autostart_enabled: idle,
-            quit_text: if activity == Activity::Quit { "正在退出…" } else { "退出 Aice（停止服务）" },
+            settings_enabled: idle,
+            autostart_checked: autostart,
+            silent_checked: silent,
+            quit_text: if activity == Activity::Quit { "正在退出…" } else { "退出启动器（停止服务）" },
             quit_enabled: idle,
             tooltip,
         }
@@ -109,15 +114,17 @@ struct TrayInner {
     exiting: bool,
     revision: u64,
     autostart: bool,
+    silent: bool,
 }
 
-/// 只有原生宿主持有菜单句柄；网页只能通过已有命令间接刷新状态，不能指定任意操作。
+/// 只有启动器进程持有托盘菜单句柄；主程序与网页只能通过已有命令间接刷新状态，不能指定任意操作。
 #[derive(Clone)]
 pub(crate) struct TrayState {
     app: AppHandle,
     toggle_item: MenuItem<Wry>,
     restart_item: MenuItem<Wry>,
     autostart_item: CheckMenuItem<Wry>,
+    silent_item: CheckMenuItem<Wry>,
     quit_item: MenuItem<Wry>,
     inner: Arc<Mutex<TrayInner>>,
 }
@@ -129,7 +136,12 @@ impl TrayState {
 
     fn view(&self) -> TrayView {
         let inner = self.lock_inner();
-        TrayView::compute(inner.phase, if inner.exiting { Activity::Quit } else { inner.activity })
+        TrayView::compute(
+            inner.phase,
+            if inner.exiting { Activity::Quit } else { inner.activity },
+            inner.autostart,
+            inner.silent,
+        )
     }
 
     pub(crate) fn revision(&self) -> u64 {
@@ -196,19 +208,47 @@ impl TrayState {
         self.render();
     }
 
-    fn set_autostart_checked(&self, enabled: bool) {
-        self.lock_inner().autostart = enabled;
+    fn sync_settings(&self, autostart: Option<bool>, silent: Option<bool>) {
+        let changed = {
+            let mut inner = self.lock_inner();
+            let mut changed = false;
+            if let Some(value) = autostart {
+                if inner.autostart != value {
+                    inner.autostart = value;
+                    changed = true;
+                }
+            }
+            if let Some(value) = silent {
+                if inner.silent != value {
+                    inner.silent = value;
+                    changed = true;
+                }
+            }
+            changed
+        };
+        if changed {
+            self.render();
+        }
+    }
+
+    fn set_settings(&self, autostart: bool, silent: bool) {
+        {
+            let mut inner = self.lock_inner();
+            inner.autostart = autostart;
+            inner.silent = silent;
+        }
         self.render();
     }
 
     fn render(&self) {
         let view = self.view();
-        let checked = self.lock_inner().autostart;
         let _ = self.toggle_item.set_text(view.toggle_text);
         let _ = self.toggle_item.set_enabled(view.toggle_enabled);
         let _ = self.restart_item.set_enabled(view.restart_enabled);
-        let _ = self.autostart_item.set_enabled(view.autostart_enabled);
-        let _ = self.autostart_item.set_checked(checked);
+        let _ = self.autostart_item.set_enabled(view.settings_enabled);
+        let _ = self.autostart_item.set_checked(view.autostart_checked);
+        let _ = self.silent_item.set_enabled(view.settings_enabled);
+        let _ = self.silent_item.set_checked(view.silent_checked);
         let _ = self.quit_item.set_text(view.quit_text);
         let _ = self.quit_item.set_enabled(view.quit_enabled);
         if let Some(tray) = self.app.tray_by_id(TRAY_ID) {
@@ -218,28 +258,32 @@ impl TrayState {
 }
 
 pub(crate) fn setup(app: &AppHandle) -> tauri::Result<()> {
-    let autostart = service::autostart_enabled().unwrap_or(false); // 未写入注册表即默认关闭。
-    let show_item = MenuItem::with_id(app, "show-window", "显示主窗口", true, None::<&str>)?;
+    let autostart = service::launcher_autostart_enabled().unwrap_or(false); // 未写入注册表即默认关闭。
+    let silent = app.try_state::<ServiceManager>().map(|manager| manager.silent_start()).unwrap_or(false); // 静默启动来自便携配置。
+    let open_main_item = MenuItem::with_id(app, "open-main", "打开主程序", true, None::<&str>)?;
+    let show_launcher_item = MenuItem::with_id(app, "show-launcher", "打开启动器", true, None::<&str>)?;
     let toggle_item = MenuItem::with_id(app, "toggle-service", "启动服务", false, None::<&str>)?;
     let restart_item = MenuItem::with_id(app, "restart-service", "重启本地服务", false, None::<&str>)?;
     let autostart_item = CheckMenuItem::with_id(app, "toggle-autostart", "开机自启", true, autostart, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, "quit-aice", "退出 Aice（停止服务）", true, None::<&str>)?;
-    let after_show = PredefinedMenuItem::separator(app)?;
-    let before_autostart = PredefinedMenuItem::separator(app)?;
+    let silent_item = CheckMenuItem::with_id(app, "toggle-silent", "静默启动", true, silent, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit-aice", "退出启动器（停止服务）", true, None::<&str>)?;
+    let after_window = PredefinedMenuItem::separator(app)?;
+    let after_service = PredefinedMenuItem::separator(app)?;
     let before_quit = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&show_item, &after_show, &toggle_item, &restart_item, &before_autostart, &autostart_item, &before_quit, &quit_item])?;
+    let menu = Menu::with_items(app, &[&open_main_item, &show_launcher_item, &after_window, &toggle_item, &restart_item, &after_service, &autostart_item, &silent_item, &before_quit, &quit_item])?;
     let state = TrayState {
         app: app.clone(),
         toggle_item,
         restart_item,
         autostart_item,
+        silent_item,
         quit_item,
-        inner: Arc::new(Mutex::new(TrayInner { phase: Phase::Unknown, activity: Activity::None, exiting: false, revision: 0, autostart })),
+        inner: Arc::new(Mutex::new(TrayInner { phase: Phase::Unknown, activity: Activity::None, exiting: false, revision: 0, autostart, silent })),
     };
     app.manage(state.clone());
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
-        .show_menu_on_left_click(false) // 左键直接显示主窗口，右键打开托盘菜单。
+        .show_menu_on_left_click(false) // 左键直接显示启动器窗口，右键打开托盘菜单。
         .tooltip(state.view().tooltip)
         .on_menu_event(on_menu_event)
         .on_tray_icon_event(on_tray_icon_event);
@@ -249,12 +293,18 @@ pub(crate) fn setup(app: &AppHandle) -> tauri::Result<()> {
     builder.build(app)?;
     state.render();
     refresh_status_async(app.clone());
+    start_sync_loop(app.clone());
     Ok(())
 }
 
 fn on_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
     match event.id.as_ref() {
-        "show-window" => show_main_window(app),
+        "open-main" => {
+            if let Err(error) = service::open_main_program() {
+                notify_error("无法打开主程序", &format!("{error}\n\n请确认 Aice 程序文件完整后重试。"));
+            }
+        }
+        "show-launcher" => crate::show_window(app, "launcher"),
         "toggle-service" => {
             let app = app.clone();
             tauri::async_runtime::spawn(async move { toggle_service(app).await });
@@ -264,6 +314,7 @@ fn on_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
             tauri::async_runtime::spawn(async move { restart_service(app).await });
         }
         "toggle-autostart" => toggle_autostart(app),
+        "toggle-silent" => toggle_silent(app),
         "quit-aice" => {
             let app = app.clone();
             tauri::async_runtime::spawn(async move { quit_application(app).await });
@@ -274,15 +325,7 @@ fn on_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
 
 fn on_tray_icon_event(tray: &tauri::tray::TrayIcon, event: TrayIconEvent) {
     if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
-        show_main_window(tray.app_handle());
-    }
-}
-
-fn show_main_window(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
+        crate::show_window(tray.app_handle(), "launcher");
     }
 }
 
@@ -295,6 +338,27 @@ fn refresh_status_async(app: AppHandle) {
         let manager = app.state::<ServiceManager>().inner().clone();
         if let Ok(status) = service::status_now(manager).await {
             tray.observe_status(revision, &status);
+        }
+    });
+}
+
+/// 定时同步托盘状态：主程序或外部脚本启停服务、修改启动器设置后，托盘在数秒内跟随刷新。
+fn start_sync_loop(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let _ = tauri::async_runtime::spawn_blocking(|| std::thread::sleep(SYNC_INTERVAL)).await;
+            let Some(tray) = app.try_state::<TrayState>().map(|state| state.inner().clone()) else {
+                return;
+            };
+            let Some(manager) = app.try_state::<ServiceManager>().map(|state| state.inner().clone()) else {
+                return;
+            };
+            let autostart = service::launcher_autostart_enabled().ok();
+            tray.sync_settings(autostart, Some(manager.silent_start()));
+            let revision = tray.revision();
+            if let Ok(status) = service::status_now(manager).await {
+                tray.observe_status(revision, &status);
+            }
         }
     });
 }
@@ -330,6 +394,33 @@ pub(crate) async fn status_for_frontend(app: &AppHandle, manager: ServiceManager
     result
 }
 
+/// 启动器启动后自动拉起本地服务：静默启动时窗口不可见也照常执行，已就绪或启动中不重复启动。
+pub(crate) async fn auto_start(app: AppHandle) {
+    let Some(tray) = app.try_state::<TrayState>().map(|state| state.inner().clone()) else {
+        return;
+    };
+    let manager = app.state::<ServiceManager>().inner().clone();
+    let Ok(status) = service::status_now(manager.clone()).await else {
+        return;
+    };
+    if !status.configured || !matches!(status.phase.as_str(), "stopped" | "error") {
+        return;
+    }
+    if !tray.try_begin(Activity::Start) {
+        return;
+    }
+    match service::start_now(manager).await {
+        Ok(status) => {
+            tray.finish(Activity::Start, Some(&status));
+            let _ = app.emit(SERVICE_CHANGED_EVENT, ());
+        }
+        Err(_) => {
+            tray.finish(Activity::Start, None);
+            refresh_status_async(app.clone());
+        }
+    }
+}
+
 async fn toggle_service(app: AppHandle) {
     let Some(tray) = app.try_state::<TrayState>().map(|state| state.inner().clone()) else {
         return;
@@ -362,7 +453,7 @@ async fn toggle_service(app: AppHandle) {
         Err(error) => {
             tray.finish(activity, None);
             refresh_status_async(app.clone());
-            notify_error("无法切换本地服务", &format!("{error}\n\nAice 仍在托盘运行，可从主窗口查看服务状态后重试。"));
+            notify_error("无法切换本地服务", &format!("{error}\n\nAice 启动器仍在托盘运行，可从启动器窗口查看服务状态后重试。"));
         }
     }
 }
@@ -389,7 +480,7 @@ async fn restart_service(app: AppHandle) {
         Err(error) => {
             tray.finish(Activity::Restart, None);
             refresh_status_async(app.clone());
-            notify_error("重启本地服务失败", &format!("{error}\n\nAice 仍在托盘运行，请稍后重试。"));
+            notify_error("重启本地服务失败", &format!("{error}\n\nAice 启动器仍在托盘运行，请稍后重试。"));
         }
     }
 }
@@ -426,7 +517,7 @@ async fn quit_application(app: AppHandle) {
         Err(error) => {
             tray.cancel_exit();
             refresh_status_async(app.clone());
-            notify_error("无法退出 Aice", &format!("退出前停止本地服务失败：\n{error}\n\nAice 未退出，仍在托盘运行。请稍后重试，或打开主窗口手动停止服务后再退出。"));
+            notify_error("无法退出 Aice 启动器", &format!("退出前停止本地服务失败：\n{error}\n\n启动器未退出，仍在托盘运行。请稍后重试，或打开启动器窗口手动停止服务后再退出。"));
         }
     }
 }
@@ -434,23 +525,51 @@ async fn quit_application(app: AppHandle) {
 fn toggle_autostart(app: &AppHandle) {
     let tray = app.try_state::<TrayState>().map(|state| state.inner().clone());
     let fallback = tray.as_ref().map(|state| state.lock_inner().autostart).unwrap_or(false);
-    let current = service::autostart_enabled().unwrap_or(fallback);
+    let current = service::launcher_autostart_enabled().unwrap_or(fallback);
     if let Err(error) = apply_autostart(app, !current) {
-        let actual = service::autostart_enabled().unwrap_or(current);
+        let actual = service::launcher_autostart_enabled().unwrap_or(current);
+        let silent = app.try_state::<ServiceManager>().map(|manager| manager.silent_start()).unwrap_or(false);
         if let Some(tray) = &tray {
-            tray.set_autostart_checked(actual);
+            tray.set_settings(actual, silent);
         }
         notify_error("无法修改开机自启", &format!("{error}\n\n当前设置未改变，请稍后重试。"));
     }
 }
 
-pub(crate) fn apply_autostart(app: &AppHandle, enabled: bool) -> Result<bool, String> {
-    let actual = service::write_autostart(enabled)?;
-    if let Some(tray) = app.try_state::<TrayState>() {
-        tray.set_autostart_checked(actual);
+fn toggle_silent(app: &AppHandle) {
+    let Some(manager) = app.try_state::<ServiceManager>().map(|state| state.inner().clone()) else {
+        return;
+    };
+    let current = manager.silent_start();
+    if let Err(error) = apply_silent_start(app, manager.clone(), !current) {
+        let autostart = service::launcher_autostart_enabled().unwrap_or(false);
+        if let Some(tray) = app.try_state::<TrayState>() {
+            tray.set_settings(autostart, manager.silent_start());
+        }
+        notify_error("无法修改静默启动", &format!("{error}\n\n当前设置未改变，请稍后重试。"));
     }
-    let _ = app.emit(AUTOSTART_CHANGED_EVENT, actual);
-    Ok(actual)
+}
+
+pub(crate) fn apply_autostart(app: &AppHandle, enabled: bool) -> Result<LauncherSettingsView, String> {
+    let actual = service::write_launcher_autostart(enabled)?;
+    let silent = app.try_state::<ServiceManager>().map(|manager| manager.silent_start()).unwrap_or(false);
+    let view = LauncherSettingsView { autostart: actual, silent_start: silent };
+    if let Some(tray) = app.try_state::<TrayState>() {
+        tray.set_settings(view.autostart, view.silent_start);
+    }
+    let _ = app.emit(SETTINGS_CHANGED_EVENT, view.clone());
+    Ok(view)
+}
+
+pub(crate) fn apply_silent_start(app: &AppHandle, manager: ServiceManager, enabled: bool) -> Result<LauncherSettingsView, String> {
+    manager.set_silent_start(enabled)?;
+    let autostart = service::launcher_autostart_enabled().unwrap_or(false);
+    let view = LauncherSettingsView { autostart, silent_start: enabled };
+    if let Some(tray) = app.try_state::<TrayState>() {
+        tray.set_settings(view.autostart, view.silent_start);
+    }
+    let _ = app.emit(SETTINGS_CHANGED_EVENT, view.clone());
+    Ok(view)
 }
 
 #[cfg(windows)]
@@ -482,26 +601,29 @@ mod tests {
 
     #[test]
     fn ready_menu_offers_stop_restart_autostart_and_quit() {
-        let view = TrayView::compute(Phase::Ready, Activity::None);
+        let view = TrayView::compute(Phase::Ready, Activity::None, true, false);
         assert_eq!(view.toggle_text, "停止服务");
         assert!(view.toggle_enabled);
         assert!(view.restart_enabled);
-        assert!(view.autostart_enabled);
+        assert!(view.settings_enabled);
+        assert!(view.autostart_checked);
+        assert!(!view.silent_checked);
         assert!(view.quit_enabled);
-        assert_eq!(view.quit_text, "退出 Aice（停止服务）");
+        assert_eq!(view.quit_text, "退出启动器（停止服务）");
         assert!(view.tooltip.contains("运行中"));
     }
 
     #[test]
     fn stopped_menu_offers_start_but_not_restart() {
-        let view = TrayView::compute(Phase::Stopped, Activity::None);
+        let view = TrayView::compute(Phase::Stopped, Activity::None, false, true);
         assert_eq!(view.toggle_text, "启动服务");
         assert!(view.toggle_enabled);
         assert!(!view.restart_enabled);
+        assert!(view.silent_checked);
         assert!(view.quit_enabled);
         assert!(view.tooltip.contains("已停止"));
 
-        let error = TrayView::compute(Phase::Error, Activity::None);
+        let error = TrayView::compute(Phase::Error, Activity::None, false, false);
         assert_eq!(error.toggle_text, "启动服务");
         assert!(error.toggle_enabled);
         assert!(!error.restart_enabled);
@@ -510,7 +632,7 @@ mod tests {
     #[test]
     fn transitional_or_unconfigured_phases_disable_service_actions() {
         for phase in [Phase::Unknown, Phase::Unconfigured, Phase::Starting, Phase::Stopping] {
-            let view = TrayView::compute(phase, Activity::None);
+            let view = TrayView::compute(phase, Activity::None, true, true);
             assert!(!view.toggle_enabled, "{phase:?}");
             assert!(!view.restart_enabled, "{phase:?}");
             assert!(view.quit_enabled, "{phase:?}");
@@ -525,15 +647,15 @@ mod tests {
             (Activity::Restart, "正在重启服务…"),
             (Activity::Quit, "服务停止中…"),
         ] {
-            let view = TrayView::compute(Phase::Ready, activity);
+            let view = TrayView::compute(Phase::Ready, activity, false, false);
             assert_eq!(view.toggle_text, label);
             assert!(!view.toggle_enabled);
             assert!(!view.restart_enabled);
-            assert!(!view.autostart_enabled);
+            assert!(!view.settings_enabled);
             assert!(!view.quit_enabled);
             assert!(view.tooltip.starts_with("Aice · 正在"));
         }
-        assert_eq!(TrayView::compute(Phase::Ready, Activity::Quit).quit_text, "正在退出…");
+        assert_eq!(TrayView::compute(Phase::Ready, Activity::Quit, false, false).quit_text, "正在退出…");
     }
 
     #[test]

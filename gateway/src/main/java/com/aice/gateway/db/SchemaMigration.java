@@ -58,6 +58,7 @@ public class SchemaMigration { // 只执行可重复的增列迁移，不删除�
                 for (Column column : COLUMNS) { // 逐列执行幂等检查
                     addColumnIfMissing(jdbc, column); // 旧库补列，新库跳过
                 } // 结束增列循环
+                migrateApprovalActors(jdbc); // 历史审批日志按暂存记录回填接入工具来源
                 return initialized; // 保持框架数据库初始化完成信号
             } // 结束幂等升级方法
         }; // 返回框架管理的初始化器
@@ -69,6 +70,27 @@ public class SchemaMigration { // 只执行可重复的增列迁移，不删除�
             jdbc.execute("ALTER TABLE query_log ADD COLUMN citations_json TEXT NOT NULL DEFAULT '[]'"); // 为历史记录提供空引用默认值
         } // 结束判断
     } // 结束旧版引用列迁移
+
+    private static void migrateApprovalActors(JdbcTemplate jdbc) { // 历史审批日志不再统一记为人工，而是归属提交该变更的接入工具
+        List<Map<String, Object>> rows = jdbc.queryForList("SELECT id,user_id,target,commit_hash,created_at FROM change_log WHERE type='APPROVE' AND actor_type='HUMAN' AND actor='人工'");
+        for (Map<String, Object> row : rows) {
+            String commit = row.get("commit_hash") == null ? "" : String.valueOf(row.get("commit_hash"));
+            List<Map<String, Object>> matches;
+            if (!commit.isBlank() && !"null".equals(commit)) { // 已提交记录按提交号与目标精确匹配
+                matches = jdbc.queryForList("SELECT COALESCE(NULLIF(t.name,''), NULLIF(k.name,'')) AS name FROM staged_ingest s JOIN api_key k ON k.id=s.key_id LEFT JOIN tool t ON t.id=k.tool_id WHERE s.user_id=? AND s.commit_hash=? AND s.target_path=? LIMIT 1", row.get("user_id"), commit, row.get("target"));
+            } else { // 拒绝记录没有提交号，按目标与拒绝时间最近匹配
+                matches = jdbc.queryForList("SELECT COALESCE(NULLIF(t.name,''), NULLIF(k.name,'')) AS name FROM staged_ingest s JOIN api_key k ON k.id=s.key_id LEFT JOIN tool t ON t.id=k.tool_id WHERE s.user_id=? AND s.target_path=? AND s.status='REJECTED' ORDER BY abs(julianday(s.updated_at)-julianday(?)) LIMIT 1", row.get("user_id"), row.get("target"), row.get("created_at"));
+            }
+            if (matches.isEmpty()) {
+                continue;
+            }
+            Object name = matches.getFirst().get("name");
+            if (name == null || String.valueOf(name).isBlank()) {
+                continue;
+            }
+            jdbc.update("UPDATE change_log SET actor_type='AI', actor=? WHERE id=?", String.valueOf(name), row.get("id"));
+        }
+    }
 
     private static void addColumnIfMissing(JdbcTemplate jdbc, Column column) { // 单列幂等升级
         boolean found = tables(jdbc, column.table()).stream().anyMatch(row -> column.name().equals(row.get("name"))); // 读取真实列名

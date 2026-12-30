@@ -61,16 +61,27 @@ public class SystemService {
 
     public Map<String, Object> overview(long userId, int days) {
         int window = days == 7 || days == 30 ? days : 14;
+        String since = "-" + window + " days";
         Map<String, Object> stats = documents.stats(userId, "all");
         Map<String, Object> result = new LinkedHashMap<>();
         Map<String, Object> kpi = new LinkedHashMap<>();
+        kpi.put("callsToday", count("SELECT COUNT(*) FROM tool_call WHERE user_id=? AND date(created_at)=date('now')", userId));
         kpi.put("chatToday", count("SELECT COUNT(*) FROM query_log WHERE user_id=? AND operation='chat' AND date(created_at)=date('now')", userId));
         kpi.put("docs", stats.get("docs"));
         kpi.put("chunks", stats.get("chunks"));
         kpi.put("pending", count("SELECT COUNT(*) FROM staged_ingest WHERE user_id=? AND status='STAGED'", userId));
         result.put("kpi", kpi);
-        result.put("trend", jdbc.queryForList("SELECT substr(created_at,1,10) AS date, COUNT(*) AS count FROM query_log WHERE user_id=? AND operation='chat' AND julianday(created_at)>=julianday('now', ?) GROUP BY substr(created_at,1,10) ORDER BY date", userId, "-" + window + " days"));
+        List<Map<String, Object>> chatTrend = jdbc.queryForList("SELECT substr(created_at,1,10) AS date, COUNT(*) AS count FROM query_log WHERE user_id=? AND operation='chat' AND julianday(created_at)>=julianday('now', ?) GROUP BY substr(created_at,1,10) ORDER BY date", userId, since);
+        Map<String, Object> trends = new LinkedHashMap<>();
+        trends.put("calls", jdbc.queryForList("SELECT substr(created_at,1,10) AS date, COUNT(*) AS count FROM tool_call WHERE user_id=? AND julianday(created_at)>=julianday('now', ?) GROUP BY substr(created_at,1,10) ORDER BY date", userId, since));
+        trends.put("chat", chatTrend);
+        trends.put("docs", jdbc.queryForList("SELECT substr(updated_at,1,10) AS date, COUNT(*) AS count FROM document_meta WHERE user_id=? AND julianday(updated_at)>=julianday('now', ?) GROUP BY substr(updated_at,1,10) ORDER BY date", userId, since));
+        trends.put("chunks", jdbc.queryForList("SELECT substr(updated_at,1,10) AS date, COALESCE(SUM(chunk_count),0) AS count FROM document_meta WHERE user_id=? AND julianday(updated_at)>=julianday('now', ?) GROUP BY substr(updated_at,1,10) ORDER BY date", userId, since));
+        trends.put("approvals", jdbc.queryForList("SELECT substr(created_at,1,10) AS date, COUNT(*) AS count FROM staged_ingest WHERE user_id=? AND julianday(created_at)>=julianday('now', ?) GROUP BY substr(created_at,1,10) ORDER BY date", userId, since));
+        result.put("trend", chatTrend);
+        result.put("trends", trends);
         result.put("spaces", jdbc.queryForList("SELECT space AS id, COUNT(*) AS docs, COALESCE(SUM(chunk_count),0) AS chunks FROM document_meta WHERE user_id=? GROUP BY space ORDER BY space", userId));
+        result.put("folders", jdbc.queryForList("SELECT CASE WHEN instr(path,'/')>0 THEN substr(path,1,instr(path,'/')-1) ELSE '根目录' END AS name, COUNT(*) AS docs, COALESCE(SUM(chunk_count),0) AS chunks FROM document_meta WHERE user_id=? GROUP BY name ORDER BY chunks DESC, name", userId));
         result.put("storage", storage());
         result.put("latestCommit", git.latest());
         result.put("syncAt", scalar("SELECT MAX(updated_at) FROM change_log WHERE user_id=?", userId));

@@ -3,6 +3,28 @@ param([switch]$UseDocker, [switch]$Stop, [switch]$InstallDependencies, [string]$
 Set-StrictMode -Version Latest # 提前暴露缺失字段与未初始化变量。
 $ErrorActionPreference = 'Stop' # 任何关键步骤失败立即停止启动流程。
 $projectRoot = $PSScriptRoot # 始终以脚本所在仓库根目录定位文件。
+$scriptStartedMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() # 脚本开始执行的 UTC 毫秒时间戳，用于启动耗时分析。
+$timingEnabled = $false # 仅本地启动流程启用阶段计时，停止与容器模式不记录。
+$timingMarks = [ordered]@{} # 按执行顺序保存各阶段时间戳。
+function Set-TimingMark([string]$Name) { # 记录一个启动阶段的时间戳并增量落盘，供启动页实时显示真实耗时。
+    if ($script:timingEnabled) { $script:timingMarks[$Name] = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); Save-TimingRecord 'running' }
+} # 结束阶段计时。
+function Save-TimingRecord([string]$Outcome) { # 将各阶段耗时写入运行日志，写入失败不影响启动流程。
+    if (-not $script:timingEnabled) { return }
+    try {
+        $logDirectory = Join-Path $runtimeRoot 'logs'
+        $null = New-Item -ItemType Directory -Path $logDirectory -Force
+        $started = [long]$script:timingMarks['scriptStart']
+        $finished = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        $marks = @()
+        foreach ($name in $script:timingMarks.Keys) { $marks += [ordered]@{ name = $name; at = [long]$script:timingMarks[$name]; offsetMs = ([long]$script:timingMarks[$name] - $started) } }
+        $record = [ordered]@{ version = 1; outcome = $Outcome; script = [ordered]@{ startedAt = $started; finishedAt = $finished; durationMs = ($finished - $started); marks = $marks } }
+        $target = Join-Path $logDirectory 'startup-timing.json'
+        $temp = $target + '.tmp'
+        [IO.File]::WriteAllText($temp, ($record | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
+        Move-Item -LiteralPath $temp -Destination $target -Force
+    } catch { } # 计时记录失败不能影响服务启动。
+} # 结束阶段计时保存。
 function Resolve-ProjectPath([string]$Value) { # 相对路径统一相对于项目根目录，避免调用位置改变含义。
     if (-not [IO.Path]::IsPathRooted($Value)) { $Value = Join-Path $projectRoot $Value } # 不依赖当前终端目录。
     $full = [IO.Path]::GetFullPath($Value); $root = [IO.Path]::GetPathRoot($full) # 保留磁盘根或共享根末尾的分隔符。
@@ -91,8 +113,8 @@ function Initialize-LocalPaths { # 启动在环境加载后调用，停止只使
     Set-ChildEnvironment 'AICE_HOME' $appHome # 向后端子服务及后续桌面子进程传递同一应用数据根。
 } # 结束本地路径初始化。
 function Initialize-LocalEnvironment { # 在任何本地依赖创建、安装或打包前设置运行临时环境。
-    foreach ($folder in @('gateway', 'gateway/app.db', 'index', 'index/fts.db', 'index/chroma', 'index/embeddings.db', 'model-cache', 'model-cache/fastembed', 'model-cache/huggingface', 'logs', 'tmp', 'tmp/java', 'python-cache')) { Assert-AppPath (Join-Path $runtimeRoot $folder) '运行数据路径' } # 创建之前拒绝已有数据子路径中的链接逃逸。
-    foreach ($folder in @('gateway', 'index', 'model-cache', 'logs', 'tmp', 'tmp/java', 'python-cache')) { $null = New-Item -ItemType Directory -Path (Join-Path $runtimeRoot $folder) -Force } # 提前创建应用专属运行目录。
+    foreach ($folder in @('gateway', 'gateway/app.db', 'index', 'index/fts.db', 'index/chroma', 'index/embeddings.db', 'model-cache', 'model-cache/fastembed', 'model-cache/huggingface', 'logs', 'tmp', 'tmp/java', 'python-cache', 'java-cds')) { Assert-AppPath (Join-Path $runtimeRoot $folder) '运行数据路径' } # 创建之前拒绝已有数据子路径中的链接逃逸。
+    foreach ($folder in @('gateway', 'index', 'model-cache', 'logs', 'tmp', 'tmp/java', 'python-cache', 'java-cds')) { $null = New-Item -ItemType Directory -Path (Join-Path $runtimeRoot $folder) -Force } # 提前创建应用专属运行目录。
     foreach ($name in @('TEMP', 'TMP', 'TMPDIR')) { Set-ChildEnvironment $name (Join-Path $runtimeRoot 'tmp') } # 所有子进程共享应用运行临时目录。
     Set-ChildEnvironment 'PYTHONPYCACHEPREFIX' (Join-Path $runtimeRoot 'python-cache') # 阻止基础解释器库目录写入字节码。
     Set-ChildEnvironment 'PYTHONPATH' (Join-Path $projectRoot '.venv/Lib/site-packages') # 基础解释器仍从项目虚拟环境加载依赖，避免虚拟环境目录的完整性标签限制。
@@ -143,8 +165,11 @@ function Get-PythonExecutables { # Windows 虚拟环境启动器可能由基础�
     } # 结束虚拟环境配置读取。
     return $paths # 实际路径仍须与系统命令、启动时间及父子关系同时匹配。
 } # 结束解释器路径列表读取。
-function Get-ProcessRecord([string]$Kind, $Process) { # 写入系统报告的实际身份，不假定启动路径等于可执行路径。
-    $info = Get-CimInstance Win32_Process -Filter "ProcessId = $($Process.Id)" # 查询由本次启动句柄标识的进程。
+function Get-ProcessSnapshot { # 一次 CIM 查询读取全部进程身份，供记录与写入前核验共用，避免多次查询拖慢启动。
+    return @(Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, Name, ExecutablePath, CommandLine) # 字段与停止核验保持一致。
+} # 结束进程快照。
+function Get-ProcessRecord([string]$Kind, $Process, $Snapshot) { # 写入系统报告的实际身份，不假定启动路径等于可执行路径。
+    $info = @($Snapshot | Where-Object { [int]$_.ProcessId -eq [int]$Process.Id }) | Select-Object -First 1 # 从共享快照取由本次启动句柄标识的进程。
     if ($null -eq $info -or [string]::IsNullOrWhiteSpace($info.CommandLine) -or [string]::IsNullOrWhiteSpace($info.ExecutablePath)) { throw '无法读取新建进程身份，启动中止。' } # 身份不完整时不写入不可靠状态。
     return [ordered]@{ kind = $Kind; pid = $Process.Id; startedUtc = $Process.StartTime.ToUniversalTime().ToString('o'); executable = [string]$info.ExecutablePath; marker = $(if ($Kind -eq 'gateway') { $jarPath } else { $venvPython }); commandLine = [string]$info.CommandLine } # 只记录启动命令，无环境及凭证。
 } # 结束新建进程身份记录。
@@ -157,10 +182,10 @@ function Test-ProcessExists([int]$Id) { # 区分“进程已经退出”与“�
     if ($listening.Count -gt 0) { return $true } # 同一编号仍在监听，说明进程实际存活。
     return $false # 进程对象与监听表都无法证明其存在，才允许清理记录。
 } # 结束进程存在性判定。
-function Resolve-OwnedProcess($Record) { # 停止前同时检查固定路径、进程标识与创建时间。
+function Resolve-OwnedProcess($Record, $Snapshot = $null) { # 停止前同时检查固定路径、进程标识与创建时间。
     foreach ($field in @('kind', 'pid', 'startedUtc', 'executable', 'marker', 'commandLine')) { if ($null -eq $Record.PSObject.Properties[$field]) { throw '进程记录缺少身份字段，拒绝停止；请人工核实旧记录。' } } # 旧记录不猜测升级。
     if ($Record.kind -notin @('gateway', 'capability')) { throw '进程记录类型不合法，拒绝停止。' } # 不允许记录扩展为任意命令。
-    if ($null -ne $Record.PSObject.Properties['children']) { foreach ($child in @($Record.children)) { Resolve-OwnedProcess ([pscustomobject]$child) } } # 启动器已退出时也核验并回收被记录的实际解释器。
+    if ($null -ne $Record.PSObject.Properties['children']) { foreach ($child in @($Record.children)) { Resolve-OwnedProcess ([pscustomobject]$child) $Snapshot } } # 启动器已退出时也核验并回收被记录的实际解释器。
     $expected = if ($Record.kind -eq 'gateway') { $jarPath } else { $venvPython } # 固定项目路径由脚本重新计算。
     if (-not [string]::Equals([string]$Record.marker, $expected, [StringComparison]::OrdinalIgnoreCase)) { throw '进程记录不属于当前项目，拒绝停止。' } # 防止复制其他项目的状态文件。
     $candidate = Get-Process -Id ([int]$Record.pid) -ErrorAction SilentlyContinue # 已退出的旧进程无需处理。
@@ -169,7 +194,7 @@ function Resolve-OwnedProcess($Record) { # 停止前同时检查固定路径、�
         return $null # 进程确实已经退出，允许调用方清理失效记录。
     } # 结束进程缺失分支。
     if ($candidate.StartTime.ToUniversalTime().ToString('o') -ne [string]$Record.startedUtc) { throw '进程编号已经复用，拒绝停止并保留记录。' } # 绝不只凭 PID 终止进程。
-    $info = Get-CimInstance Win32_Process -Filter "ProcessId = $($candidate.Id)" # 获取操作系统提供的实际命令与可执行路径。
+    $info = if ($null -ne $Snapshot) { @($Snapshot | Where-Object { [int]$_.ProcessId -eq [int]$candidate.Id }) | Select-Object -First 1 } else { Get-CimInstance Win32_Process -Filter "ProcessId = $($candidate.Id)" } # 启动阶段复用同一快照，停止阶段仍实时查询。
     if ($null -eq $info -or [string]::IsNullOrWhiteSpace($info.CommandLine) -or [string]::IsNullOrWhiteSpace($info.ExecutablePath)) { throw '无法核实进程命令，拒绝停止。' } # 缺少证据时不猜测身份。
     if (-not [string]::Equals([string]$info.ExecutablePath, [string]$Record.executable, [StringComparison]::OrdinalIgnoreCase)) { throw '进程可执行路径不匹配，拒绝停止。' } # 记录路径必须与实际进程一致。
     if ($Record.kind -eq 'gateway') { # Java 命令必须指向当前项目的固定产物。
@@ -206,15 +231,23 @@ function Assert-FreePort([int]$Port) { # 在构建前确认不会启动到其他
     $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $Port) # 检测与实际服务相同的回环地址。
     try { $listener.Start() } catch { throw "本机端口 $Port 已占用；请先确认原服务并停止，脚本不会接管它。" } finally { $listener.Stop() } # 立即释放检查用套接字。
 } # 结束端口预检。
-function Wait-LocalHealth([string]$Uri, $Process) { # 对单个服务最多等待六十秒。
-    $deadline = [DateTime]::UtcNow.AddSeconds($(if ($DesktopMode) { 45 } else { 60 })) # 桌面两阶段合计保留清理余量，外层启动上限120秒。
-    while ([DateTime]::UtcNow -lt $deadline) { # 仅在限定窗口内重试。
-        $Process.Refresh(); if ($Process.HasExited) { throw '新服务已退出，请查看 runtime/logs 中对应日志。' } # 进程提前退出立即报告。
-        try { $reply = Invoke-RestMethod -Uri $Uri -TimeoutSec 2; if ($reply.status -eq 'ok') { return } } catch { } # 仅接受实际健康响应。
-        Start-Sleep -Seconds 1 # 每秒重试，不忙循环。
+function Wait-BothHealth([string]$CapabilityUri, $CapabilityProcess, [string]$GatewayUri, $GatewayProcess) { # 同一循环同时探测两个健康端点，各自记录真实就绪时刻。
+    $deadline = [DateTime]::UtcNow.AddSeconds($(if ($DesktopMode) { 45 } else { 60 })) # 双服务共享同一启动期限。
+    $capabilityReady = $false # 能力层健康标记。
+    $gatewayReady = $false # 网关健康标记。
+    while (-not ($capabilityReady -and $gatewayReady)) { # 双健康门控：两个都健康才结束等待。
+        if ([DateTime]::UtcNow -ge $deadline) { throw '服务六十秒内未就绪，请查看 runtime/logs；本次新建进程将被回收。' } # 超时统一报错，不泄漏响应内容。
+        if (-not $capabilityReady) { # 已就绪的端点不再重复探测。
+            $CapabilityProcess.Refresh(); if ($CapabilityProcess.HasExited) { throw '新服务已退出，请查看 runtime/logs 中对应日志。' } # 进程提前退出立即报告。
+            try { $reply = Invoke-RestMethod -Uri $CapabilityUri -TimeoutSec 1; if ($reply.status -eq 'ok') { $capabilityReady = $true; Set-TimingMark 'capabilityHealthy' } } catch { } # 仅接受实际健康响应，短超时避免单次等待拖长。
+        } # 结束能力层探测。
+        if (-not $gatewayReady) { # 网关独立探测，不等待能力层先完成。
+            $GatewayProcess.Refresh(); if ($GatewayProcess.HasExited) { throw '新服务已退出，请查看 runtime/logs 中对应日志。' } # 进程提前退出立即报告。
+            try { $reply = Invoke-RestMethod -Uri $GatewayUri -TimeoutSec 1; if ($reply.status -eq 'ok') { $gatewayReady = $true; Set-TimingMark 'gatewayHealthy' } } catch { } # 仅接受实际健康响应，短超时避免单次等待拖长。
+        } # 结束网关探测。
+        if (-not ($capabilityReady -and $gatewayReady)) { Start-Sleep -Milliseconds 150 } # 150 毫秒轮询，缩短就绪判定延迟。
     } # 结束限时探活。
-    throw '服务六十秒内未就绪，请查看 runtime/logs；本次新建进程将被回收。' # 不把 HTTP 响应内容或密钥写入异常。
-} # 结束健康轮询。
+} # 结束双端点健康轮询。
 try { # 无论成功失败，都恢复调用者环境。
     $pythonExecutables = @(Get-PythonExecutables) # 停止也能独立读取允许的真实解释器路径。
     if ($Stop -and -not $UseDocker) { Initialize-LocalPaths; Stop-LocalServices; return } # 本地停止只从当前环境或显式运行参数定位状态，不读取配置。
@@ -232,8 +265,11 @@ try { # 无论成功失败，都恢复调用者环境。
         } finally { Pop-Location } # 恢复调用者所在目录。
         return # 容器模式不进入本地启动分支。
     } # 结束容器分支。
+    $timingEnabled = $true # 以下进入本地启动流程，开始记录各阶段耗时。
+    $timingMarks = [ordered]@{ scriptStart = $scriptStartedMs; envLoaded = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
     Resolve-GatewayPort # 端口设置在本地启动前统一校验，不改变容器端口。
     Initialize-LocalPaths # 容器提前返回，只有本地启动应用便携根约束。
+    Set-TimingMark 'pathsReady'
     if (Test-Path -LiteralPath $statePath) { # 失效记录自动清理，仍存活的记录保留给用户核对。
         $stale = $true # 只有全部记录进程都已退出才视为过期。
         try { # 损坏或不可解析的记录不自动删除。
@@ -259,8 +295,10 @@ try { # 无论成功失败，都恢复调用者环境。
     }
     Assert-FreePort 8000; Assert-FreePort $gatewayPort # 内部端口固定8000，外部端口读取界面保存的配置。
     if (-not (Test-Path -LiteralPath (Join-Path $vaultRoot '.git'))) { throw '正文目录缺少独立 Git 仓库标记；请先准备原仓库，本脚本不自动初始化或提交。' } # 同时支持普通仓库目录与工作树标记文件。
+    Set-TimingMark 'prechecksDone'
     Initialize-LocalEnvironment # 依赖创建、安装、编译及版本探测前配置临时目录和字节码缓存。
     $null = Get-Command git -ErrorAction Stop # 网关审批需要系统已安装的 Git。
+    Set-TimingMark 'runtimePrepared'
     if ($env:JAVA_HOME) { # 优先使用用户明确选择的 JDK。
         $javaExe = Join-Path $env:JAVA_HOME 'bin/java.exe'; $javacExe = Join-Path $env:JAVA_HOME 'bin/javac.exe' # Java 与编译器必须来自同一个 JDK。
         if (-not (Test-Path -LiteralPath $javaExe) -or -not (Test-Path -LiteralPath $javacExe)) { throw 'JAVA_HOME 必须指向包含 java 和 javac 的 JDK。' } # 不悄悄忽略错误的 JAVA_HOME。
@@ -268,6 +306,7 @@ try { # 无论成功失败，都恢复调用者环境。
         $javacExe = (Get-Command javac -ErrorAction Stop).Source; $jdkRoot = Split-Path (Split-Path $javacExe -Parent) -Parent # 避免 Maven 使用另一套运行时。
         $javaExe = Join-Path $jdkRoot 'bin/java.exe'; Set-ChildEnvironment 'JAVA_HOME' $jdkRoot # 仅为本次构建和子进程设置 JDK。
     } # 结束 JDK 选择。
+    Set-TimingMark 'javaChecked'
     $javaRunExe = Join-Path (Split-Path -Parent $javaExe) 'javaw.exe' # 无控制台入口用于后台启动，避免弹出命令行黑窗口。
     if (-not (Test-Path -LiteralPath $javaRunExe -PathType Leaf)) { $javaRunExe = $javaExe } # 精简运行时缺少 javaw 时退回标准入口。
     $javaVersion = (& $javacExe -version | Out-String) # 通过编译器标准输出检查 JDK，避免旧版 PowerShell 把 Java 标准错误版本信息当异常。
@@ -283,23 +322,27 @@ try { # 无论成功失败，都恢复调用者环境。
     } # 结束首次环境初始化。
     & $venvPython -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 11) else 1)' # 已有虚拟环境也必须使用 Python 三点一一。
     if ($LASTEXITCODE -ne 0) { throw '现有虚拟环境不是 Python 3.11，请人工确认并重建项目虚拟环境。' } # 不向错误版本环境安装依赖。
+    Set-TimingMark 'pythonChecked'
     & $venvPython -c 'import importlib.util, sys; sys.exit(0 if all(importlib.util.find_spec(m) is not None for m in sys.argv[1:]) else 1)' fastapi uvicorn pydantic yaml httpx chromadb fastembed bcrypt # 仅探测模块是否存在，避免旧版原生命令引号差异，不触发模型或本地服务。
     $missingDependencies = $LASTEXITCODE -ne 0 # 缺模块自动补齐；损坏安装可用显式依赖开关修复。
     if ($InstallDependencies -or $missingDependencies) { # 显式开关还可重新对齐固定依赖版本。
         & $venvPython -m pip install -r (Join-Path $projectRoot 'capability/requirements.txt') # 仅调用虚拟环境里的 pip。
         if ($LASTEXITCODE -ne 0) { throw '项目依赖安装失败，请检查包源和网络后重试。' } # 不启动不完整服务。
     } # 结束依赖安装。
+    Set-TimingMark 'dependenciesReady'
     if (-not $SkipBuild) { # 桌面只运行随项目提供的已打包后端，不在每次启动重复编译。
         & $maven -B -f (Join-Path $projectRoot 'gateway/pom.xml') '-DskipTests' package # 手工脚本模式仍可按原规则打包。
         if ($LASTEXITCODE -ne 0) { throw '网关打包失败，未启动任何服务器。' } # 不使用过期产物掩盖构建失败。
     } # 结束可选构建。
     if (-not (Test-Path -LiteralPath $jarPath)) { throw '缺少已打包网关，请先完成项目构建。' } # 不下载或执行任意替代程序。
+    Set-TimingMark 'jarReady'
     if ($DesktopMode) { # 原生向导必须先安全创建管理员再启动服务。
         $database = Join-Path $runtimeRoot 'gateway/app.db'; $username = if ($env:AICE_ADMIN_USERNAME) { $env:AICE_ADMIN_USERNAME } else { 'admin' } # 只读取固定业务库和预置账号。
         if (-not (Test-Path -LiteralPath $database -PathType Leaf)) { throw '管理员尚未初始化，请先完成桌面首次启动向导。' } # 不在PowerShell命令行拼接SQL或密码。
         Set-ChildEnvironment 'AICE_ADMIN_PASSWORD' '' # 桌面模式强制禁止明文预置密码，实际用户存在性由BootstrapUser查库复核。
         if (-not $username) { throw '管理员配置不完整，请核对首次向导结果。' } # 空账号不能退回默认并创建其他用户。
     } # 结束图形初始化前置检查。
+    Set-TimingMark 'desktopReady'
     Set-ChildEnvironment 'AICE_VAULT_PATH' $vaultRoot # 两服务使用用户明确选择的同一正文路径。
     Set-ChildEnvironment 'AICE_DB_PATH' (Join-Path $runtimeRoot 'gateway/app.db') # 业务库独立于派生索引。
     Set-ChildEnvironment 'AICE_INDEX_PATH' (Join-Path $runtimeRoot 'index/fts.db') # 全文索引放在可重建目录。
@@ -308,29 +351,61 @@ try { # 无论成功失败，都恢复调用者环境。
     Set-ChildEnvironment 'AICE_CAPABILITY_URL' 'http://127.0.0.1:8000' # 本地服务间调用只走回环地址。
     Set-ChildEnvironment 'SERVER_ADDRESS' '127.0.0.1' # 本地 Java 也只监听本机。
     Set-ChildEnvironment 'SERVER_PORT' ([string]$gatewayPort) # Spring实际监听端口与桌面选择一致。
+    $javaCdsDirectory = Join-Path $runtimeRoot 'java-cds' # 网关类共享归档缓存目录，属于可重建派生数据。
+    $javaCdsArchive = Join-Path $javaCdsDirectory 'gateway.jsa' # 动态 AppCDS 归档文件。
+    $javaCdsStamp = Join-Path $javaCdsDirectory 'gateway.stamp' # 记录生成归档时的 JDK 与 jar 指纹。
+    $jarInfo = Get-Item -LiteralPath $jarPath # 读取网关产物元数据用于判断归档是否过期。
+    $javaCdsExpected = ([IO.Path]::GetFullPath($javaExe) + '|' + $jarInfo.Length + '|' + $jarInfo.LastWriteTimeUtc.Ticks) # JDK 或 jar 变化后归档失效。
+    $javaCdsCurrent = if (Test-Path -LiteralPath $javaCdsStamp) { [string](Get-Content -LiteralPath $javaCdsStamp -Raw -ErrorAction SilentlyContinue) } else { '' } # 读取现有归档指纹。
+    if (-not (Test-Path -LiteralPath $javaCdsArchive) -or $javaCdsCurrent.Trim() -ne $javaCdsExpected) { # 归档缺失或过期时训练生成一次，后续启动直接复用。
+        Remove-Item -LiteralPath $javaCdsArchive -Force -ErrorAction SilentlyContinue # 清掉过期归档。
+        Remove-Item -LiteralPath $javaCdsStamp -Force -ErrorAction SilentlyContinue # 清掉过期指纹。
+        $cdsTemp = $javaCdsArchive + '.tmp' # 训练先写临时归档，成功后替换。
+        Remove-Item -LiteralPath $cdsTemp -Force -ErrorAction SilentlyContinue # 清理上次失败残留。
+        $cdsArguments = @(('"-XX:ArchiveClassesAtExit=' + $cdsTemp + '"'), '-Xms64m', '-Xmx256m', '-Dspring.jmx.enabled=false', '-Dspring.main.banner-mode=off', '-Daice.cds.training=true', '-jar', ('"' + $jarPath + '"'), '--server.port=0') # 训练运行使用随机端口并在就绪后正常退出以写出归档。
+        try {
+            $cdsProcess = Start-Process -FilePath $javaExe -ArgumentList $cdsArguments -WorkingDirectory (Join-Path $projectRoot 'gateway') -RedirectStandardOutput (Join-Path $runtimeRoot 'logs/gateway-cds.stdout.log') -RedirectStandardError (Join-Path $runtimeRoot 'logs/gateway-cds.stderr.log') -WindowStyle Hidden -PassThru # 训练输出独立记录，不影响正式网关日志。
+            $null = $cdsProcess.Handle # 先缓存进程句柄，WaitForExit 后才能可靠读取退出码。
+            $cdsExited = $cdsProcess.WaitForExit(45000) # 最多等待四十五秒，避免训练挂起拖住启动。
+            if ($cdsExited -and $cdsProcess.ExitCode -eq 0 -and (Test-Path -LiteralPath $cdsTemp) -and ((Get-Item -LiteralPath $cdsTemp).Length -gt 1048576)) { # 只有正常退出并产出完整归档才算成功。
+                Move-Item -LiteralPath $cdsTemp -Destination $javaCdsArchive -Force # 发布归档。
+                [IO.File]::WriteAllText($javaCdsStamp, $javaCdsExpected, [Text.UTF8Encoding]::new($false)) # 记录指纹，JDK 或 jar 变化后重新训练。
+            } else { # 训练失败或超时只跳过加速，不影响正式启动。
+                if (-not $cdsProcess.HasExited) { try { $cdsProcess.Kill() } catch { } } # 回收本次训练进程。
+                Remove-Item -LiteralPath $cdsTemp -Force -ErrorAction SilentlyContinue # 删除不完整归档。
+            } # 结束训练结果判断。
+        } catch { Remove-Item -LiteralPath $cdsTemp -Force -ErrorAction SilentlyContinue } # 归档生成失败只跳过加速。
+    } # 结束归档准备。
     $pythonExecutables = @(Get-PythonExecutables) # 首次创建虚拟环境后重新读取基础解释器身份。
-    $pythonProcess = Start-Process -FilePath $servicePythonWindowless -ArgumentList @('-m', 'uvicorn', 'aice.main:app', '--host', '127.0.0.1', '--port', '8000') -WorkingDirectory (Join-Path $projectRoot 'capability') -RedirectStandardOutput (Join-Path $runtimeRoot 'logs/capability.stdout.log') -RedirectStandardError (Join-Path $runtimeRoot 'logs/capability.stderr.log') -WindowStyle Hidden -PassThru # 使用无控制台入口隐藏启动能力服务并分离标准输出与错误日志。
+    $javaTemp = Join-Path $runtimeRoot 'tmp/java' # Java 与本地共享临时目录分开，专供虚拟机和 SQLite 解包。
+    $javaArguments = @('-XX:-UsePerfData', '-Xms64m', '-Xmx256m', '-Dspring.jmx.enabled=false', '-Dspring.main.banner-mode=off', ('"-Djava.io.tmpdir=' + $javaTemp + '"'), ('"-Dorg.sqlite.tmpdir=' + $javaTemp + '"')) # 固定小堆并关闭无用启动项，不改变稳态性能。
+    if (Test-Path -LiteralPath $javaCdsArchive) { $javaArguments += ('"-XX:SharedArchiveFile=' + $javaCdsArchive + '"') } # 归档存在时启用 AppCDS 加速类加载。
+    $javaArguments += @('-jar', ('"' + $jarPath + '"')) # 产物仍紧跟在执行参数后。
+    $javaProcess = Start-Process -FilePath $javaRunExe -ArgumentList $javaArguments -WorkingDirectory (Join-Path $projectRoot 'gateway') -RedirectStandardOutput (Join-Path $runtimeRoot 'logs/gateway.stdout.log') -RedirectStandardError (Join-Path $runtimeRoot 'logs/gateway.stderr.log') -WindowStyle Hidden -PassThru # 先拉起最慢的网关，与能力层并行冷启动。
+    $started.Add($javaProcess) # 网关也仅登记当前启动实例。
+    Set-TimingMark 'gatewaySpawned'
+    $pythonProcess = Start-Process -FilePath $servicePythonWindowless -ArgumentList @('-m', 'uvicorn', 'aice.main:app', '--host', '127.0.0.1', '--port', '8000') -WorkingDirectory (Join-Path $projectRoot 'capability') -RedirectStandardOutput (Join-Path $runtimeRoot 'logs/capability.stdout.log') -RedirectStandardError (Join-Path $runtimeRoot 'logs/capability.stderr.log') -WindowStyle Hidden -PassThru # 能力层同时拉起，不再等待能力层健康后才启动 Java。
     $started.Add($pythonProcess) # 一经启动立即登记，以便后续失败时回收。
-    Wait-LocalHealth 'http://127.0.0.1:8000/health' $pythonProcess # 内部健康检查不会加载模型。
-    $pythonRecord = Get-ProcessRecord 'capability' $pythonProcess # 记录启动器实际路径与完整命令。
+    Set-TimingMark 'capabilitySpawned'
+    Wait-BothHealth 'http://127.0.0.1:8000/health' $pythonProcess "http://127.0.0.1:$gatewayPort/v1/health" $javaProcess # 双健康门控：同一循环探测两个端点，各自记录真实就绪时刻。
+    $processSnapshot = Get-ProcessSnapshot # 一次快照同时用于两份进程记录与写入前核验。
+    $pythonRecord = Get-ProcessRecord 'capability' $pythonProcess $processSnapshot # 记录启动器实际路径与完整命令。
     $pythonChildren = @() # 保存启动器直接创建且已核验的实际运行解释器。
-    foreach ($childInfo in @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($pythonProcess.Id)")) { # 仅查询本次持有启动器的直接子进程。
+    foreach ($childInfo in @($processSnapshot | Where-Object { [int]$_.ParentProcessId -eq [int]$pythonProcess.Id })) { # 仅使用本次持有启动器的直接子进程。
         if ($childInfo.Name -notin @('python.exe', 'pythonw.exe')) { continue } # 不把系统控制台宿主等非服务子项纳入状态或停止范围。
         if ($childInfo.ExecutablePath -notin $pythonExecutables -or $childInfo.CommandLine -notmatch '(?i)-m\s+uvicorn\s+aice\.main:app\s+--host\s+127\.0\.0\.1\s+--port\s+8000(?:\s|$)') { throw '能力服务出现未能核实的子进程，请人工确认。' } # 不把任意后代纳入停止范围。
         $childProcess = Get-Process -Id $childInfo.ProcessId -ErrorAction Stop; $started.Add($childProcess) # 核验后立即保留句柄用于失败回收。
-        $pythonChildren += Get-ProcessRecord 'capability' $childProcess # 保存基础解释器真实路径和独立创建时间。
+        $pythonChildren += Get-ProcessRecord 'capability' $childProcess $processSnapshot # 保存基础解释器真实路径和独立创建时间。
     } # 结束实际解释器子进程核验。
     $pythonRecord.children = $pythonChildren # 启动器退出后仍可通过子记录安全停止服务。
-    $javaTemp = Join-Path $runtimeRoot 'tmp/java' # Java 与本地共享临时目录分开，专供虚拟机和 SQLite 解包。
-    $javaArguments = @('-XX:-UsePerfData', ('"-Djava.io.tmpdir=' + $javaTemp + '"'), ('"-Dorg.sqlite.tmpdir=' + $javaTemp + '"'), '-jar', ('"' + $jarPath + '"')) # 引号覆盖整个属性参数以支持 Windows 含空格路径，产物仍紧跟在执行参数后。
-    $javaProcess = Start-Process -FilePath $javaRunExe -ArgumentList $javaArguments -WorkingDirectory (Join-Path $projectRoot 'gateway') -RedirectStandardOutput (Join-Path $runtimeRoot 'logs/gateway.stdout.log') -RedirectStandardError (Join-Path $runtimeRoot 'logs/gateway.stderr.log') -WindowStyle Hidden -PassThru # 使用 javaw 隐藏启动网关，显式临时属性在执行产物前传给虚拟机，停止正则仍匹配原执行路径位置。
-    $started.Add($javaProcess) # 网关也仅登记当前启动实例。
-    Wait-LocalHealth "http://127.0.0.1:$gatewayPort/v1/health" $javaProcess # 等待网关首次初始化及 HTTP 就绪。
-    $records = @($pythonRecord, (Get-ProcessRecord 'gateway' $javaProcess)) # 不保存环境、用户名密码或任何令牌。
-    foreach ($record in $records) { $null = @(Resolve-OwnedProcess ([pscustomobject]$record)) } # 写入前再次核验实际进程身份与完整命令。
+    $records = @($pythonRecord, (Get-ProcessRecord 'gateway' $javaProcess $processSnapshot)) # 不保存环境、用户名密码或任何令牌。
+    foreach ($record in $records) { $null = @(Resolve-OwnedProcess ([pscustomobject]$record) $processSnapshot) } # 写入前用同一快照再次核验实际进程身份与完整命令。
     [IO.File]::WriteAllText($statePath, (ConvertTo-Json -InputObject $records -Depth 6), [Text.UTF8Encoding]::new($false)) # 仅成功启动后写入供停止使用的完整状态。
+    Set-TimingMark 'recordWritten'
+    Save-TimingRecord 'success' # 写入本次本地启动各阶段耗时。
     Write-Host "本地服务健康检查通过；桌面连接 http://127.0.0.1:$gatewayPort，停止使用 .\start.ps1 -Stop。" # 只展示本地入口与停止方式。
 } catch { # 启动失败时只回收当前脚本持有的进程实例。
+    Save-TimingRecord 'failed' # 失败时也保留已到达阶段的耗时便于定位。
     foreach ($process in $started) { try { Stop-ManagedProcess $process } catch { Write-Warning '本次新建进程未能自动回收，请根据日志人工核实。' } } # 只回收本次持有的进程树，不扫描端口或杀死其他服务。
     throw # 将原始失败交给调用者，不能伪装启动成功。
 } finally { # 恢复当前进程，异步子进程保留启动时环境副本。

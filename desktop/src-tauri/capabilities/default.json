@@ -1,6 +1,6 @@
 {
   "identifier": "default",
-  "description": "仅主窗口基础权限及本应用固定初始化和服务命令，不开放任意文件或shell执行",
-  "windows": ["main"],
+  "description": "仅主窗口与启动器窗口基础权限及本应用固定初始化和服务命令，不开放任意文件或shell执行",
+  "windows": ["main", "launcher"],
   "permissions": ["core:default"]
 }

@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Aice 启动器</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%234d6bfe'/%3E%3Cpath d='M12 4l6.4 15h-3.2l-1.4-3.5H10.2L8.8 19H5.6L12 4zm0 5.3-1.4 3.8h2.8L12 9.3z' fill='white'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="app.css">
+</head>
+<body class="launcher-body" autocomplete="off">
+
+<!-- ============ 图标 ============ -->
+<svg class="sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3.5v8"/><path d="M6.8 6.4a8 8 0 1 0 10.4 0"/></symbol>
+  <symbol id="i-warning" viewBox="0 0 24 24"><path d="M12 4.2 21 19.4H3z"/><path d="M12 9.6v4.4M12 16.6v.1"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.8 9.6 17.4 19 8"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M6.4 6.4l11.2 11.2M17.6 6.4 6.4 17.6"/></symbol>
+  <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 4.4V9h-4.6"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.6"/></symbol>
+  <symbol id="i-external" viewBox="0 0 24 24"><path d="M13.5 5H19v5.5"/><path d="M19 5 10.5 13.5"/><path d="M18 14.5V19H5V6h4.5"/></symbol>
+  <symbol id="i-set" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/></symbol>
+</svg>
+
+<!-- ============ 启动器窗口：内部卡片即窗口外边界 ============ -->
+<div class="launcher-shell boot-card" id="launcherShell">
+  <div class="launcher-controls">
+    <button type="button" class="launcher-win-btn" id="launcherMin" title="最小化" aria-label="最小化"><svg class="ic ic-12"><use href="#i-minus"/></svg></button>
+    <button type="button" class="launcher-win-btn close" id="launcherClose" title="关闭到托盘" aria-label="关闭到托盘"><svg class="ic ic-12"><use href="#i-x"/></svg></button>
+  </div>
+  <div class="boot-hero">
+    <span class="boot-mark" id="bootMark">
+      <svg class="ic boot-mark-icon" aria-hidden="true"><use href="#i-power"/></svg>
+      <svg class="ic boot-mark-warn" aria-hidden="true"><use href="#i-warning"/></svg>
+    </span>
+    <div class="boot-hero-copy"><b id="bootTitle">正在启动本地服务</b><span id="bootSub">127.0.0.1:— · 冷启动</span></div>
+    <span class="boot-badge" id="bootBadge">启动中</span>
+  </div>
+  <div class="boot-progress"><i id="bootBar" style="width:8%"></i></div>
+  <div class="boot-meta"><span id="bootPercent">8%</span><span id="bootElapsed">0.0s</span></div>
+  <ul class="boot-steps" id="bootSteps"></ul>
+  <div class="boot-log" id="bootLog"></div>
+  <div class="boot-actions">
+    <button type="button" class="btn ghost sm icon-only" id="launcherSettingsBtn" title="启动器设置" aria-label="启动器设置"><svg class="ic ic-14"><use href="#i-set"/></svg></button>
+    <button type="button" class="btn ghost" id="launcherHide" hidden>隐藏到托盘</button>
+    <button type="button" class="btn ghost" id="launcherMain" hidden><svg class="ic ic-14"><use href="#i-external"/></svg><span>打开主程序</span></button>
+    <button type="button" class="btn ghost" id="launcherStop" hidden><svg class="ic ic-14"><use href="#i-stop"/></svg><span>停止服务</span></button>
+    <button type="button" class="btn primary" id="bootRetry" hidden><svg class="ic ic-14"><use href="#i-refresh"/></svg><span>重试启动</span></button>
+  </div>
+  <div class="login-foot"><span id="launcherFoot">启动完成后可从托盘打开主程序</span><span>本地模式</span></div>
+
+  <!-- 启动器设置弹层：开机自启与静默启动收纳到一个设置按钮内 -->
+  <div class="launcher-pop" id="launcherSettingsPop" hidden>
+    <div class="launcher-pop-panel" role="dialog" aria-modal="true" aria-label="启动器设置">
+      <div class="launcher-pop-head">
+        <b>启动器设置</b>
+        <button type="button" class="launcher-win-btn" id="launcherSettingsClose" title="关闭" aria-label="关闭"><svg class="ic ic-12"><use href="#i-x"/></svg></button>
+      </div>
+      <div class="launcher-setting-row">
+        <div class="launcher-setting-copy"><b>开机自启</b><span>登录系统后自动启动启动器并拉起本地服务</span></div>
+        <label class="switch" title="开机自启"><input type="checkbox" id="launcherAutostart"><i></i></label>
+      </div>
+      <div class="launcher-setting-row">
+        <div class="launcher-setting-copy"><b>静默启动</b><span>开机自启后自动缩小到托盘，不显示此窗口</span></div>
+        <label class="switch" title="静默启动"><input type="checkbox" id="launcherSilent"><i></i></label>
+      </div>
+      <div class="launcher-pop-note">与主程序「设置 → 启动器设置」共用同一份配置并保持同步</div>
+    </div>
+  </div>
+</div>
+
+<div class="toast-root" id="toastRoot"></div>
+<script src="api.js"></script>
+<script src="startup-steps.js"></script>
+<script src="launcher.js"></script>
+</body>
+</html>

@@ -6,7 +6,8 @@ static PROBE_SEQUENCE: AtomicU64 = AtomicU64::new(0); // 每次探测使用唯�
 #[derive(Debug, Clone)] // 测试失败时可打印实际路径便于检查。
 pub struct PortablePaths { // 桌面所有可控数据都从单一根目录派生。
     pub home: PathBuf, // 应用根目录，可由 AICE_HOME 显式选择。
-    pub desktop: PathBuf, // WebView2 的浏览数据目录。
+    pub desktop: PathBuf, // 主程序 WebView2 的浏览数据目录。
+    pub launcher: PathBuf, // 启动器独立 WebView2 数据目录，避免与主程序共用同一进程配置。
     pub temp: PathBuf, // 桌面及其子进程的专用临时目录。
     pub logs: PathBuf, // 启动失败诊断目录。
 } // 结束路径契约。
@@ -22,9 +23,10 @@ pub fn resolve(executable: &Path, configured_home: Option<OsString>, configured_
     if !home.is_absolute() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "应用根目录必须为绝对路径")); } // 实际 exe 路径必须是完整路径。
     let desktop = configured_desktop.map(PathBuf::from).unwrap_or_else(|| home.join("runtime/desktop")); // 兼容已有显式数据配置，但仍要求位于便携根目录。
     if !desktop.is_absolute() || !desktop.starts_with(&home) || desktop.components().any(|part| matches!(part, std::path::Component::ParentDir)) { return Err(io::Error::new(io::ErrorKind::InvalidInput, "桌面数据目录必须位于AICE_HOME内")); } // 不让旧环境覆盖将数据重新写到C盘。
+    let launcher = desktop.join("launcher"); // 启动器数据目录固定在桌面数据目录内，仍受便携边界约束。
     let temp = home.join("runtime/tmp/desktop"); // 无论系统临时目录是否可写都使用此目录。
     let logs = home.join("runtime/logs"); // 所有启动日志与后端运行数据统一归档。
-    Ok(PortablePaths { home, desktop, temp, logs }) // 返回纯解析结果，尚不改环境或现有数据。
+    Ok(PortablePaths { home, desktop, launcher, temp, logs }) // 返回纯解析结果，尚不改环境或现有数据。
 } // 结束便携路径解析。
 pub fn ensure_writable(directory: &Path) -> io::Result<()> { // 实际创建和写入，不能只依赖目录存在性。
     std::fs::create_dir_all(directory)?; // 新目录按使用者当前权限创建，不修改系统权限。
@@ -40,7 +42,7 @@ impl PortablePaths { // 将纯路径解析与进程初始化分开。
     pub fn prepare(&self) -> io::Result<()> { // 所有目录成功后才允许启动 WebView2。
         ensure_writable(&self.home)?; // 根目录不可写时直接报错，不降级到C盘。
         let real_home = self.home.canonicalize()?; // 根目录真实位置作为链接边界。
-        for directory in [&self.desktop, &self.temp, &self.logs] { // 每个写入目录均验证既有祖先链接。
+        for directory in [&self.desktop, &self.launcher, &self.temp, &self.logs] { // 每个写入目录均验证既有祖先链接。
             let existing = directory.ancestors().find(|ancestor| ancestor.exists()).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "无法验证运行目录"))?; // 未创建的尾部仅从可信祖先建立。
             if !existing.canonicalize()?.starts_with(&real_home) { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "运行目录链接越出应用根目录")); } // 不通过联接或符号链接写到根目录外。
             ensure_writable(directory)?; // 全部操作均位于已校验的便携边界。
@@ -48,10 +50,11 @@ impl PortablePaths { // 将纯路径解析与进程初始化分开。
         } // 结束所有写入目录检查。
         Ok(()) // 没有任何系统用户目录回退路径。
     } // 结束目录准备。
-    pub fn configure_environment(&self) { // 在 Tauri 和 WebView2 创建前配置当前进程，不能改变系统环境。
+    pub fn configure_environment(&self, launcher_mode: bool) { // 在 Tauri 和 WebView2 创建前配置当前进程，不能改变系统环境。
         std::env::set_var("AICE_HOME", &self.home); // 子进程继承同一便携根目录。
         std::env::set_var("AICE_DESKTOP_DATA_DIR", &self.desktop); // 显式覆盖遗留目录配置。
-        std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &self.desktop); // 避免外部 WebView2 环境覆盖到C盘。
+        let webview = if launcher_mode { &self.launcher } else { &self.desktop }; // 启动器与主程序使用独立 WebView2 数据目录。
+        std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", webview); // 避免外部 WebView2 环境覆盖到C盘。
         for variable in ["TEMP", "TMP", "TMPDIR"] { std::env::set_var(variable, &self.temp); } // 所有常见临时目录变量始终指向项目目录。
     } // 结束当前进程环境设置。
 } // 结束便携初始化实现。
@@ -69,9 +72,11 @@ mod tests { // 仅在显式测试时创建隔离合成目录。
         let paths = resolve(&root.join("Aice.exe"), None, None).unwrap(); // 模拟根目录双击。
         assert_eq!(paths.home, root); // 根目录由exe推导。
         assert_eq!(paths.desktop, root.join("runtime/desktop")); // 浏览数据统一位置。
+        assert_eq!(paths.launcher, root.join("runtime/desktop/launcher")); // 启动器使用独立浏览数据子目录。
         assert_eq!(paths.temp, root.join("runtime/tmp/desktop")); // 即使系统临时目录可写也不采用。
         paths.prepare().unwrap(); // 真正测试可写路径创建。
         assert!(paths.logs.is_dir()); // 启动日志目录已准备。
+        assert!(paths.launcher.is_dir()); // 启动器数据目录随桌面目录一起准备。
     } // 结束独立程序默认路径验收。
     #[test] // 开发编译产物需要回到项目根目录而不是target子目录。
     fn development_artifact_finds_project_root() { // 标记必须全部存在才识别根目录。

@@ -25,6 +25,26 @@ public class ChangeLogService {
         this.jdbc = jdbc;
     }
 
+    public record Actor(String type, String name) {} // 变更来源类型与展示名
+
+    public Actor stagedActor(long userId, Long keyId, String sourceType, String clientId) { // 审批结果归属到提交该变更的接入工具
+        if (keyId != null) {
+            List<Map<String, Object>> rows = jdbc.queryForList(
+                    "SELECT COALESCE(NULLIF(t.name,''), NULLIF(k.name,''), NULLIF(?,''), '外部工具') AS name FROM api_key k LEFT JOIN tool t ON t.id=k.tool_id WHERE k.id=? AND k.user_id=?",
+                    clientId == null ? "" : clientId, keyId, userId);
+            if (!rows.isEmpty()) {
+                return new Actor("AI", String.valueOf(rows.getFirst().get("name")));
+            }
+        }
+        if ("ASSISTANT".equalsIgnoreCase(sourceType)) {
+            return new Actor("AI", "内置问答");
+        }
+        if ("TOOL".equalsIgnoreCase(sourceType)) {
+            return new Actor("AI", clientId == null || clientId.isBlank() ? "外部工具" : clientId);
+        }
+        return new Actor("HUMAN", "人工");
+    }
+
     public void record(long userId, String actorType, String actor, String action, String target,
             String result, String commit, String type, String detail, String diffJson) {
         jdbc.update("INSERT INTO change_log(user_id,actor_type,actor,action,target,result,commit_hash,type,detail,diff_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -89,11 +109,12 @@ public class ChangeLogService {
             where.append(" AND julianday(created_at)<=julianday(?)");
             args.add(to);
         }
-        Map<String, Object> row = jdbc.queryForMap("SELECT COUNT(*) AS total, SUM(CASE WHEN actor_type='SYSTEM' THEN 1 ELSE 0 END) AS system, SUM(CASE WHEN actor_type='HUMAN' THEN 1 ELSE 0 END) AS human, SUM(CASE WHEN result='FAIL' THEN 1 ELSE 0 END) AS fail FROM change_log" + where, args.toArray());
+        Map<String, Object> row = jdbc.queryForMap("SELECT COUNT(*) AS total, SUM(CASE WHEN actor_type='SYSTEM' THEN 1 ELSE 0 END) AS system, SUM(CASE WHEN actor_type='HUMAN' THEN 1 ELSE 0 END) AS human, SUM(CASE WHEN actor_type='AI' THEN 1 ELSE 0 END) AS ai, SUM(CASE WHEN result='FAIL' THEN 1 ELSE 0 END) AS fail FROM change_log" + where, args.toArray());
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("total", number(row.get("total")));
         result.put("system", number(row.get("system")));
         result.put("human", number(row.get("human")));
+        result.put("ai", number(row.get("ai")));
         result.put("fail", number(row.get("fail")));
         return result;
     }

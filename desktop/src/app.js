@@ -28,6 +28,7 @@ const state = {
     rpm: 0
   },
   trendDays: 14,
+  trendMetric: 'calls',
   currentConv: 'c1',
   chatGenerating: false,
   chatTimer: null,
@@ -314,6 +315,17 @@ const health = [
 ];
 
 const donutData = [];
+const donutSources = { folders: [], spaces: [] }; // 次级目录 / 空间两种占比数据
+let donutMode = 'folders'; // 默认按次级目录占比展示
+let donutFlipping = false;
+const TREND_METRICS = { // 趋势板块配置：默认调用趋势，点击顶部板块切换
+  calls: { title: '调用趋势', unit: '次', color: 'var(--accent)' },
+  chat: { title: '问答趋势', unit: '次', color: 'var(--teal)' },
+  docs: { title: '知识文档', unit: '篇', color: 'var(--violet)' },
+  chunks: { title: '检索块', unit: '块', color: 'var(--amber)' },
+  approvals: { title: '审批', unit: '条', color: '#e0699a' },
+};
+const TREND_SERIES = { calls: [], chat: [], docs: [], chunks: [], approvals: [] };
 
 /* 原型数组只保留结构，登录后全部由 bridge.js 用真实接口数据重建。 */
 conversations.length = 0;
@@ -585,13 +597,14 @@ function animateNumber(el, target, duration = 680) {
 
 function renderKpis(animate = false) {
   const pending = approvals.filter((a) => a.status === 'pending').length;
-  const pairs = [['#kpiChat', 37], ['#kpiDocs', 128], ['#kpiChunks', 12480], ['#kpiPending', pending]];
+  const pairs = [['#kpiCalls', 0], ['#kpiChat', 37], ['#kpiDocs', 128], ['#kpiChunks', 12480], ['#kpiPending', pending]];
   pairs.forEach(([sel, val]) => {
     const el = $(sel);
     if (!el) return;
     if (animate) animateNumber(el, val);
     else el.textContent = money(val);
   });
+  sparkline($('#sparkCalls'), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], '#2b8fd6', 'calls');
   sparkline($('#sparkChat'), [18, 23, 21, 28, 26, 31, 29, 36, 34, 37], 'var(--accent)', 'chat');
   sparkline($('#sparkDocs'), [108, 111, 110, 115, 118, 119, 121, 124, 126, 128], 'var(--teal)', 'docs');
   sparkline($('#sparkChunks'), [11400, 11520, 11710, 11800, 11920, 12010, 12180, 12260, 12380, 12480], 'var(--violet)', 'chunks');
@@ -661,6 +674,45 @@ function renderHealth() {
     </li>`).join('');
   const okCount = health.filter((h) => h.state === 'ok').length;
   if ($('#healthScore')) $('#healthScore').textContent = `${okCount} / ${health.length}`;
+}
+
+function updateDonutHeader() { // 同步当前占比维度与检索块总数说明
+  const label = donutMode === 'folders' ? '次级目录' : '空间';
+  const modeEl = $('#donutMode');
+  if (modeEl) {
+    const text = modeEl.querySelector('span');
+    if (text) text.textContent = label;
+  }
+  const subEl = $('#donutSub');
+  if (subEl) subEl.textContent = `${label}占比 · ${money(Number(state.kpi?.chunks || 0))} 个检索块`;
+}
+
+function syncDonutData() { // 将当前维度的占比数据同步给环图渲染
+  const source = donutSources[donutMode] || [];
+  donutData.length = 0;
+  source.forEach((item) => donutData.push(item));
+  updateDonutHeader();
+}
+
+function flipDonut() { // 点击知识库构成：按中轴线翻转一次并切换占比维度
+  const body = $('#storageBody');
+  if (!body || donutFlipping) return;
+  donutFlipping = true;
+  body.classList.remove('is-flipping');
+  void body.offsetWidth; // 强制重排以重新触发翻转动画
+  body.classList.add('is-flipping');
+  setTimeout(() => {
+    donutMode = donutMode === 'folders' ? 'spaces' : 'folders';
+    syncDonutData();
+    renderDonut();
+  }, 285);
+  const finish = () => {
+    body.classList.remove('is-flipping');
+    body.removeEventListener('animationend', finish);
+    donutFlipping = false;
+  };
+  body.addEventListener('animationend', finish);
+  setTimeout(() => { if (donutFlipping) finish(); }, 720); // 减少动效时兜底结束翻转状态
 }
 
 function renderDonut() {
@@ -743,7 +795,13 @@ function smoothPath(pts) {
 function renderTrendChart() {
   const el = $('#trendChart');
   if (!el) return;
-  const values = TREND_DATA[state.trendDays] || TREND_DATA[14];
+  const metric = TREND_METRICS[state.trendMetric] ? state.trendMetric : 'calls';
+  const config = TREND_METRICS[metric];
+  const color = config.color;
+  const series = TREND_SERIES[metric];
+  const values = Array.isArray(series) && series.length
+    ? series.slice(-state.trendDays)
+    : (TREND_DATA[state.trendDays] || TREND_DATA[14]);
   const w = Math.max(320, el.clientWidth || 620);
   const h = Math.max(120, el.clientHeight || 180);
   const pad = { l: 30, r: 10, t: 10, b: 20 };
@@ -765,18 +823,18 @@ function renderTrendChart() {
   }).join('');
   const labelIdx = Array.from(new Set([0, Math.floor((values.length - 1) / 3), Math.floor((values.length - 1) * 2 / 3), values.length - 1]));
   const xLabels = labelIdx.map((idx) => `<text x="${pts[idx].x.toFixed(1)}" y="${h - 4}" text-anchor="middle" style="font-family:var(--font);font-size:8.5px;fill:var(--text-4)">${idx === values.length - 1 ? '今天' : chartDateLabel(values.length - 1 - idx)}</text>`).join('');
-  const dots = pts.map((p, i) => `<circle class="chart-dot" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${i === pts.length - 1 ? 3.2 : 2.2}" fill="var(--card)" stroke="var(--accent)" stroke-width="${i === pts.length - 1 ? 2 : 1.6}"/>`).join('');
+  const dots = pts.map((p, i) => `<circle class="chart-dot" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${i === pts.length - 1 ? 3.2 : 2.2}" fill="var(--card)" stroke="${color}" stroke-width="${i === pts.length - 1 ? 2 : 1.6}"/>`).join('');
   const hits = pts.map((p, i) => `<circle class="chart-hit" data-index="${i}" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="11" fill="transparent" style="cursor:crosshair"/>`).join('');
   const avg = values.reduce((a, b) => a + b, 0) / values.length;
   const avgY = pad.t + plotH - (avg / yMax) * plotH;
-  const guide = `<line class="trend-hit-guide" id="trendGuide" x1="${pts[0].x}" y1="${pad.t}" x2="${pts[0].x}" y2="${pad.t + plotH}" stroke="var(--accent)" stroke-width="1" stroke-dasharray="3 4"/>`;
+  const guide = `<line class="trend-hit-guide" id="trendGuide" x1="${pts[0].x}" y1="${pad.t}" x2="${pts[0].x}" y2="${pad.t + plotH}" stroke="${color}" stroke-width="1" stroke-dasharray="3 4"/>`;
   el.innerHTML = `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
-    <defs><linearGradient id="trendGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--accent)" stop-opacity=".22"/><stop offset="1" stop-color="var(--accent)" stop-opacity="0"/></linearGradient></defs>
+    <defs><linearGradient id="trendGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${color}" stop-opacity=".22"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>
     ${grid}
     <path d="${area}" fill="url(#trendGrad)"/>
     <line class="avg-line" x1="${pad.l}" y1="${avgY.toFixed(1)}" x2="${w - pad.r}" y2="${avgY.toFixed(1)}" stroke="var(--text-4)" stroke-width="1" stroke-dasharray="2 4"/>
     <text class="avg-line" x="${w - pad.r - 2}" y="${(avgY - 4).toFixed(1)}" text-anchor="end" style="font-family:var(--font);font-size:8px;fill:var(--text-4)">均值 ${avg.toFixed(1)}</text>
-    <path class="trend-line" d="${line}" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linecap="round"/>
+    <path class="trend-line" d="${line}" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round"/>
     ${dots}
     ${xLabels}
     ${guide}
@@ -791,7 +849,7 @@ function renderTrendChart() {
       const tip = $('#chartTip');
       const rect = el.getBoundingClientRect();
       const appRect = $('#appWindow').getBoundingClientRect();
-      tip.innerHTML = `<b>${values[i]}</b> 次 · ${i === values.length - 1 ? '今天' : chartDateLabel(values.length - 1 - i)}`;
+      tip.innerHTML = `<b>${values[i]}</b> ${config.unit} · ${i === values.length - 1 ? '今天' : chartDateLabel(values.length - 1 - i)}`;
       tip.style.left = `${rect.left - appRect.left + p.x}px`;
       tip.style.top = `${rect.top - appRect.top + p.y - 4}px`;
       tip.classList.add('show');
@@ -803,6 +861,8 @@ function renderTrendChart() {
   if ($('#chartToday')) $('#chartToday').textContent = today;
   if ($('#chartAvg')) $('#chartAvg').textContent = avg.toFixed(1);
   if ($('#trendSub')) $('#trendSub').textContent = `近 ${state.trendDays} 天`;
+  if ($('#trendTitle')) $('#trendTitle').textContent = config.title;
+  $$('.kpi-card[data-kpi-trend]').forEach((card) => card.classList.toggle('is-active', card.dataset.kpiTrend === metric));
 }
 
 /* ---------------- 会话 ---------------- */
@@ -1851,6 +1911,7 @@ const SETTINGS_META = {
   general: ['通用', '外观与启动偏好'],
   chat: ['问答', '内置助手的会话、权限与提示词'],
   service: ['服务', '本地网关运行方式'],
+  launcher: ['启动器设置', '启动器自启动与静默启动'],
   storage: ['存储', '数据与索引位置'],
   git: ['Git 远程', '远程仓库与上游分支'],
   security: ['安全', '会话与访问控制'],
@@ -2252,6 +2313,26 @@ function bindEvents() {
     state.trendDays = Number(b.dataset.days);
     renderTrendChart();
   }));
+  const kpiRow = $('.kpi-row');
+  if (kpiRow) {
+    const switchTrend = (target) => {
+      const card = target.closest('.kpi-card[data-kpi-trend]');
+      if (!card) return;
+      state.trendMetric = card.dataset.kpiTrend;
+      renderTrendChart();
+    };
+    kpiRow.addEventListener('click', (e) => switchTrend(e.target));
+    kpiRow.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      if (!e.target.closest('.kpi-card[data-kpi-trend]')) return;
+      e.preventDefault();
+      switchTrend(e.target);
+    });
+  }
+  document.querySelector('.storage-card')?.addEventListener('click', (e) => {
+    if (e.target.closest('[data-nav], .link-btn')) return;
+    flipDonut();
+  });
 
   /* 问答 */
   $('#newChatBtn')?.addEventListener('click', newChat);
@@ -2615,7 +2696,7 @@ function updateClock() {
 }
 
 function animateKpisFromZero() {
-  ['#kpiChat', '#kpiDocs', '#kpiChunks', '#kpiPending'].forEach((sel) => {
+  ['#kpiCalls', '#kpiChat', '#kpiDocs', '#kpiChunks', '#kpiPending'].forEach((sel) => {
     const el = $(sel);
     if (el) el.textContent = '0';
   });
