@@ -101,6 +101,10 @@ fn resolve_python(code_root: &PathBuf) -> Option<PathBuf> {
 }
 
 fn invoke(manager: ServiceManager, action: &'static str, mut payload: Vec<u8>) -> Result<ServiceStatus, String> { // 动作只能由下方固定命令选择。
+    if crate::session::ending() { // 系统正在关机/重启/注销：不再拉起 helper，避免子进程 0xc0000142 错误弹窗。
+        payload.fill(0); // 错误返回前清除敏感缓冲。
+        return Err("系统正在关机或重启，已暂停本地服务操作。".to_string()); // 前端轮询会静默忽略该错误。
+    }
     let venv_python = manager.code_root.join(".venv").join("Scripts").join("python.exe"); // 根虚拟环境是默认解释器。
     let python = resolve_python(&manager.code_root).unwrap_or(venv_python); // 优先使用不受目录完整性限制的基础解释器。
     let site_packages = manager.code_root.join(".venv").join("Lib").join("site-packages"); // 基础解释器仍从项目虚拟环境加载依赖。

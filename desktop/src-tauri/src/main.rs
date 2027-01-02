@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // 发布版隐藏额外控制台，失败仍有启动日志。
 mod portable; // 桌面数据与临时文件全部使用便携根目录。
 mod service; // 原生命令仅管理当前应用的首次配置和固定后端服务。
+mod session; // 监听系统关机/重启通知，关机阶段停止拉起 helper 进程。
 mod single_instance; // 同一模式只保留一个进程，后续启动只唤起已有窗口。
 mod tray; // 启动器常驻托盘、关闭隐藏与退出前停服均由原生宿主负责。
 fn record_startup_error(paths: Option<&portable::PortablePaths>, error: &dyn std::error::Error) { // 失败记录只写应用目录，绝不回退用户目录或系统临时目录。
@@ -104,6 +105,7 @@ fn window_hide(window: tauri::Window) -> Result<(), String> { window.hide().map_
 fn window_start_drag(window: tauri::Window) -> Result<(), String> { window.start_dragging().map_err(|_| "无法拖动窗口。".to_string()) }
 
 fn main() { // 先完成便携环境，之后才启动Tauri和WebView2。
+    session::watch(); // 先注册会话结束监听，确保关机阶段不再拉起 helper 子进程。
     let arguments: Vec<String> = std::env::args().skip(1).collect(); // 只识别固定的启动器与自启参数。
     let launcher_mode = arguments.iter().any(|item| item == "--launcher"); // --launcher 进入启动器模式，默认进入主程序模式。
     let autostart_launch = arguments.iter().any(|item| item == "--autostart"); // 由注册表自启项携带，用于判断是否静默启动。
